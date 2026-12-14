@@ -12,16 +12,20 @@ in this project, you agree to abide by our [Code of Conduct](CODE_OF_CONDUCT.md)
 ## Set up the workspace
 
 Shepherd is a [uv](https://docs.astral.sh/uv/) workspace spanning several
-packages (see the [repository layout](README.md#repository-layout)). Clone the
+packages. Clone the
 repo and sync every package together with its dev and test dependencies:
 
 ```bash
 git clone https://github.com/shepherd-agents/shepherd.git
 cd shepherd
-uv sync --all-packages --all-groups
+uv sync --frozen --all-packages --all-groups --all-extras
 ```
 
 ## Run the tests
+
+Run `make test-portable` for the public CI checks that do not need a native jail.
+For prepared tests, use a supported ARM64 host and a CPython 3.12 environment.
+Run `uv run shepherd runtime install` before `make release-evidence-quickstart`.
 
 Tests are organized per package, so the most reliable way to run a suite is to
 target its package directory:
