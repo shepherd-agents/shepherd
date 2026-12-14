@@ -4,25 +4,13 @@ Provider implementations for the Shepherd framework.
 
 ## Installation
 
-```bash
-pip install shepherd-providers[claude]  # For Claude provider
-pip install shepherd-providers[all]     # All providers
-```
+The public [`shepherd-ai` distribution](../../../README.md#installation)
+includes `shepherd_providers`. Component names on PyPI may refer to unrelated
+projects. The distribution offers the optional SDK extras
+`shepherd-ai[claude]` and `shepherd-ai[openai]`.
 
-## Usage
+For a prepared Claude task, use the
+[optional live example](../../../README.md#optional-claude-example).
+Review the generated program and expected costs before making a request.
 
-```python
-from shepherd_providers.claude import ClaudeProvider
-from shepherd_runtime.scope import Scope
-
-provider = ClaudeProvider(name="default", model="claude-sonnet-4-20250514")
-
-with Scope() as scope:
-    scope.register_provider("default", provider, default=True)
-    # ... execute tasks
-```
-
-## Providers
-
-- **ClaudeProvider**: Claude Agent SDK adapter
-- **OpenAIProvider**: OpenAI Agents SDK adapter (placeholder)
+For adapter development, follow the [source checkout guide](../../../CONTRIBUTING.md).

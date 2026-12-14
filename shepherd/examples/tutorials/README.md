@@ -1,27 +1,12 @@
 # Shepherd Tutorials
 
-> Status: migration reference. Only `syntax_nucleus.py` is current first-run
-> callable-spine material; the numbered tutorials remain migration inventory
-> unless their row says `current`.
-
-Progressive executable examples from the syntax nucleus to advanced workflows.
-
-## Recommended Path
-
-Most users should start with the syntax nucleus tutorial:
-
-```bash
-uv run python shepherd/examples/tutorials/syntax_nucleus.py
-```
-
-The older numbered tutorials cover legacy class-form and advanced runtime
-surfaces that are still useful internally while the new syntax lands. Many are
-not expected to run unchanged against the current top-level facade; treat them
-as migration inventory unless the status column says `current`.
+These examples document earlier APIs and advanced runtime code. New users
+should start with the [public quickstart](../../../docs/shepherd/start/index.md).
+Legacy task class reconstruction is disabled.
 
 | Tutorial | File | Status | What You Learn |
 |----------|------|--------|----------------|
-| nucleus | `syntax_nucleus.py` | current | Function-form `@task`, `workspace`, `deliver`, `Run` |
+| nucleus | `syntax_nucleus.py` | local example | Function-form `@task`, `workspace`, `deliver`, `Run` |
 | 01 | `01_simple.py` | legacy-class-form | Define and run tasks, access outputs and effects |
 | 02 | `02_contexts.py` | legacy-class-form | Contexts, nested scopes, binding styles, session state |
 | 03 | `03_steps.py` | advanced-runtime | Multi-step tasks with `@step` |
@@ -48,37 +33,20 @@ as migration inventory unless the status column says `current`.
 
 ## Topic Map
 
-- First run: nucleus.
+- Local function example: nucleus.
 - Contexts and stateful resources: 02, 04, 05.
 - Inspection and operations: 06, 10, 11, 15.
 - Environment isolation: 07, 07a, 13 remote.
 - Composition: 07, 08, 14.
 - Configuration ergonomics: 16.
 
-## Running Tutorials
-
-Run the nucleus tutorial from the repository root:
-
-```bash
-uv run python shepherd/examples/tutorials/syntax_nucleus.py
-```
-
-Most provider-backed tutorials require `ANTHROPIC_API_KEY`. Numbered tutorials
-whose status is not `current` may also need import/API migration before they
-run. Some later tutorials provide mock fallback paths when noted in the script.
-
 ## Utility Module
 
 Tutorials 04 and later use helpers from `shepherd/examples/utils.py` for
 workspace setup and cleanup. This module is only for example convenience.
 
-## See Also
+## See also
 
-- [Examples migration audit](../../../docs/design/proposed/260505-plans/00-syntax-nucleus/EXAMPLES_AUDIT.md)
-- [Guide Index](../../docs/guides/README.md)
-- [Contexts and Workspaces Guide](../../docs/guides/contexts-and-workspaces.md)
-- [Devices Guide](../../docs/guides/devices.md)
-- [Debugging Guide](../../docs/guides/debugging.md)
-- [Pipelines and Combinators Guide](../../docs/guides/pipelines-and-combinators.md)
-- [Functional Style Guide](../../docs/guides/functional-style.md)
-- [Scenarios Guide](../../docs/guides/scenarios.md)
+- [Workspace examples](../../../examples/workspace-handles/README.md)
+- [Grant repository access](../../../docs/shepherd/guides/grant-repo-access.md)
+- [Run inspection and settlement](../../../docs/shepherd/concepts/runs.md)

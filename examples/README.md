@@ -1,38 +1,40 @@
-# Examples
+# Shepherd examples
 
-This directory contains tested examples for the current public Shepherd surfaces.
+Start with the [installation guide](../README.md#installation) and an activated
+virtual environment. Use fresh projects for this early alpha. Keep older
+workspaces and their stores intact.
 
-Run examples from the repository root with `uv run python...`. The examples are
-small executable programs, not framework APIs; integration tests keep them from
-drifting as the pre-launch surface changes.
+## Local task
 
-## Five-Minute Quickstart
+[offline_task.py](quickstart/offline_task.py) runs trusted Python with your own
+privileges, without a provider, workspace setup or runtime download. From the
+repository root, run `python examples/quickstart/offline_task.py`.
 
-- [`quickstart/offline_task.py`](quickstart/offline_task.py)
-- [`quickstart/world_channel.py`](quickstart/world_channel.py)
-- [`quickstart/claude_readme.py`](quickstart/claude_readme.py)
+## Prepared workspace
 
-The quickstart examples use the public `import shepherd as sp` facade and the
-`sp` CLI. `offline_task.py` is pure Python. `world_channel.py` runs from an
-initialized workspace created with `sp init`. `claude_readme.py` is optional and
-skips unless `sp doctor claude` is green.
+Follow the [quickstart](../docs/shepherd/start/index.md) on a supported
+CPython 3.12 host. `shepherd runtime install` prepares the interpreter.
+In a fresh project run `shepherd init` and `shepherd doctor`.
 
-## Workspace Handles
+- [world_channel.py](quickstart/world_channel.py) registers explicit source.
+  Its static provider writes a retained note using advisory placement. The
+  script releases the output, leaving checkout files alone.
+- [continue_after_apply.py](workspace-handles/continue_after_apply.py) creates
+  its own temporary project. It selects one proposal, applies disjoint edits
+  from another, and runs a jailed task against the combined result before
+  updating the checkout.
+- [Workspace handles](workspace-handles/README.md) covers choosing among
+  proposals, retrying and inspecting a retained output.
 
-- [Continue from selected proposals](workspace-handles/continue_after_apply.py)
+## Optional live examples
 
-- [`workspace-handles/best_of_n.py`](workspace-handles/best_of_n.py)
-- [`workspace-handles/retry_until_acceptable.py`](workspace-handles/retry_until_acceptable.py)
+[agent_task.py](quickstart/agent_task.py) and
+[claude_readme.py](quickstart/claude_readme.py) can make paid requests.
+Review the code and [Claude setup](../README.md#optional-claude-example)
+first. `shepherd doctor claude` checks readiness locally. Adding `--probe`
+makes a live request.
 
-These demonstrate the current workspace-only floor: selected `GitRepo`
-values, `WorkspaceTask.run(...)`, retained `RunOutput` inspection, authority
-read-model inspection, and explicit `select` / `release` / `discard`
-settlement.
+## Notebooks
 
-## Visual Artifact Notebooks
-
-- [`notebooks/visual_artifact/`](notebooks/visual_artifact/)
-
-These notebooks demonstrate Shepherd workspace control, VcsCore retained-output
-custody, artifact refs, flow traces, and explicit settlement through a fully
-offline visual-artifact workflow.
+[Visual artifact notebooks](notebooks/visual_artifact/README.md) explore
+retained outputs, artifacts, traces and settlement in a checkout.

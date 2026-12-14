@@ -1,34 +1,31 @@
-# Shepherd
+# Shepherd source tree
 
-Effect-based framework for building AI agents with multi-provider support.
+The [public distribution](../README.md#installation) is `shepherd-ai`. Import
+it as `shepherd`. This release is early alpha. Start with a fresh project and
+preserve previous stores separately.
 
-> **[re-aim notice 2026-06-09]** The architecture described in this tree predates the **v1.0 re-aim**
-> (2026-06-02/03): execution, containment, carriers, and the trace substrate are now committed to
-> **vcs-core as the substrate layer**, with Shepherd as the **dialect** that composes vcs-core's
-> execution-mechanism verbs. See
-> [`docs/engineering/convergence/architectural-commitment.md`](../docs/engineering/convergence/architectural-commitment.md),
-> [`runtime-as-kernel.md`](../docs/engineering/convergence/runtime-as-kernel.md), and
-> [`execution-boundary.md`](../docs/engineering/convergence/execution-boundary.md) (the dialect-composes boundary). This tree remains accurate
-> for the current production packages — read it as the pre-re-aim baseline (the rewrite-target endpoint is
-> a fenced Horizon item, not this codebase's present state).
+- [Getting started](../docs/shepherd/start/index.md) covers a local Python
+  task and a prepared workspace with retained output.
+- [Examples](../examples/README.md) include a continuation across process
+  restarts and a separate, optional live example.
+- [Release scope](../docs/shepherd/roadmap.md) lists host requirements and
+  unsupported operations.
 
-## Start Here
+## Source layout
 
-- [packages/meta/README.md](packages/meta/README.md) — public facade and sync-first entry points
-- [docs/README.md](docs/README.md) — user and architecture docs
-- [examples/README.md](examples/README.md) — tutorials and scenarios
-- [design/README.md](design/README.md) — roadmap bundles, implemented plans, and design history
-- [integration-tests/](integration-tests/) — cross-package contract and import-boundary coverage
+- [packages/meta](packages/meta/README.md) exposes the public Python API and CLI.
+- [packages/dialect](packages/dialect/README.md) coordinates registration, runs
+  and review using [vcs-core](../vcs-core/README.md).
+- [packages](packages/) also contains runtime components, development tools
+  and experimental code. The [distribution builder](../packaging/shepherd-ai/build.py)
+  enumerates the modules included in the public bundle.
+- [examples](examples/README.md) under this directory preserves older examples.
+- [integration-tests](integration-tests/) contains cross-package checks.
 
-## Project Layout
+## Contributor guidance
 
-- `packages/` — core surfaces and shared runtime/framework packages
-- `extras/` — batteries and domain-specific packages
-- `docs/`, `examples/`, `eval/` — user-facing material and evaluation assets
-- `design/` — architecture, proposals, research tracks, and historical implementation notes
-- `integration-tests/` — project-level cross-package checks
-
-## Readiness
+These labels describe the review process for source changes. Public APIs
+and stored formats can change between alpha releases.
 
 | Package | Location | Status | Notes |
 |---|---|---|---|
@@ -41,11 +38,12 @@ Effect-based framework for building AI agents with multi-provider support.
 | `export` | `packages` | stable | trajectory/export surface is comparatively settled |
 | `authoring` | `packages` | please-ask | workflow and roadmap ownership is still concentrated |
 | `tests` | `packages` | stable | shared testing helpers and mocks |
-| `meta` | `packages` | stable | convenience facade; keep changes coherent with downstream packages |
-| `kernel-v3-reference` | `packages` | experimental/reference | proof-adjacent reference interpreter for the v3 kernel draft; not production API |
+| `meta` | `packages` | stable | public Python API and command-line tools |
+| `kernel-v3-reference` | `packages` | experimental/reference | reference interpreter for the v3 kernel draft |
 | `banking` | `extras` | stable | domain battery |
 | `coding` | `extras` | stable | domain battery |
 
 ## Working Agreement
 
-Use [CONTRIBUTING.md](CONTRIBUTING.md) for the expected local commands, review bar, and package-selection guidance. Review ownership is routed by [.github/CODEOWNERS](../.github/CODEOWNERS).
+See the [contributor guide](../CONTRIBUTING.md) for setup and
+[package guidance](CONTRIBUTING.md) for the review process.

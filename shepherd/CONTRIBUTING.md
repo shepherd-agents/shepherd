@@ -2,8 +2,8 @@
 
 ## Pick a task
 
-- Start at [design/README.md](design/README.md) for active roadmap bundles and implemented history.
-- Use the readiness table in [README.md](README.md) to decide whether a package is `stable`, `active`, or `please-ask`.
+- Start with the [public contributor guide](../CONTRIBUTING.md) and [release scope](../docs/shepherd/roadmap.md).
+- Use the contributor guidance table in [README.md](README.md) to decide whether a package is `stable`, `active`, or `please-ask`.
 
 ## Run it locally
 
@@ -14,7 +14,7 @@
 
 ## What review looks like
 
-- [.github/CODEOWNERS](../.github/CODEOWNERS) routes review by path.
+- See [opening a pull request](../CONTRIBUTING.md#open-a-pull-request) for review guidance.
 - Keep PR titles in Conventional Commits form.
 - Include motivation plus a concrete tested-by list in the PR description.
 - If you touch project structure, docs paths, or import boundaries, rerun the corresponding repo-level checks.

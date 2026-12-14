@@ -1,13 +1,9 @@
 # shepherd-export
 
-Public export and trajectory interchange surfaces for the Shepherd framework.
-
-This package is the stable owner path for:
+The `shepherd_export` module provides trajectory interchange helpers in the
+`shepherd-ai` distribution. See the [public quickstart](../../../docs/shepherd/start/index.md)
+for installation.
 
 - JSON summary export/import
 - lossless trajectory export/import
 - optional ATIF/Harbor interop
-
-During Phase 0 boundary hardening, the implementation is still delegated through
-`shepherd-core` compatibility modules so the existing `shepherd_core` surface stays
-import-stable while the facade reroute completes.
