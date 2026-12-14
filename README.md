@@ -105,11 +105,10 @@ is an ordinary value. Inspect the resolved declaration with `shepherd task show 
 Assign disjoint roots to named bindings and inspect each change with
 `run.changeset(name="backend")`. The supervisor settles the entire proposal once.
 A jailed run enforces writable roots through Seatbelt or Landlock. Advisory execution
-does not enforce them at the OS boundary. Local tasks require trusted code. Legacy class reconstruction
-is disabled, including direct loading, provider output and cache restoration. Registration accepts explicit source or a unique import path.
-Producer attribution and linked workspace execution are unsupported in this release.
-Declare local tasks directly. Loading task classes from source text is disabled, including
-when the text came from a local file, a provider or a cache.
+does not enforce them at the OS boundary. Declare local tasks directly and use only trusted code.
+Loading task classes from source text is disabled for local calls, provider responses and cache
+restoration. Registration accepts explicit source or a unique import path. Producer attribution
+and linked workspace execution are unsupported in this release.
 
 ## Examples
 
@@ -121,10 +120,11 @@ The visual-artifact notebooks live in
 
 ## Development
 
-Useful local gates:
+Use a supported CPython 3.12 host for the prepared checks. From the public checkout run
 
 ```bash
-make dev-install
+uv sync --frozen --all-packages --all-groups --all-extras
+uv run shepherd runtime install
 uv run pytest integration-tests/test_quickstart_core.py -q
 make baseline
 ```

@@ -147,18 +147,11 @@ def _claude_checks(*, probe: bool = False) -> list[dict[str, object]]:
 def _workspace_activation_check(cwd: Path, *, backend: WorkspaceBackendOption) -> dict[str, object]:
     try:
         from shepherd_dialect.workspace_control import ShepherdWorkspace
-        from vcs_core.runtime_api import run_readiness_allowed
+        from shepherd_dialect.workspace_control.runtime_readiness import workspace_run_ready
 
         selected_backend = None if backend == "auto" else backend
         with ShepherdWorkspace.discover(cwd, activate=True, backend=selected_backend) as workspace:
-            core = workspace.mg
-            if (
-                not run_readiness_allowed(core)
-                or core.list_workspace_authority_pending()
-                or core.list_authority_settlement_pending()
-                or core.list_orphaned_scope_refs()
-                or core.list_orphaned_operations()
-            ):
+            if not workspace_run_ready(workspace):
                 return _check(
                     "workspace",
                     False,

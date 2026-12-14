@@ -7,13 +7,29 @@ import sysconfig
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from vcs_core.runtime_api import preparation_profile_available
+from vcs_core.runtime_api import preparation_profile_available, run_readiness_allowed
 
 from shepherd_dialect.workspace_control._runtime_primer import prime_prepared_runtime
 from shepherd_dialect.workspace_control.preparation_runtime import _assemble, runtime_platform
 from shepherd_dialect.workspace_control.prepared_admin import LINUX_PROFILE
 from shepherd_dialect.workspace_control.runtime_release import INSTALL_HINT, verify_interpreter_layer
+
+if TYPE_CHECKING:
+    from shepherd_dialect.workspace_control import ShepherdWorkspace
+
+
+def workspace_run_ready(workspace: ShepherdWorkspace) -> bool:
+    """Inspect the run admission projection and pending recovery before reporting readiness."""
+    core = workspace.mg
+    return run_readiness_allowed(core) and not (
+        core.list_workspace_authority_pending()
+        or core.list_authority_settlement_pending()
+        or core.list_orphaned_scope_refs()
+        or core.list_orphaned_operations()
+    )
+
 
 HOST_HINT = "Use CPython 3.12 on macOS ARM64 or an eligible Linux ARM64 host."
 _REMEDIES = {
