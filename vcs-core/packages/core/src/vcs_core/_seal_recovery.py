@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from vcs_core._errors import InvalidRepositoryStateError
 from vcs_core._operation_projection import project_pointer_history
+from vcs_core._projection_store import scope_status_is_runtime_open, scope_status_owns_ref
 from vcs_core._seal_handoff import seal_handoff_ref
 from vcs_core._workspace_authority import pending_workspace_authority_records
 from vcs_core._world_authority_finalizer import MAX_AUTHORITY_RETRY_ATTEMPTS, WorldAuthorityFinalizer
@@ -50,7 +51,7 @@ def _require(condition: bool, problem: str) -> None:
 
 
 def _match(owner: VcsCore, entry: ScopeRegistryEntry, key: str) -> InterruptedSeal | None:
-    if entry.status not in {"live", "discarded"}:
+    if not scope_status_is_runtime_open(entry.status) and entry.status != "discarded":
         return None
     archived = entry.status == "discarded"
     ref = entry.ref
@@ -145,7 +146,7 @@ def resolve_interrupted_seal(owner: VcsCore, *, key: str, cancel: bool = False) 
             )
             and not owner._sibling_group_blockers
             and not owner._orphaned_operations
-            and not any(e.parent_ref == ref and e.status == "live" for e in registry.entries),
+            and not any(e.parent_ref == ref and scope_status_owns_ref(e.status) for e in registry.entries),
             "child is live, protected or has unresolved dependents",
         )
         pending = pending_workspace_authority_records(owner._repo_path)

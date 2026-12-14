@@ -22,6 +22,7 @@ from vcs_core import (
 from vcs_core._world_operation_runner import WorldOperationResult, WorldOperationRunner
 from vcs_core.runtime_api import adopt_workspace_baseline
 from vcs_core.scope_stack import ScopeStack
+from vcs_core.testing import pending_workspace_authority_records
 from vcs_core.vcscore import VcsCore
 
 from ...support.builders import make_marker_filesystem_vcscore, make_store
@@ -230,7 +231,7 @@ def test_workspace_authority_recovery_reuses_prepared_effect_overlay_tree(
             workspace_effect_overlay=True,
         )
 
-    (pending,) = vcscore_module.pending_workspace_authority_records(mg._repo_path)
+    (pending,) = pending_workspace_authority_records(mg._repo_path)
     assert pending.workspace_tree_oid is not None
     monkeypatch.setattr(manager, "advance_publication", original_advance_publication)
     assert mg.recover_workspace_authority() == ("wv_overlay_merge_second",)

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from vcs_core import _workspace_authority_pins as workspace_pins
 from vcs_core._errors import InvalidRepositoryStateError
 from vcs_core._identity import read_ground_world_id
+from vcs_core._projection_store import scope_status_is_runtime_open
 from vcs_core._workspace_authority import (
     WorkspaceAuthorityPending,
     clear_pending_workspace_authority,
@@ -68,7 +69,7 @@ def require_source(owner: VcsCore, pending: WorkspaceAuthorityPending, *, publis
         entry = owner.store.require_scope_registry_projection().entries_by_ref.get(pending.scope_ref)
         if (
             entry is None
-            or entry.status != "live"
+            or not scope_status_is_runtime_open(entry.status)
             or (entry.name, entry.instance_id, entry.world_id)
             != (pending.scope_name, pending.scope_instance_id, pending.scope_world_id)
         ):
