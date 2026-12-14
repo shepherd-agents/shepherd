@@ -36,6 +36,10 @@ DERIVED_FROM_CALLABLE_METADATA_KEY = "shepherd.derived_from_callable"
 CEILING_INTENT_DERIVE = "derive"
 CEILING_INTENT_EXPLICIT = "explicit"
 CEILING_INTENT_LITERAL = "literal"
+UNSUPPORTED_PRODUCER = (
+    "Optional producer attribution (produced_by_run or source_identity) is unsupported. "
+    "Register source text or a unique import path without attribution and run by the returned task ID."
+)
 FRAME_BYTES = 16 * 1024 * 1024
 CONTENT_BYTES = 4 * 1024 * 1024
 MANIFEST_BYTES = 1024 * 1024
@@ -92,6 +96,8 @@ class RegistrationRequest:
             raise ValueError("unsupported registration ceiling intent")
         dependencies(data["declared_dependencies"])
         provenance(data["provenance"])
+        if data["provenance"]["produced_by_run"] is not None or data["provenance"]["source_identity"] is not None:
+            raise ValueError(UNSUPPORTED_PRODUCER)
         metadata = record(data["metadata"])
         if CEILING_PROVENANCE_METADATA_KEY in metadata or DERIVED_FROM_CALLABLE_METADATA_KEY in metadata:
             raise ValueError("registration metadata contains a reserved provenance key")

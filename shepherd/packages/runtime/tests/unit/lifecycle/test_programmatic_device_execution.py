@@ -258,8 +258,8 @@ class TestRunExecutorDeviceRouting:
         device.execute.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_in_process_fallback_no_task_source(self) -> None:
-        """Executor's class has _task_source=None: runs in-process."""
+    async def test_isolated_executor_refuses_no_task_source(self) -> None:
+        """Missing source cannot authorize local execution."""
         scope = _make_scope()
         device = _make_mock_device()
         scope.current_device = device
@@ -276,15 +276,16 @@ class TestRunExecutorDeviceRouting:
                 executor=instance.execute,
                 task_name="NoSourceTask",
             ) as lifecycle:
-                await lifecycle.run_executor()
+                with pytest.raises(RuntimeError, match="isolated execution requires"):
+                    await lifecycle.run_executor()
 
             device.execute.assert_not_called()
         finally:
             instance.__class__._task_source = original_source
 
     @pytest.mark.asyncio
-    async def test_in_process_fallback_non_bound_executor(self) -> None:
-        """Lambda (non-bound method) executor: runs in-process."""
+    async def test_isolated_executor_refuses_non_bound_executor(self) -> None:
+        """Plain callables cannot silently run locally on an isolated device."""
         scope = _make_scope()
         device = _make_mock_device()
         scope.current_device = device
@@ -303,9 +304,10 @@ class TestRunExecutorDeviceRouting:
             executor=plain_fn,
             task_name="LambdaTask",
         ) as lifecycle:
-            await lifecycle.run_executor()
+            with pytest.raises(RuntimeError, match="isolated execution requires"):
+                await lifecycle.run_executor()
 
-        assert called
+        assert not called
         device.execute.assert_not_called()
 
     @pytest.mark.asyncio

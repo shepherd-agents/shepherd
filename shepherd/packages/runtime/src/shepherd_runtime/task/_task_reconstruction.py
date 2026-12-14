@@ -56,6 +56,13 @@ SECURE_FORBIDDEN_NAMES = frozenset(
         "globals",
         "locals",
         "vars",
+        "getattr",
+        "setattr",
+        "hasattr",
+        "type",
+        "object",
+        "super",
+        "delattr",
         "dir",
     }
 )
@@ -108,7 +115,7 @@ def secure_reconstruct_task_class(
     *,
     allowed_imports: frozenset[str] = frozenset(),
 ) -> type:
-    """Reconstruct a @task class with RestrictedPython sandboxing."""
+    """Load a trusted local task with advisory checks. Never submit untrusted code here."""
     if not _check_restricted_python_available():
         raise ImportError(
             "RestrictedPython is required for secure reconstruction. Install with: pip install RestrictedPython"
@@ -122,6 +129,23 @@ def secure_reconstruct_task_class(
     violations = validate_task_source(source)
     if violations:
         raise SourceValidationError(violations)
+    # Local reconstruction has no confinement boundary. Reject executable module
+    # and class statements outside the declarative task vocabulary before compilation.
+    for statement in ast.parse(source).body:
+        if isinstance(statement, (ast.Import, ast.ImportFrom)):
+            continue
+        if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant):
+            continue
+        if not isinstance(statement, ast.ClassDef):
+            raise SourceValidationError(["Expected a local task class declaration"])
+        if any(not isinstance(item, ast.Name) or item.id != "task" for item in statement.decorator_list):
+            raise SourceValidationError(["Only the task decorator is supported"])
+        for member in statement.body:
+            if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef, ast.AnnAssign, ast.Pass)):
+                continue
+            if isinstance(member, ast.Expr) and isinstance(member.value, ast.Constant):
+                continue
+            raise SourceValidationError(["Expected a task field or method declaration"])
 
     class PydanticSafeNodeTransformer(RestrictingNodeTransformer):  # type: ignore[misc]
         """Extended transformer that supports Pydantic's annotated assignments."""
@@ -215,9 +239,6 @@ def secure_reconstruct_task_class(
         "__build_class__": __build_class__,
         "isinstance": isinstance,
         "issubclass": issubclass,
-        "type": type,
-        "object": object,
-        "super": super,
         "str": str,
         "int": int,
         "float": float,
@@ -241,9 +262,6 @@ def secure_reconstruct_task_class(
         "repr": repr,
         "hash": hash,
         "callable": callable,
-        "getattr": getattr,
-        "setattr": setattr,
-        "hasattr": hasattr,
         "property": property,
         "staticmethod": staticmethod,
         "classmethod": classmethod,
@@ -297,6 +315,8 @@ def secure_reconstruct_task_class(
     }
 
     if extra_namespace:
+        if any(key.startswith("_") or key in SECURE_FORBIDDEN_NAMES or key in safe_builtins for key in extra_namespace):
+            raise SourceValidationError(["Reserved reconstruction namespace name"])
         _globals.update(extra_namespace)
 
     token = reconstruction_source.set(source)

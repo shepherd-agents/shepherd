@@ -27,7 +27,11 @@ DoctorMode = Literal["core", "claude"]
 )
 @click.pass_context
 def doctor(ctx: click.Context, json_output: bool, backend: WorkspaceBackendOption) -> None:
-    """Check whether the current directory is ready for the quickstart."""
+    """Check workspace access, assemble a scratch runtime and test confined imports.
+
+    Checks the prepared quickstart. No downloads or provider calls are made.
+    Local offline tasks do not require a prepared runtime.
+    """
     if ctx.invoked_subcommand is not None:
         return
     _run_doctor(mode="core", json_output=json_output, backend=backend)
@@ -58,7 +62,12 @@ def _run_doctor(*, mode: DoctorMode, json_output: bool, backend: WorkspaceBacken
     if mode == "claude":
         checks.extend(_claude_checks(probe=probe))
 
-    payload = {"mode": mode, "checks": checks, "ok": all(check["ok"] or not check["required"] for check in checks)}
+    payload = {
+        "mode": mode,
+        "workflow": "prepared-quickstart" if mode == "core" else "prepared-claude",
+        "checks": checks,
+        "ok": all(check["ok"] or not check["required"] for check in checks),
+    }
     if json_output:
         click.echo(json.dumps(payload, indent=2, sort_keys=True))
     else:
@@ -68,7 +77,10 @@ def _run_doctor(*, mode: DoctorMode, json_output: bool, backend: WorkspaceBacken
 
 
 def _core_checks(*, backend: WorkspaceBackendOption) -> list[dict[str, object]]:
+    from shepherd_dialect.workspace_control.runtime_readiness import prepared_runtime_checks
+
     cwd = Path.cwd()
+    git_root = _git_root(cwd)
     checks: list[dict[str, object]] = [
         _check(
             "python",
@@ -76,7 +88,7 @@ def _core_checks(*, backend: WorkspaceBackendOption) -> list[dict[str, object]]:
             f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
         ),
         _check("cwd", cwd.is_dir(), str(cwd)),
-        _check("git", _git_root(cwd) is not None, _git_root(cwd) or "not inside a Git repository"),
+        _check("git", git_root is not None, git_root or "run `shepherd init` in a Git project"),
     ]
 
     vcscore = cwd / ".vcscore"
@@ -84,7 +96,8 @@ def _core_checks(*, backend: WorkspaceBackendOption) -> list[dict[str, object]]:
     if vcscore.exists():
         checks.append(_workspace_activation_check(cwd, backend=backend))
     else:
-        checks.append(_check("workspace", False, "not initialized", required=True))
+        checks.append(_check("workspace", None, "run `shepherd init` first"))
+    checks.extend(_check(item.name, item.ok, item.detail) for item in prepared_runtime_checks())
     return checks
 
 
@@ -136,17 +149,32 @@ def _workspace_activation_check(cwd: Path, *, backend: WorkspaceBackendOption) -
         from shepherd_dialect.workspace_control import ShepherdWorkspace
 
         selected_backend = None if backend == "auto" else backend
-        workspace = ShepherdWorkspace.discover(cwd, activate=True, backend=selected_backend)
+        with ShepherdWorkspace.discover(cwd, activate=True, backend=selected_backend):
+            pass
     except Exception as exc:  # noqa: BLE001
-        return _check("workspace", False, f"activation failed: {exc}", required=True)
-    else:
-        workspace.close()
-        return _check("workspace", True, f"activated with backend={backend}", required=True)
+        return _check("workspace", False, f"workspace access failed: {exc}")
+    # Existing workspaces may use a captured image even when today's scratch image is healthy.
+    from shepherd_dialect.workspace_control.registration_host import load_registration_host
+
+    try:
+        host = load_registration_host(cwd)
+        if host is not None:
+            host.captured_runtime()
+    except Exception as exc:  # noqa: BLE001
+        return _check(
+            "workspace",
+            False,
+            f"registration image check failed: {exc}. Preserve this store and "
+            "initialize a fresh directory with only your project files.",
+        )
+    return _check("workspace", True, f"opened and closed with backend={backend}")
 
 
 def _git_root(cwd: Path) -> str | None:
     import subprocess
 
+    if shutil.which("git") is None:
+        return None
     result = subprocess.run(
         ["git", "rev-parse", "--show-toplevel"],
         cwd=cwd,
@@ -159,16 +187,17 @@ def _git_root(cwd: Path) -> str | None:
     return result.stdout.strip() or None
 
 
-def _check(name: str, ok: bool, detail: object, *, required: bool = True) -> dict[str, object]:
-    return {"name": name, "ok": bool(ok), "detail": detail, "required": required}
+def _check(name: str, ok: bool | None, detail: object, *, required: bool = True) -> dict[str, object]:
+    status = "untested" if ok is None else "passed" if ok else "failed"
+    return {"name": name, "status": status, "ok": ok, "detail": detail, "required": required}
 
 
 def _emit_human(payload: dict[str, Any]) -> None:
-    click.echo(f"Shepherd doctor ({payload['mode']})")
+    click.echo(f"Shepherd doctor ({payload['workflow']})")
     for check in payload["checks"]:
-        mark = "ok" if check["ok"] else "fail"
+        mark = check["status"]
         required = "" if check["required"] else " (optional)"
-        click.echo(f"  {mark:4s} {check['name']}{required}: {check['detail']}")
+        click.echo(f"  {mark:8s} {check['name']}{required}: {check['detail']}")
     if payload["ok"]:
         click.echo("\nReady.")
     else:

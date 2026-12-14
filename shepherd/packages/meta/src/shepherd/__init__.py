@@ -71,7 +71,7 @@ if TYPE_CHECKING:
         WorkspaceTask,
     )
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 # The handle surface, resolved lazily (PEP 562). Every name here lives in
 # ``shepherd_dialect.workspace_control``. Its own lazy exports keep declaration

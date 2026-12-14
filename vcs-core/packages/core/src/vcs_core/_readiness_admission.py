@@ -176,7 +176,7 @@ def workspace_authority_operation_journal_recovery_targets(owner: VcsCore) -> tu
         operation_id
         for item in probe_workspace_authority_pending(owner._repo_path)
         if item.health.presence == "present"
-        and isinstance((operation_id := item.fields.get("operation_id")), str)
+        and isinstance((operation_id := item.fields.get("publication_operation_id")), str)
         and operation_id
     }
     if not operation_ids or not default_world_storage_exists(owner._repo_path):

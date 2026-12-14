@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.resources
 import json
 import runpy
@@ -135,6 +136,30 @@ def test_world_channel_quickstart_runs_from_initialized_workspace(
     init_result = CliRunner().invoke(shepherd_cli, ["init", str(root)])
     assert init_result.exit_code == 0, init_result.output
 
+    def inventory() -> dict[str, str]:
+        # The separate activation check may refresh the existing session owner record.
+        return {
+            path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in root.rglob("*")
+            if path.is_file() and path != root / ".vcscore/session.lock"
+        }
+
+    monkeypatch.chdir(root)
+    before = inventory()
+    readiness = CliRunner().invoke(shepherd_cli, ["doctor", "--json"])
+    assert readiness.exit_code == 0, readiness.output
+    checks = {item["name"]: item["status"] for item in json.loads(readiness.output)["checks"]}
+    for check in (
+        "workspace",
+        "prepared-host",
+        "interpreter-layer",
+        "runtime-packages",
+        "runtime-assembly",
+        "confined-imports",
+    ):
+        assert checks[check] == "passed"
+    assert inventory() == before
+
     proc = subprocess.run(
         [sys.executable, str(QUICKSTART_EXAMPLES / "world_channel.py")],
         cwd=root,
@@ -151,7 +176,6 @@ def test_world_channel_quickstart_runs_from_initialized_workspace(
     assert summary["preview"] == "Hello from a Shepherd retained output.\n"
     assert summary["settlement"] == "released"
 
-    monkeypatch.chdir(root)
     show = CliRunner().invoke(shepherd_cli, ["run", "show", "--latest", "--json"])
     assert show.exit_code == 0, show.output
     assert json.loads(show.output)["run_ref"] == summary["run_ref"]

@@ -368,3 +368,17 @@ class TaskWithDunders(BaseModel):
         assert task_class is not None
         assert hasattr(task_class, "__str__")
         assert hasattr(task_class, "__repr__")
+
+
+@pytest.mark.parametrize("name", ["getattr", "setattr", "hasattr", "delattr", "type", "object", "super"])
+def test_reflective_names_are_unavailable_in_local_declarations(name):
+    """These names must be refused even if the method is never invoked."""
+    source = SIMPLE_TASK + f"\n    def read(self):\n        return {name}\n"
+    with pytest.raises(SecurityError):
+        secure_reconstruct_task_class(source)
+
+
+def test_reserved_namespace_cannot_be_replaced():
+    """Host-supplied helpers must preserve guard ownership."""
+    with pytest.raises(SecurityError):
+        secure_reconstruct_task_class(SIMPLE_TASK, extra_namespace={"_getattr_": None})

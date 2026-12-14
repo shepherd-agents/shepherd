@@ -55,6 +55,13 @@ def init(
     if not workspace.is_dir():
         raise click.ClickException(f"{workspace} is not a directory")
 
+    if (workspace / ".vcscore").exists():
+        from shepherd_dialect.host_bootstrap import WorkspaceInitError, check_workspace_schema
+
+        try:
+            check_workspace_schema(workspace)
+        except WorkspaceInitError as exc:
+            raise click.ClickException(str(exc)) from exc
     git_state = _ensure_git_workspace(workspace, init_git=init_git)
     vcscore_state, adopted_count = _initialize_vcscore(
         workspace,
@@ -72,10 +79,16 @@ def init(
     else:
         click.echo(f"  adoption: {adopt} ({adopted_count} filesystem change(s))")
     click.echo()
-    click.echo("Next:")
+    click.echo("For the prepared quickstart (CPython 3.12 on a supported ARM64 host):")
+    click.echo("  shepherd runtime install")
+    click.echo("  shepherd doctor")
     click.echo("  sp demo write quickstart > quickstart_demo.py")
     click.echo("  python quickstart_demo.py")
     click.echo("  sp run list")
+    click.echo("  sp run changeset --latest")
+    click.echo("For a local task without a prepared runtime:")
+    click.echo("  sp demo write offline-task > local.py")
+    click.echo("  python local.py")
 
 
 def _ensure_git_workspace(workspace: Path, *, init_git: bool) -> str:

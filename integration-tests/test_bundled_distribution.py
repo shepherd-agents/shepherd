@@ -15,7 +15,7 @@ def builder():
     return module
 
 
-def test_bundle_preserves_checker_registration_resources_and_dependency_bounds(tmp_path, monkeypatch):
+def test_bundle_preserves_runtime_entry_points_and_dependency_bounds(tmp_path, monkeypatch):
     """Keep registration, resources and tested bounds in the consolidated metadata."""
     module = builder()
     stage = tmp_path / "stage"
@@ -23,14 +23,14 @@ def test_bundle_preserves_checker_registration_resources_and_dependency_bounds(t
     module.stage(module.DEFAULT_VERSION)
     project = tomllib.loads((stage / "pyproject.toml").read_text())["project"]
     assert project["version"] == module.DEFAULT_VERSION
-    checker = "shepherd_citation_checker"
-    assert project["entry-points"]["shepherd.packages"]["citation_checker"] == checker + ".registration"
-    assert project["scripts"]["shepherd-check-citations"] == checker + ".cli:main"
-    assert (stage / "src" / checker / "reviewer.md").is_file()
-    assert not (stage / "src" / checker / "evaluation").exists()
+    assert "shepherd.packages" not in project["entry-points"]
+    assert set(project["scripts"]) == {"shepherd", "sp", "vcs-core"}
+    assert not (stage / "src" / "shepherd_citation_checker").exists()
+    assert "PyYAML>=6.0" in project["dependencies"]
+    assert set(project["optional-dependencies"]) == {"claude", "openai", "all"}
+    assert "shepherd.run_driver" in project["entry-points"]["vcscore.substrate_plugins"]
     workspace = tomllib.loads((module.REPO / "shepherd/packages/providers/pyproject.toml").read_text())
     assert project["optional-dependencies"]["claude"] == workspace["project"]["optional-dependencies"]["claude"]
-    assert project["optional-dependencies"]["citation-checker"] == ["pdfplumber>=0.11,<0.12", "beautifulsoup4>=4.12,<5"]
     assert all(
         not requirement.startswith(("shepherd-", "vcs-core", "commons-vcs")) for requirement in project["dependencies"]
     )

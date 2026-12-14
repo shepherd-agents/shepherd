@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "shepherd-providers"
-version = "0.3.0"
+version = "0.4.0"
 description = "Provider implementations for shepherd-core (Claude, OpenAI)"
 license = { text = "MIT" }
 readme = "README.md"

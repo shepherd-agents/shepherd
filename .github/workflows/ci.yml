@@ -43,10 +43,8 @@ jobs:
           uv run pytest -q
           shepherd/integration-tests/test_import_boundaries.py
           shepherd/packages/kernel-v3-reference/tests/test_import_boundaries.py
-      - name: Citation-checker package regressions (offline)
-        run: |
-          make test-citation-checker
-          uv run pytest integration-tests/test_bundled_distribution.py -q
+      - name: Distribution and handoff tests
+        run: uv run pytest integration-tests/test_bundled_distribution.py integration-tests/test_release_handoff.py -q
       - name: Boundary + run-path guards
         # Previously documented-deferred: these failed against live public source
         # until the 0.2.0 export landed the WS-A boundary-seam and run-path
@@ -91,12 +89,15 @@ jobs:
     # once the portable "copy" carrier lands (or install fuse-overlayfs and pass
     # `--backend fuse`).
     runs-on: macos-latest
+    env:
+      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
       - run: uv sync --all-packages --all-groups --all-extras
+      - run: uv run shepherd runtime install
       - name: Deterministic spine (baseline)
         run: make baseline
       - name: Quickstart integration test
@@ -141,12 +142,15 @@ jobs:
     # added once verified there).
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: macos-latest
+    env:
+      UV_PYTHON: "3.12"
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
       - run: uv sync --all-packages --all-groups --all-extras
+      - run: uv run shepherd runtime install
       - name: vcs-core unit + contract suites
         run: >
           uv run pytest -q
@@ -154,3 +158,44 @@ jobs:
           vcs-core/packages/core/tests/contract
       - name: Dialect suite (workspace-control + Lane C)
         run: uv run --directory shepherd/packages/dialect pytest -q
+
+
+  installed:
+    name: Installed distributions on Python ${{ matrix.python }}
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.12', '3.13', '3.14']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: '0.11.7'
+      - name: Build and verify both archives
+        run: uv run --no-project --python 3.12 python packaging/shepherd-ai/build.py
+      - name: Run clean consumers outside the checkout
+        env:
+          TEST_PYTHON: ${{ matrix.python }}
+        run: |
+          unset PYTHONPATH PYTHONHOME VIRTUAL_ENV VCS_CORE_NESTED_OPERATIONS
+          for file in "$PWD"/dist/shepherd_ai-*; do
+            (
+              scratch=$(mktemp -d)
+              cd "$scratch"
+              uv venv --python "$TEST_PYTHON" env
+              uv pip install --python env/bin/python "$file"
+              uv pip check --python env/bin/python
+              smoke="$GITHUB_WORKSPACE/packaging/shepherd-ai/smoke.py"
+              if [[ "$TEST_PYTHON" == 3.12 ]]; then
+                export SHEPHERD_INTERPRETER_LAYERS="$scratch/layers"
+                env/bin/shepherd runtime install
+                env/bin/python -I "$smoke" --prepared
+                env/bin/python -I "$GITHUB_WORKSPACE/examples/workspace-handles/continue_after_apply.py"
+              else
+                env/bin/python -I "$smoke"
+              fi
+            )
+          done

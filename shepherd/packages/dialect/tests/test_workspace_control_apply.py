@@ -254,6 +254,31 @@ def test_settle_then_refork_uses_current_workspace_frontier(
         third.apply()
 
 
+@pytest.mark.prepared_native
+@pytest.mark.workspace_native_jail
+@pytest.mark.parametrize("prefix", ["", "src/data/"], ids=["flat", "nested"])
+def test_sibling_apply_then_refork_uses_merged_workspace_tree(
+    copied_apply_workspace: Callable[[], PreparedApplyWorkspace], prefix: str
+) -> None:
+    """A three-way application creates a tree in the workspace substrate, outside the scalar store."""
+    copied = copied_apply_workspace()
+    with demo_workspace(str(copied.root), keep=True) as ws:
+        task, repo = _prepared_from_copy(ws, copied)
+        first = _run(task, repo, prefix + "a.txt", "A").output()
+        second = _run(task, repo, prefix + "b.txt", "B").output()
+        first.select()
+        receipt = second.refresh().apply().settlement
+        assert receipt.applied_head != receipt.candidate_head
+
+    with demo_workspace(str(copied.root), keep=True) as ws:
+        third = _run(ws.tasks.task(_PATH_TASK_ID), ws.git_repo(), prefix + "c.txt", "C").output()
+        assert third.changeset().changed_paths == (prefix + "c.txt",)
+        third.select()
+        world = ws.git_repo().basis.world_oid
+        for path, content in (("a.txt", b"A"), ("b.txt", b"B"), ("c.txt", b"C")):
+            assert read_world_workspace_file(ws.mg._world_storage(), world, prefix + path) == content
+
+
 @pytest.mark.parametrize(("verb", "action"), [("select", "selected"), ("apply", "applied")])
 @pytest.mark.prepared_native
 @pytest.mark.workspace_native_jail

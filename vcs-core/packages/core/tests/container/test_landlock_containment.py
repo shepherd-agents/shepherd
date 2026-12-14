@@ -1,7 +1,7 @@
 # under-test: vcs_core._landlock_containment
 """B2b — Linux Landlock ContainmentBackend (real, container-verified).
 
-Run via ``make test_container`` (privileged Podman, kernel >=5.13). These assert the real
+Run via ``make test_container`` (privileged Podman, Landlock ABI >=7). These assert the real
 Landlock syscall denial and the exit-code-aware fail-closed probe. Marked ``container`` +
 Linux-gated: the default container seccomp profile can block the Landlock syscalls (444-446),
 so they need the privileged image; on macOS they skip.
@@ -30,7 +30,7 @@ def test_landlock_available_and_protocol_conformant() -> None:
     assert ok, why
     assert backend.name == "landlock"
     assert backend.enforcement_tier == "native-syscall-deny"
-    assert landlock_abi() >= 1
+    assert landlock_abi() >= 7
 
 
 def test_landlock_profile_for_readonly_vs_permissive(tmp_path) -> None:
@@ -104,3 +104,17 @@ def test_landlock_probe_catches_readonly_mislowered_to_writable(tmp_path) -> Non
     mislowered = backend.profile_for((str(tmp_path),), allow_network=True)
     with pytest.raises(JailNotEstablished):
         backend.probe(mislowered, tmp_path, writable_roots=())
+
+
+def test_landlock_existing_file_sizes_follow_grants(tmp_path) -> None:
+    """Only an explicitly writable fixture may be resized."""
+    backend = LandlockContainmentBackend()
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    profile = backend.profile_for((str(allowed),), allow_network=False)
+    for directory, expected in ((allowed, b"ab"), (tmp_path, b"abc")):
+        path = directory / "document"
+        path.write_bytes(b"abc")
+        result = backend.launch(profile, tmp_path, ["/usr/bin/truncate", "-s", "2", str(path)])
+        assert (result.returncode == 0) is (directory == allowed)
+        assert path.read_bytes() == expected

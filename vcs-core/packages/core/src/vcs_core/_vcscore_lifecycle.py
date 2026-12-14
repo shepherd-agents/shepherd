@@ -76,7 +76,6 @@ from vcs_core._substrate_tree_read import read_substrate_workspace_file
 from vcs_core._vcscore_admission import mutation_admission
 from vcs_core._workspace_authority import (
     WorkspaceAuthorityPending,
-    clear_pending_workspace_authority_for_scope,
     pending_workspace_authority_records,
 )
 from vcs_core.substrates import FilesystemSubstrate
@@ -182,6 +181,7 @@ def activate(
             for substrate in owner._lifecycle_substrates:
                 cast("Any", substrate).activate()
             owner._ground = owner._make_ground_scope()
+            owner._reconcile_workspace_authority_pins()
             owner._patch_manager.install_substrates(owner._lifecycle_substrates)
 
             lifecycle_run = _lifecycle_state(owner).current_or_read()
@@ -871,7 +871,10 @@ def _snapshot_discard_effects_locked(owner: VcsCore, scope: ScopeInfo, parent: S
 
 
 def _snapshot_seal_effects_locked(
-    owner: VcsCore, scope: ScopeInfo, parent: ScopeInfo, seal_origin: tuple[str, str] | None = None,
+    owner: VcsCore,
+    scope: ScopeInfo,
+    parent: ScopeInfo,
+    seal_origin: tuple[str, str] | None = None,
 ) -> None:
     for substrate in owner._lifecycle_substrates:
         if not isinstance(substrate, ContainmentSubstrate):
@@ -887,9 +890,14 @@ def _snapshot_seal_effects_locked(
                 operation_kind=f"{substrate.name}.seal_snapshot",
                 operation_label=f"{substrate.name}-seal-snapshot",
                 operation_metadata=(
-                    {"seal_owner": seal_origin[0], "execution_id": seal_origin[1], "seal_parent": parent.ref,
-                     "seal_creation": scope.creation_oid}
-                    if seal_origin is not None and substrate.name == "filesystem" else None
+                    {
+                        "seal_owner": seal_origin[0],
+                        "execution_id": seal_origin[1],
+                        "seal_parent": parent.ref,
+                        "seal_creation": scope.creation_oid,
+                    }
+                    if seal_origin is not None and substrate.name == "filesystem"
+                    else None
                 ),
                 workspace_driver_command="overlay-merge" if substrate.name == "filesystem" else None,
                 workspace_effect_overlay=substrate.name == "filesystem",
@@ -2111,7 +2119,11 @@ def discard(owner: VcsCore, scope: ScopeInfo) -> str:
 
 
 def seal(
-    owner: VcsCore, scope: ScopeInfo, *, output_binding: str | None = None, seal_origin: tuple[str, str] | None = None,
+    owner: VcsCore,
+    scope: ScopeInfo,
+    *,
+    output_binding: str | None = None,
+    seal_origin: tuple[str, str] | None = None,
 ) -> SealResult:
     with owner._lock:
         _admission(owner).require_lifecycle_mutation_allowed("seal")
@@ -2181,7 +2193,7 @@ def archive_orphaned_scopes(owner: VcsCore, *, exclude_refs: Collection[str] = (
                     owner._store.discard(scope)
                 _publish_scope_registry_status_locked(owner, scope=scope, status="discarded")
                 owner._discard_v2_scope_world(scope)
-                clear_pending_workspace_authority_for_scope(owner._repo_path, ref)
+                owner._retire_discarded_workspace_authority(scope)
                 archived.append(scope.name)
             except Exception:  # noqa: BLE001
                 remaining_refs.append(ref)

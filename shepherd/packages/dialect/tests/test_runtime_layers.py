@@ -517,3 +517,114 @@ def test_a_runtime_package_named_like_the_standard_library_refuses(
     monkeypatch.setattr(packages.importlib.metadata, "distribution", found.__getitem__)
     with pytest.raises(ValueError, match="standard-library name"):
         select_runtime_packages(("shadow",), ())
+
+
+def test_verify_detects_same_size_layer_drift_and_repair(release) -> None:
+    _pinned, archive = release
+    tree = install_interpreter_layer(archive)
+    assert runtime_release.verify_interpreter_layer() == tree
+    module = tree / "lib/python3.12/os.py"
+    module.chmod(0o644)
+    module.write_bytes(b"import abc\n")
+    module.chmod(0o444)
+    assert module.stat().st_size == len(MEMBERS["python/lib/python3.12/os.py"])
+    with pytest.raises(ValueError, match="shepherd runtime install"):
+        runtime_release.verify_interpreter_layer()
+    install_interpreter_layer(archive)
+    assert runtime_release.verify_interpreter_layer() == tree
+
+
+def test_warm_install_refuses_wrong_explicit_archive_without_replacing_layer(release, tmp_path: Path) -> None:
+    _pinned, archive = release
+    tree = install_interpreter_layer(archive)
+    wrong = tmp_path / "corrupt.tar.gz"
+    wrong.write_bytes(b"wrong archive")
+    with pytest.raises(ValueError, match="not the pinned"):
+        install_interpreter_layer(wrong)
+    assert runtime_release.verify_interpreter_layer() == tree
+
+
+def test_cold_download_uses_pinned_url_and_reuses_cache(release, monkeypatch: pytest.MonkeyPatch) -> None:
+    pinned, archive = release
+    downloads = []
+
+    def fetch(url: str, *, timeout: int) -> io.BytesIO:
+        downloads.append((url, timeout))
+        return io.BytesIO(archive.read_bytes())
+
+    monkeypatch.delenv(runtime_release.ARCHIVE_ENV, raising=False)
+    monkeypatch.setattr(runtime_release.urllib.request, "urlopen", fetch)
+    tree = install_interpreter_layer()
+    assert runtime_release.verify_interpreter_layer() == tree
+    assert install_interpreter_layer() == tree
+    assert downloads == [(pinned.url, 300)]
+    assert (tree.parent / "archives" / pinned.archive).read_bytes() == archive.read_bytes()
+
+
+@pytest.mark.parametrize("failure", ["layer", "distribution", "assembly", "launch", None])
+def test_preflight_reports_first_failed_stage_and_cleans_private_runtime(
+    release, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None
+) -> None:
+    """Real copy, record and worker verification. Substitute the host and launcher only."""
+    from shepherd_dialect.workspace_control import runtime_readiness as readiness
+
+    _pinned, archive = release
+    if failure != "layer":
+        install_interpreter_layer(archive)
+    else:
+        assert not runtime_release.default_layer_root().exists()
+    site = tmp_path / "site"
+    found = {"sample": _dist(site, "sample", {"sample.py": b"n = 1\n"})}
+    monkeypatch.setattr(packages.importlib.metadata, "distribution", found.__getitem__)
+    monkeypatch.setattr(
+        preparation_runtime, "select_runtime_packages", lambda: select_runtime_packages(("sample",), ())
+    )
+    if failure == "distribution":
+        (site / "sample.py").write_bytes(b"n = 2\n")
+    facts = {"system_profile": preparation_runtime.PROFILE, "abi": "cpython-312-darwin", "python_version": "3.12.13"}
+    monkeypatch.setattr(readiness, "require_prepared_host", lambda: facts)
+    if failure == "assembly":
+
+        def refuse_finish(_destination):
+            raise ValueError("runtime assembly refused")
+
+        monkeypatch.setattr(preparation_runtime, "_finish_assembly", refuse_finish)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(readiness.tempfile, "tempdir", str(scratch))
+    launches = []
+
+    def launcher(root: Path, profile: str) -> None:
+        launches.append(profile)
+        assert root.is_absolute()
+        assert root.is_relative_to(scratch.resolve())
+        assert root.parent.stat().st_mode & 0o077 == 0
+        assert (root / "packages/sample.py").read_bytes() == b"n = 1\n"
+        assert (root / preparation_runtime.BOOTSTRAP).is_file()
+        if failure == "launch":
+            raise RuntimeError("launch refused")
+
+    monkeypatch.setattr(readiness, "prime_prepared_runtime", launcher)
+    checks = {check.name: check for check in readiness.prepared_runtime_checks()}
+    assert not list(scratch.iterdir())
+    if failure == "layer":
+        assert not runtime_release.default_layer_root().exists()
+    assert launches == ([preparation_runtime.PROFILE] if failure in (None, "launch") else [])
+    if failure is None:
+        assert all(item.ok for item in checks.values()), checks
+        return
+    stage, hint = {
+        "layer": ("interpreter-layer", "shepherd runtime install"),
+        "distribution": ("runtime-packages", "Reinstall shepherd-ai"),
+        "assembly": ("runtime-assembly", "host runtime libraries"),
+        "launch": ("confined-imports", "execution permissions"),
+    }[failure]
+    ordered = list(checks)
+    failed_index = ordered.index(stage)
+    assert checks[stage].ok is False, checks
+    assert hint in checks[stage].detail, checks
+    assert all(checks[name].ok is True for name in ordered[:failed_index])
+    assert all(checks[name].ok is None for name in ordered[failed_index + 1 :])
+    if failure == "distribution":
+        assert "sample.py" in checks[stage].detail
+        assert "RECORD" in checks[stage].detail

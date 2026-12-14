@@ -136,7 +136,9 @@ class LiteLLMProvider(Provider):
         )
 
     def set_device(self, device: Any) -> None:
-        """Set the container device for tool execution."""
+        """Bind tools to a synchronous device, or explicitly select local execution with None."""
+        if device is not None and not callable(getattr(device, "exec_sync", None)):
+            raise TypeError("LiteLLM tool execution requires a device with exec_sync")
         self._device = device
 
     async def execute_sdk(
@@ -354,11 +356,11 @@ class LiteLLMProvider(Provider):
 
     def _exec_bash(self, command: str) -> str:
         """Execute a bash command via device or local subprocess."""
-        if self._device and hasattr(self._device, "exec_sync"):
+        if self._device is not None:
             result = self._device.exec_sync(command)
             return f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}\nexit_code: {result.return_code}"
 
-        # Local fallback
+        # No bound device
         try:
             r = subprocess.run(
                 ["bash", "-c", command],
@@ -379,7 +381,7 @@ class LiteLLMProvider(Provider):
 
     def _exec_read(self, path: str) -> str:
         """Read a file."""
-        if self._device and hasattr(self._device, "exec_sync"):
+        if self._device is not None:
             result = self._device.exec_sync(f"cat {path}")
             return result.stdout if result.return_code == 0 else f"Error: {result.stderr}"
         try:
@@ -390,7 +392,7 @@ class LiteLLMProvider(Provider):
 
     def _exec_write(self, path: str, content: str) -> str:
         """Write a file."""
-        if self._device and hasattr(self._device, "exec_sync"):
+        if self._device is not None:
             # Escape content for shell
             escaped = content.replace("'", "'\\''")
             result = self._device.exec_sync(f"cat > {path} << 'LITELLM_EOF'\n{escaped}\nLITELLM_EOF")

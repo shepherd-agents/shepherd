@@ -35,10 +35,12 @@ from vcs_core._retained_output_settlement import read_retained_output_settlement
 from vcs_core._substrate_store import SUBSTRATE_REVISION_METADATA_PATH
 from vcs_core._substrate_tree_read import read_substrate_workspace_file
 from vcs_core._workspace_adoption import adopt_workspace_baseline
+from vcs_core._workspace_authority import _pending_path as pending_workspace_authority_path
+from vcs_core._workspace_authority import pending_workspace_authority_records
 from vcs_core._workspace_materialization import WORKSPACE_CHECKPOINT_REF, read_checkpoint
 from vcs_core._world_installation import SubstrateStoreSpec
 from vcs_core._world_operation_builder import CandidateSelection, OperationFinalBuilder
-from vcs_core._world_refs import operation_journal_ref
+from vcs_core._world_refs import operation_journal_ref, world_pin_ref
 from vcs_core._world_storage_installation import DEFAULT_WORKSPACE_STORE_ID, open_or_init_default_world_storage
 from vcs_core._world_storage_manager import (
     WorldStorageManager,
@@ -95,6 +97,8 @@ __all__ = [
     "local_preparation_profile",
     "open_or_init_default_world_storage",
     "operation_journal_ref",
+    "pending_workspace_authority_path",
+    "pending_workspace_authority_records",
     "permission_plan_digest",
     "read_checkpoint",
     "read_materialization_run",
@@ -108,6 +112,7 @@ __all__ = [
     "stored_preparation_fixture",
     "workspace_materialization_module",
     "workspace_state_revision_payload",
+    "world_pin_ref",
     "write_dirty_flag",
     "write_materialization_run",
     "write_pending_authority_settlement",

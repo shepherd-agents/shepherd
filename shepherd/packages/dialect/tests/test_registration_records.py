@@ -265,3 +265,14 @@ def test_request_accepts_writable_policy_without_issuing_authority():
     )
     assert request.to_json()["intrinsic_policy"] == {"may_default": "ReadWrite"}
     assert "authority" not in request.to_json()
+
+
+@pytest.mark.parametrize(
+    ("producer", "identity"),
+    [("run-1", None), (None, "world:" + "1" * 40 + ":path:work.py"), ("run-1", "world:" + "1" * 40 + ":path:work.py")],
+)
+def test_inert_registration_request_refuses_producer_attribution(producer, identity):
+    data = request_value()
+    data["provenance"].update(produced_by_run=producer, source_identity=identity)
+    with pytest.raises(ValueError, match="producer attribution"):
+        RegistrationRequest.from_json(data)

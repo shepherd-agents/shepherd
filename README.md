@@ -25,166 +25,89 @@ reversibility, and supervision. It records agent runs as durable, inspectable
 execution traces, with retained workspace outputs that can be reviewed before
 they are selected, applied, released, or discarded.
 
-> **Platforms.** Shepherd requires **Python 3.11+**. OS-level grant enforcement
-> is executed on **both macOS** (Seatbelt) and **Linux** (Landlock, in a privileged
-> container). **Windows is unsupported** (enforcement would be
-> advisory-only at best) — use **WSL**.
+**Early alpha, fresh projects only.** Start in a new directory. Keep earlier stores and ordinary
+files intact. An unsupported schema requires a fresh workspace. No migration is provided.
 
 ## Installation
 
-```bash
-pip install shepherd-ai
-```
+Use a virtual environment and CPython 3.11–3.14 for local tasks. Prepared execution requires
+CPython 3.12 on ARM64 macOS with Seatbelt or ARM64 Linux with Landlock ABI 7+ running
+unprivileged with no active capabilities. Run the checks below before registering tasks.
 
-Working on Shepherd itself? Install the local editable closure instead:
-`python -m venv .venv && . .venv/bin/activate && pip install -r requirements-dev.txt`
-(see [CONTRIBUTING.md](https://github.com/shepherd-agents/shepherd/blob/main/CONTRIBUTING.md)).
+```bash
+python -m pip install shepherd-ai
+```
 
 ## Quickstart
 
-Shepherd is an agent framework: a task's implementation can be a sandboxed
-agent, and its work comes back as a **reviewable proposal** — nothing touches
-your files until you accept it. Here the whole body of a task *is* a Claude
-agent.
-
-> Needs the `claude` CLI — signed in (a Claude subscription works) or with an
-> `ANTHROPIC_API_KEY`. Neither? Jump to the
-> [Offline Quickstart](#offline-quickstart) — it runs keyless.
->
-> On a subscription, a sandboxed run is most reliable with a long-lived token:
-> `export CLAUDE_CODE_OAUTH_TOKEN=$(claude setup-token)`. A short-lived signed-in
-> session can't be refreshed from inside the sandbox, so it may work
-> interactively yet fail here — `shepherd doctor claude` (add `--probe` for a real
-> auth round-trip under Shepherd's config, in the parent — not a jailed run) tells
-> you which credential you have before you run. If Claude returns an org-policy
-> error (HTTP 403), that's an account/organization limit, not a login problem — a
-> different key or your org admin is the fix. And an outright `claude` CLI hang
-> (e.g. a stale version) surfaces as a budget timeout, not an auth error.
-
-A task is a plain Python function with **no body**; the signature and docstring
-are the contract the agent fulfils at runtime — including its permissions:
-`repo: sp.GitRepo` is the explicit writable workspace-handle grant that lets the
-agent write the repository (see
-[Permissions](#permissions-the-signature-is-the-permission-surface)):
-
-```python
-def write_program(
-    repo: sp.GitRepo,
-    prompt: str,
-    output_path: str = "program.py",
-) -> None:
-    """Write a small, self-contained Python program that does what `prompt` asks.
-
-    Save it to output_path. It must run with plain `python3`, read no input,
-    and finish on its own within about ten seconds.
-    """
-```
-
-Set up a scratch workspace and check the agent lane is ready:
+For a local task without credentials, a managed workspace or a runtime download, run
 
 ```bash
-mkdir /tmp/agent-task && cd /tmp/agent-task
-shepherd init             # turn this directory into a Shepherd workspace
-shepherd doctor claude    # confirm claude CLI, sign-in/key, and sandbox are ready
+shepherd demo write offline-task > local.py
+python local.py
 ```
 
-Fetch the demo and let the agent work (about a minute):
+The result is a release-note string. Local Python executes with your own privileges.
+
+### Prepared workspace
+
+From a fresh project directory, install the verified interpreter, initialize the workspace and
+check the actual runtime assembly and confined imports.
+
+```bash
+shepherd runtime install
+shepherd init
+shepherd doctor
+shepherd demo write quickstart > demo.py
+python demo.py
+shepherd run list
+shepherd run changeset --latest
+shepherd run changeset --latest --read SHEPHERD_QUICKSTART.txt
+```
+
+For an offline installation, pass `--archive PATH` to `shepherd runtime install` with the
+matching pinned archive. The installer verifies its digest and can repair a damaged installation.
+`shepherd doctor --json` reports which steps failed or remain untested.
+
+The quickstart registers explicit source and uses the deterministic static provider with
+advisory placement. It releases the note without changing the checkout. You can still read the
+retained bytes. The [continuation example](examples/workspace-handles/continue_after_apply.py)
+uses jailed Python tasks. It selects one result, merges another and shows what the next task sees.
+Only `vcs-core push` writes selected content to the checkout. Preview it with `vcs-core push --dry-run`.
+
+Use `shepherd run list --json` for full run IDs. After an interruption while sealing a task,
+inspect the exact run with `shepherd run repair --seal RUN_ID`. When it identifies an unsealed
+child you want to discard, repeat with `--cancel`. This archives that child and closes its run.
+It cannot settle a retained proposal or recover arbitrary process failures.
+
+### Optional Claude example
+
+Use a fresh prepared project on macOS ARM64, the Claude CLI and an authorized account.
+`shepherd doctor claude` checks local readiness. An explicit `--probe` makes a live request.
+Review generated code and expected costs before running the example.
 
 ```bash
 shepherd demo write agent-task > agent_task.py
 python agent_task.py
+shepherd run changeset --latest
 ```
 
-The generated driver submits that plain declaration as explicit source, registers it before any
-provider call, and runs by its stable task ID. Importing the driver does not probe auth or open a
-workspace.
-
-The agent writes `donut.py` — but not into your directory. It lands as a
-**retained output**: a proposal held safely to one side, which you can run
-without applying anything:
-
-```bash
-shepherd run changeset --latest --read donut.py | python3 -
-```
-
-Ten seconds of spinning ASCII donut, straight out of the retained output. If
-you like it, keep it; if not, throw it away — the trace remembers either way
-(the demo prints both commands with the real run id):
-
-```bash
-shepherd run select <run-ref>     # keep it
-shepherd run apply  <run-ref>     # ...or merge it onto a workspace that moved on
-shepherd run discard <run-ref>    # ...or not
-```
-
-Edit `PROMPT` in `agent_task.py` and re-run to ask for anything else — the
-contract stays the same. For an agent that edits existing files, see
-`shepherd demo write claude-readme`.
-
-## Offline Quickstart
-
-No API key required. This runs the same retained-output machinery through
-Shepherd's deterministic provider — the agent lane above, minus the agent.
-
-Task registration requires a supported native preparation environment, even when
-the task's execution uses advisory placement:
-
-```bash
-mkdir /tmp/shepherd-quickstart && cd /tmp/shepherd-quickstart
-
-shepherd init                                  # turn this directory into a workspace
-shepherd demo write quickstart > quickstart_demo.py
-python quickstart_demo.py                      # register + run a task, retaining its result
-
-shepherd run list                              # the run and its status
-shepherd run changeset --latest                # what it wrote, kept as a retained output
-```
-
-Inspect the full record with `shepherd run show --latest` (add `--json` to any
-read command for the durable machine payload); see the
-[docs](https://docs.shepherd-agents.ai/) for backend selection and the complete
-`run` surface.
+Inspect the output and use its full run ID with `shepherd run select RUN_ID` to advance
+the managed workspace or `shepherd run discard RUN_ID` to decline it. When the managed workspace
+has advanced independently, `shepherd run apply RUN_ID` can merge disjoint paths.
 
 ## Permissions: the signature is the permission surface
 
-For the common single-workspace writer, `repo: sp.GitRepo` is the clean spelling:
-an explicit read-write handle grant. Use `May[GitRepo, ReadOnly]` when a task
-must inspect without mutating; an unannotated `repo` parameter is just an
-ordinary value parameter, not a handle.
+For registered declarations, a parameter annotated with `GitRepo` requests read-write
+access. Use `May[GitRepo, ReadOnly]` to request read access. An unannotated parameter
+is an ordinary value. Inspect the resolved declaration with `shepherd task show TASK_ID`.
 
-A task can also declare a read-only or read-write grant **per bound repository**,
-in its signature:
-
-```python
-from shepherd import task, May, GitRepo, ReadOnly, ReadWrite
-
-@task
-def apply_documented_fix(
-    docs:    May[GitRepo, ReadOnly],   # read-only: writes refused at the OS
-    backend: May[GitRepo, ReadWrite],  # writable root
-    issue:   str,
-) -> None: ...
-```
-
-On a jailed device the grant is compiled to that run's writable roots and
-**enforced at the native syscall jail** (macOS Seatbelt; Linux Landlock): a
-write to a `ReadOnly`-granted repository, or to any managed path not covered by
-a `ReadWrite` grant, is refused at the syscall — before the last undo point, not
-advised and not caught only at a merge gate. Reading the signature *is* reading
-the permission surface, and `shepherd task show` renders it expanded. Grants are
-whole-profile per binding (a bound repository is entirely writable or entirely
-read-only). Bindings are named with `ws.bind(root="backend/", name="backend")`
-and passed to a run with `workspace.run(task, bindings={...})`; each run's world
-output is inspected per binding with `run.changeset(name="backend")` and settled
-once with `select` / `apply` / `release` / `discard` (`apply` three-way-merges a
-candidate onto a workspace that already moved on, when their changes are
-path-disjoint).
-
-> **Scope (P-030 v0.2).** Per-binding whole-profile `ReadOnly`/`ReadWrite` over
-> disjoint named bindings, on a jailed device, filesystem / Git substrate,
-> same-process value-children. Enforcement is executed on both macOS Seatbelt and
-> Linux Landlock (the latter in a privileged container). Sub-root / `where(path=…)`
-> grants are not part of this cut.
+Assign disjoint roots to named bindings and inspect each change with
+`run.changeset(name="backend")`. The supervisor settles the entire proposal once.
+A jailed run enforces writable roots through Seatbelt or Landlock. Advisory execution
+does not enforce them at the OS boundary. Local tasks and legacy class loading require
+trusted code. Registration accepts explicit source or a unique import path.
+Producer attribution and linked workspace execution are unsupported in this release.
 
 ## Examples
 

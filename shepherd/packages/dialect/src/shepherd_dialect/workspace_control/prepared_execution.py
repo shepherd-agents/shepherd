@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from contextlib import contextmanager
@@ -139,14 +140,17 @@ class ExecutableTaskAdmission:
         entrypoint = self.artifact.to_json()["entrypoint"]
         module = entrypoint["module"]
         relative = task_module_path(module).as_posix()
-        files = {entry["path"] for entry in self.manifests[1].entries() if entry["kind"] == "file"}
+        files = {entry["path"]: entry["sha256"] for entry in self.manifests[1].entries() if entry["kind"] == "file"}
         if relative not in files:
             raise ValueError("selected task module is absent from its admitted image")
         with self._snapshot.materialize_images(TASK_ARTIFACT_BINDING, (self.task_image,)) as root:
             try:
-                source = (root / relative).read_text(encoding="utf-8")
+                raw = (root / relative).read_bytes()
+                source = raw.decode("utf-8")
             except (OSError, UnicodeError) as exc:
                 raise ValueError("selected task module is not readable UTF-8 source") from exc
+            if hashlib.sha256(raw).hexdigest() != files[relative]:
+                raise ValueError("selected task module differs from its admitted image")
         return ((relative, source),)
 
     def __enter__(self) -> Self:

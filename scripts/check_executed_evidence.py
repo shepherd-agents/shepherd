@@ -73,6 +73,8 @@ _NATIVE_APPLY_REQUIRED = (
     "test_facade_apply_degenerate_matches_select_head_but_records_application",
     "test_facade_apply_changeset_view_is_invariant_across_settlement",
     "test_settle_then_refork_uses_current_workspace_frontier",
+    "test_sibling_apply_then_refork_uses_merged_workspace_tree[flat]",
+    "test_sibling_apply_then_refork_uses_merged_workspace_tree[nested]",
     "test_settle_content_identical_retained_output_preserves_producer_custody[select-selected]",
     "test_settle_content_identical_retained_output_preserves_producer_custody[apply-applied]",
     "test_facade_apply_fails_closed_when_parent_advances_mid_apply",
@@ -141,6 +143,7 @@ _PREPARATION_BOOTSTRAP_NATIVE = (
     "integration-tests.test_preparation_bootstrap::test_native_bound_preparation_uses_staged_bytes_and_dialect_admission[True]",
 )
 _PREPARED_REGISTRATION_NATIVE = (
+    "integration-tests.test_prepared_registration::test_native_refusal_and_corrected_defaults_survive_restart",
     "integration-tests.test_prepared_registration::test_native_public_value_lifecycle_after_restart",
     "integration-tests.test_prepared_registration::test_native_real_declaration_retained_readback[False]",
     "integration-tests.test_prepared_registration::test_native_real_declaration_retained_readback[True]",

@@ -134,8 +134,6 @@ from shepherd_dialect.workspace_control.schemas import (
     TaskResolutionRecord,
     TaskSummary,
     TraceRef,
-    run_can_produce_source_identity,
-    run_has_published_workspace_output,
     run_trace_terminal_status,
 )
 from shepherd_dialect.workspace_control.task_resolution import resolve_task_graph, select_task
@@ -354,6 +352,7 @@ class ShepherdWorkspace:
         self.tasks = TaskLibraryClient(self)
         self.runs = RunControlClient(self)
         self._closed = False
+        self._close_pending = False
         from shepherd_dialect.workspace_control.flows import FlowControlClient
 
         self.flows = FlowControlClient(self)
@@ -393,9 +392,11 @@ class ShepherdWorkspace:
             raise WorkspaceControlError("not a Shepherd workspace. Run `sp init` first.")
         from vcs_core import FilesystemSubstrate, MarkerSubstrate, Store, VcsCore, build_builtin_substrate_context
 
+        from shepherd_dialect.host_bootstrap import check_workspace_schema
         from shepherd_dialect.run_driver import ShepherdRunDriver
         from shepherd_dialect.workspace_control.registration_host import load_registration_host
 
+        check_workspace_schema(workspace)
         store = Store(str(repo_path))
         config = {} if backend is None else {"backend": backend}
         context = build_builtin_substrate_context(store=store, workspace=workspace, config=config)
@@ -420,13 +421,18 @@ class ShepherdWorkspace:
         return cls(mg, workspace_path=workspace, registration_host=registration_host)
 
     def close(self) -> None:
-        """Deactivate the underlying vcs-core handle when supported."""
-        if self._closed:
+        """Refuse new work immediately. Retry failed deactivation on the next close."""
+        if self._closed and not self._close_pending:
             return
         self._closed = True
-        deactivate = getattr(self.mg, "deactivate", None)
-        if callable(deactivate):
-            deactivate()
+        self._close_pending = False
+        try:
+            deactivate = getattr(self.mg, "deactivate", None)
+            if callable(deactivate):
+                deactivate()
+        except BaseException:
+            self._close_pending = True
+            raise
 
     def __enter__(self) -> Self:
         """Return this workspace for ``with sp.open(...) as workspace`` blocks."""
@@ -975,8 +981,8 @@ class TaskLibraryClient:
     ) -> PreparedTaskVersion:
         """Register a task source as a new task version.
 
-        Versions with unresolved declared dependencies are accepted as
-        ``draft``; active versions must have a fully resolvable dependency graph.
+        Declared dependencies must resolve at registration. Linked execution and run-produced
+        source attribution are unsupported. Use the returned task ID for subsequent runs.
 
         The task module's top-level name must not be a Python standard-library module name or a
         package of the prepared runtime (for example ``queue``, ``json``, ``shepherd`` or
@@ -987,6 +993,7 @@ class TaskLibraryClient:
             raise TaskRegistrationError(
                 "callable registration is unsupported; pass a canonical 'module:qualname' import path"
             )
+        _refuse_producer(produced_by_run, source_identity)
         from shepherd_dialect.workspace_control.prepared_ingress import capture_import_path
 
         captured = capture_import_path(source)
@@ -1018,6 +1025,7 @@ class TaskLibraryClient:
     ) -> PreparedTaskVersion:
         """Commit a generated source update derived from an existing task version."""
         self._workspace._ensure_open("update task source")
+        _refuse_producer(produced_by_run)
         from shepherd_dialect.workspace_control.prepared_ingress import capture_source_text
 
         return self._register_captured(
@@ -1052,6 +1060,7 @@ class TaskLibraryClient:
         ``pydantic``); registration refuses such a name before anything is prepared.
         """
         self._workspace._ensure_open("register task source")
+        _refuse_producer(produced_by_run)
         from shepherd_dialect.workspace_control.prepared_ingress import capture_source_text
 
         return self._register_captured(
@@ -1087,8 +1096,7 @@ class TaskLibraryClient:
             raise TaskRegistrationError(
                 "callable registration is unsupported; pass a canonical 'module:qualname' import path"
             )
-        if produced_by_run is not None and source_identity is not None:
-            _validate_run_produced_source_identity(self.mg, produced_by_run, source_identity)
+        _refuse_producer(produced_by_run, source_identity)
         from shepherd_dialect.workspace_control.prepared_ingress import capture_import_path
 
         return self._register_captured(
@@ -2414,51 +2422,12 @@ class RunControlClient:
         return merge_current_run_state(self.mg, record)
 
 
-@dataclass(frozen=True)
-class _SourceIdentity:
-    world_oid: str
-    path: str
+def _refuse_producer(produced_by_run: str | None, source_identity: str | None = None) -> None:
+    """Refuse unverifiable assertions before looking up a run or capturing source bytes."""
+    if produced_by_run is not None or source_identity is not None:
+        from shepherd_dialect.workspace_control.registration_records import UNSUPPORTED_PRODUCER
 
-
-def _validate_run_produced_source_identity(
-    mg: VcsCore,
-    produced_by_run: str,
-    source_identity: str | None,
-) -> None:
-    if source_identity is None:
-        raise TaskRegistrationError("tasks.update requires source_identity for task definitions produced by a run")
-    identity = _parse_source_identity(source_identity)
-    record = get_run(mg, produced_by_run)
-    if record is None:
-        raise TaskRegistrationError(f"source_identity cites missing produced_by_run {produced_by_run!r}")
-    if not run_has_published_workspace_output(record):
-        raise TaskRegistrationError(
-            f"source_identity produced_by_run {produced_by_run!r} has no published workspace output"
-        )
-    if not run_can_produce_source_identity(record, identity.world_oid):
-        raise TaskRegistrationError("source_identity world does not match the produced_by_run workspace output world")
-
-
-def _parse_source_identity(value: str) -> _SourceIdentity:
-    if not isinstance(value, str) or not value:
-        raise TaskRegistrationError("source_identity must be a non-empty string")
-    prefix = "world:"
-    marker = ":path:"
-    if not value.startswith(prefix) or marker not in value:
-        raise TaskRegistrationError("source_identity must be shaped as world:<world_oid>:path:<relative_path>")
-    world_oid, path = value[len(prefix) :].split(marker, 1)
-    if not world_oid:
-        raise TaskRegistrationError("source_identity world oid must be non-empty")
-    _validate_source_identity_path(path)
-    return _SourceIdentity(world_oid=world_oid, path=path)
-
-
-def _validate_source_identity_path(path: str) -> None:
-    if not path:
-        raise TaskRegistrationError("source_identity path must be non-empty")
-    parsed = PurePosixPath(path)
-    if path in {".", ".."} or parsed.is_absolute() or any(part in {"", ".", ".."} for part in parsed.parts):
-        raise TaskRegistrationError("source_identity path must be a relative workspace path")
+        raise TaskRegistrationError(UNSUPPORTED_PRODUCER)
 
 
 def _task_not_found_message(task_ref_id: str, *, from_callable: bool = False) -> str:

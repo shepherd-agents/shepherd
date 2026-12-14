@@ -781,7 +781,7 @@ def fix_bug(repo: GitRepo, issue: str) -> None:
         assert published_world_oid is not None
         valid_source_identity = f"world:{published_world_oid}:path:sample_tasks.py"
 
-        with pytest.raises(TaskRegistrationError, match="missing produced_by_run"):
+        with pytest.raises(TaskRegistrationError, match="producer attribution"):
             workspace.tasks.update(
                 "sample_tasks.fix_bug",
                 source,
@@ -790,7 +790,7 @@ def fix_bug(repo: GitRepo, issue: str) -> None:
                 source_identity=valid_source_identity,
             )
 
-        with pytest.raises(TaskRegistrationError, match="world does not match"):
+        with pytest.raises(TaskRegistrationError, match="producer attribution"):
             workspace.tasks.update(
                 "sample_tasks.fix_bug",
                 source,
@@ -799,7 +799,7 @@ def fix_bug(repo: GitRepo, issue: str) -> None:
                 source_identity="world:other:path:sample_tasks.py",
             )
 
-        with pytest.raises(TaskRegistrationError, match="relative workspace path"):
+        with pytest.raises(TaskRegistrationError, match="producer attribution"):
             workspace.tasks.update(
                 "sample_tasks.fix_bug",
                 source,
@@ -811,18 +811,24 @@ def fix_bug(repo: GitRepo, issue: str) -> None:
         (retained_row,) = workspace.mg.list_retained_outputs(parent=workspace.mg.ground, binding="workspace")
         workspace.mg.release_retained_output(retained_row.scope_name, parent=workspace.mg.ground)
 
+        with pytest.raises(TaskRegistrationError, match="producer attribution"):
+            workspace.tasks.update(
+                "sample_tasks.fix_bug",
+                source,
+                base_version=v1.version,
+                produced_by_run=record.run_ref,
+                source_identity=valid_source_identity,
+                derived_from=(f"{v1.task_id}@{v1.version}",),
+            )
         v2 = workspace.tasks.update(
             "sample_tasks.fix_bug",
             source,
             base_version=v1.version,
-            produced_by_run=record.run_ref,
-            source_identity=valid_source_identity,
             derived_from=(f"{v1.task_id}@{v1.version}",),
         )
-
         assert v2.version == "v2"
-        assert v2.produced_by_run == record.run_ref
-        assert v2.source_identity == valid_source_identity
+        assert v2.produced_by_run is None
+        assert v2.source_identity is None
     finally:
         workspace.close()
 
@@ -898,7 +904,7 @@ def fix_bug(repo: GitRepo, issue: str) -> None:
         source_identity = f"world:{output_world_oid}:path:sample_tasks.py"
 
         for record in (merged_without_output, unpublished_retained):
-            with pytest.raises(TaskRegistrationError, match="no published workspace output"):
+            with pytest.raises(TaskRegistrationError, match="producer attribution"):
                 workspace.tasks.update(
                     "sample_tasks.fix_bug",
                     source,

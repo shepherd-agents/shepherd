@@ -354,3 +354,19 @@ class TestEffectReplay:
         # Verify changeset was appended
         assert len(ws_after.pending_changesets) == 1
         assert ws_after.pending_changesets[0] is changeset
+
+
+def test_capture_time_is_observation_only(tmp_path):
+    """Rescanning identical content preserves equality and hash across clock changes."""
+    from dataclasses import replace
+    from datetime import UTC, timedelta
+
+    from shepherd_contexts.simple_workspace.manifest import FileManifest
+
+    (tmp_path / "file").write_text("stable")
+    first = FileManifest.from_directory(tmp_path, compute_hashes=True)
+    later = replace(first, created_at=first.created_at + timedelta(days=1))
+    assert first.created_at.tzinfo is UTC
+    assert first == later
+    assert hash(first) == hash(later)
+    assert first != replace(first, entries=())

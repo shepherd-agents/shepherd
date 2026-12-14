@@ -340,14 +340,16 @@ class TestDeviceContextCleanup:
             sandboxes = scope._sandbox_tracker._sandboxes
 
             failing_sandbox = MagicMock()
-            failing_sandbox.cleanup = MagicMock(side_effect=RuntimeError("Cleanup failed"))
-
-            with Device("local"):
+            failing_sandbox.cleanup = MagicMock(side_effect=[RuntimeError("Cleanup failed"), None])
+            good = MagicMock()
+            with pytest.raises(RuntimeError, match="Cleanup failed"), Device("local"):
                 sandboxes["failing-sandbox"] = failing_sandbox
-
-            # Should not raise - cleanup errors are logged but don't propagate
-            # Sandbox should be removed from tracking even if cleanup fails
-            assert "failing-sandbox" not in sandboxes
+                sandboxes["other"] = good
+            assert sandboxes == {"failing-sandbox": failing_sandbox}
+            good.cleanup.assert_called_once()
+            scope._sandbox_tracker.cleanup()
+            assert failing_sandbox.cleanup.call_count == 2
+            assert not sandboxes
 
     @pytest.mark.skip(reason="Device nesting is now prohibited - see test_device_context_nested_raises_error")
     def test_device_context_cleans_nested_device_sandboxes_independently(self):

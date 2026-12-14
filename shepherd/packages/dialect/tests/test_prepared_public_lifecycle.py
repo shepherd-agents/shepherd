@@ -239,7 +239,11 @@ def _inject_source_read_fault(monkeypatch, fault):
             module = root / "task/review_task.py"
             if module.exists():
                 module.chmod(0o600)
-                if fault == "undecodable":
+                if fault == "changed":
+                    changed = module.read_bytes().replace(b"v1", b"v2")
+                    assert changed != module.read_bytes()
+                    module.write_bytes(changed)
+                elif fault == "undecodable":
                     module.write_bytes(b"\xff\xfe not UTF-8\n")
                 else:
                     module.unlink()
@@ -651,7 +655,9 @@ def test_derived_ceiling_survives_coordinator_reconstruction_before_publication(
                     entrypoint="work",
                 )
         interrupted = failure.value
-        assert interrupted.receipt is None
+        assert interrupted.receipt.to_json()["outcome"] == "pending"
+        assert interrupted.receipt.to_json()["operation_ref"] == interrupted.operation_ref
+        assert isinstance(interrupted.__cause__, OSError)
         assert interrupted.candidate is not None
         assert workspace.tasks.get("read") is None
         admitted = original_owner._admitted(interrupted.operation_ref).request.to_json()
@@ -767,7 +773,11 @@ def test_lost_publication_reply_keeps_operation_recovery_identity(tmp_path, monk
         with pytest.raises(TaskRegistrationOutcomeError) as failure:
             workspace.tasks.register_source(task_id="work", module="work", entrypoint="work", source_text=SOURCE)
         error = failure.value
-        assert error.receipt is None
+        assert error.receipt.to_json()["outcome"] == "published"
+        assert error.receipt.to_json()["operation_ref"] == error.operation_ref
+        assert error.cleanup_pending is False
+        assert "published" in str(error)
+        assert isinstance(error.__cause__, OSError)
         assert error.candidate.version == "v1"
         assert workspace.tasks.inspect_registration(error.operation_ref).to_json()["outcome"] == "published"
         assert workspace.tasks.resume_registration(error.operation_ref).to_json()["outcome"] == "published"
@@ -808,6 +818,8 @@ def test_publication_outcome_preserves_receipt_and_later_writer(tmp_path, monkey
             assert workspace.mg.world_oid() == before
         else:
             assert error.receipt.to_json()["cleanup_pending"]
+            assert error.cleanup_pending is True
+            assert "cleanup pending" in str(error)
             assert workspace.tasks.get("work").lock == error.candidate.lock
 
 
@@ -1012,3 +1024,106 @@ def test_registration_inspection_does_not_provision_a_new_host(tmp_path, monkeyp
                 operation("unknown")
         assert reopened.mg.world_oid() == before
         assert not (root / ".vcscore/prepared-registration.json").exists()
+
+
+def test_registration_inspection_failure_preserves_original_error_and_identity(tmp_path, monkeypatch):
+    workspace = _workspace(tmp_path, monkeypatch, VALUE_CONTRACT)
+    owner = workspace.tasks._registration_preparation
+    failed = OSError("publication reply unavailable")
+    observed = []
+
+    def publish(reference):
+        def no_inspection(ref, *, expected_request):
+            assert expected_request.to_json()["task_id"] == "work"
+            observed.append(ref)
+            raise ValueError("journal unavailable")
+
+        monkeypatch.setattr(owner, "inspect", no_inspection)
+        raise failed
+
+    monkeypatch.setattr(owner, "publish_candidate", publish)
+    with workspace, pytest.raises(TaskRegistrationOutcomeError, match="unobserved") as failure:
+        workspace.tasks.register_source(task_id="work", module="work", entrypoint="work", source_text=SOURCE)
+    error = failure.value
+    assert error.receipt is None
+    assert error.cleanup_pending is None
+    assert error.__cause__ is failed
+    assert observed == [error.operation_ref]
+    assert error.operation_ref in failed.__notes__[0]
+    assert error.candidate.version == "v1"
+
+
+def test_claude_refuses_changed_utf8_source_before_transport(tmp_path, monkeypatch):
+    workspace, calls = _claude_fake_transport_workspace(tmp_path, monkeypatch)
+    with workspace:
+        version = _register_review_source(workspace)
+        with monkeypatch.context() as patch:
+            roots = _inject_source_read_fault(patch, "changed")
+            with pytest.raises(RunStartError, match="differs from its admitted image"):
+                _run_review_with_claude(workspace)
+        assert calls == {"prompts": [], "launches": 0}
+        assert len(roots) == 1
+        assert not roots[0].exists()
+        refused = workspace.runs.show("@latest")
+        assert refused.task_version == version.version
+        assert refused.status == "failed"
+        assert refused.task_executions == ()
+        assert refused.outputs == {}
+        assert workspace.tasks.resolve("review") == version.lock
+
+
+@pytest.mark.parametrize("provider", ["python", "static", "claude"])
+def test_linked_workspace_execution_refuses_before_transport(tmp_path, monkeypatch, provider):
+    from shepherd_dialect.workspace_control import workspace as facade
+
+    workspace, calls = _claude_fake_transport_workspace(tmp_path, monkeypatch)
+    with workspace:
+        child = _register_review_source(workspace)
+        root = workspace.tasks.register_source(
+            task_id="linked",
+            module="linked_task",
+            entrypoint="work",
+            source_text="def work(repo) -> str: return 'unreachable'\n",
+            declared_dependencies={"child": child.task_id},
+        )
+
+        def forbidden(*args, **kwargs):
+            pytest.fail("linked task reached execution")
+
+        monkeypatch.setattr(facade, "enter_retained_admission", forbidden)
+        monkeypatch.setattr(facade, "StaticWorkspaceRuntimeProvider", forbidden)
+        kwargs = (
+            {} if provider == "python" else {"runtime": {"provider": provider}, "args": {"output_path": "note.txt"}}
+        )
+        with pytest.raises(RunStartError, match="linked task dependencies"):
+            workspace.run(root.task_id, repo=workspace.git_repo(), placement="jail", **kwargs)
+        assert calls == {"prompts": [], "launches": 0}
+        refused = workspace.runs.show("@latest")
+        assert refused.status == "failed"
+        assert refused.outputs == {}
+        assert refused.task_executions == ()
+        assert refused.resolved_task_graph.root == root.lock
+        assert refused.resolved_task_graph.dependencies["child"].lock == child.lock
+
+
+def test_inflight_admission_keeps_locked_images_when_active_selector_moves(tmp_path, monkeypatch):
+    workspace = _workspace(tmp_path, monkeypatch, _readonly_repository_contract())
+    source = "def work(repo) -> str: return 'v1'\n"
+    with workspace:
+        version = _register_review_source(workspace, source)
+        with _admit_review(workspace, version) as admission:
+            selected_world = admission.world_oid
+            moved = workspace.tasks.update_source(
+                "review",
+                base_version=version.version,
+                module="review_task",
+                entrypoint="work",
+                source_text=source.replace("v1", "v2"),
+            )
+            assert workspace.tasks.resolve("review") == moved.lock
+            assert workspace.mg.world_oid() != selected_world
+            assert admission.lock == version.lock
+            assert admission.source_files() == (("task/review_task.py", source),)
+            with admission.materialized_split() as (runtime, root):
+                assert (root / "task/review_task.py").read_text() == source
+                assert (runtime.root / INTERPRETER).read_bytes() == b"fixture"

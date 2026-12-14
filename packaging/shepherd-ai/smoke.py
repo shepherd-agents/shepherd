@@ -1,86 +1,104 @@
-"""Check an installed public distribution from outside the source checkout.
+"""Check installed commands and optional prepared execution from outside a checkout."""
 
-Run with the clean environment's Python and -I. --base-only checks discovery
-without optional parsers; the default also executes and resumes an exact match.
-"""
-
-# ruff: noqa: INP001 -- standalone release validation script
+# ruff: noqa: INP001
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
+import os
+import subprocess
+import sys
 import tempfile
-from importlib import metadata
+from importlib import metadata, util
 from pathlib import Path
 
 
 def main() -> None:
-    """Validate base or citation-extra installation without network/model calls."""
+    """Verify installation, discovery and the documented starts without provider calls."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base-only", action="store_true")
+    parser.add_argument("--prepared", action="store_true")
+    parser.add_argument("--extras", action="store_true")
     args = parser.parse_args()
+    if not __debug__ or not sys.flags.isolated or sys.prefix == sys.base_prefix:
+        raise SystemExit("Use an isolated virtual environment and python -I without -O")
+    root = Path(sys.prefix).resolve()
+    if {"PYTHONPATH", "PYTHONHOME", "VCS_CORE_NESTED_OPERATIONS"} & os.environ.keys():
+        raise SystemExit("Unset import path overrides and experimental flags")
     from shepherd_core.package import discover_packages
 
     import shepherd
 
-    version = metadata.version("shepherd-ai")
-    assert shepherd.__version__ == version
-    assert "citation_checker" in discover_packages()
-    assert any(e.name == "shepherd-check-citations" for e in metadata.entry_points(group="console_scripts"))
-    from shepherd_citation_checker import CheckerConfig, check_references
-    from shepherd_citation_checker.api import resume
+    dist = metadata.distribution("shepherd-ai")
+    assert dist.version == shepherd.__version__
+    for name in (
+        "shepherd",
+        "shepherd_core",
+        "shepherd_runtime",
+        "shepherd_dialect",
+        "shepherd2",
+        "commons_vcs",
+        "shepherd_contexts",
+        "shepherd_providers",
+        "shepherd_export",
+        "shepherd_kernel_v3_reference",
+        "vcs_core",
+    ):
+        spec = util.find_spec(name)
+        assert spec is not None
+        assert spec.origin is not None
+        assert Path(spec.origin).resolve().is_relative_to(root), name
+    assert util.find_spec("shepherd_citation_checker") is None
+    assert "citation_checker" not in discover_packages()
+    assert not any(e.name == "shepherd-check-citations" for e in metadata.entry_points(group="console_scripts"))
+    scripts = {e.name for e in dist.entry_points if e.group == "console_scripts"}
+    assert scripts == {"shepherd", "sp", "vcs-core"}
+    for group, name in (
+        ("shepherd.providers", "claude"),
+        ("shepherd.contexts", "workspace"),
+        ("vcscore.substrate_plugins", "shepherd.run_driver"),
+    ):
+        (plugin,) = (e for e in dist.entry_points if e.group == group and e.name == name)
+        assert plugin.load()
+    if args.extras:
+        for extra in ("claude_agent_sdk", "openai"):
+            importlib.import_module(extra)
 
-    with tempfile.TemporaryDirectory(prefix="citation-wheel-smoke-") as directory:
-        root = Path(directory)
-        reference = {
-            "id": "1",
-            "raw": "title: Example work\nauthors: Jane Doe\nyear: 2024\nvenue: Journal of Examples\ndoi: 10.1234/one",
-        }
-        if args.base_only:
-            try:
-                check_references([reference], root / "run", retrieve_initial=False)
-            except RuntimeError as exc:
-                assert "shepherd-ai[citation-checker]" in str(exc)  # noqa: PT017 -- no pytest in clean installs
-                assert not (root / "run").exists()
-            else:
-                raise AssertionError("Base-only environment unexpectedly has the parser extra")
-        else:
-            source = root / "source.json"
-            source.write_text(
-                json.dumps(
-                    {
-                        "url": "https://api.crossref.org/works/10.1234/one",
-                        "http_status": 200,
-                        "body": json.dumps(
-                            {
-                                "message": {
-                                    "title": ["Example work"],
-                                    "author": [{"given": "Jane", "family": "Doe"}],
-                                    "published": {"date-parts": [[2024]]},
-                                    "container-title": ["Journal of Examples"],
-                                    "DOI": "10.1234/one",
-                                    "type": "journal-article",
-                                }
-                            }
-                        ),
-                    }
-                )
+    with tempfile.TemporaryDirectory(prefix="installed-consumer-") as directory:
+        folder = Path(directory).resolve()
+        env = os.environ.copy()
+        env["GIT_CEILING_DIRECTORIES"] = str(folder)
+        env["VCS_CORE_CACHE_HOME"] = str(folder / "cache")
+        project = folder / "project"
+        project.mkdir()
+
+        def run(name: str, *argv: str) -> str:
+            command = [Path(sys.executable).parent / name, *argv]
+            return subprocess.check_output(command, cwd=project, env=env, text=True, timeout=240)
+
+        for command in sorted(scripts):
+            assert "--help" in run(command, "--help")
+            assert dist.version in run(command, "--version")
+        local = project / "local.py"
+        local.write_text(run("shepherd", "demo", "write", "offline-task"))
+        assert "retained outputs can be inspected" in run("python", "-I", "local.py")
+        assert not (project / ".vcscore").exists()
+        if args.prepared:
+            run("shepherd", "init")
+            run("shepherd", "doctor")
+            json.loads(run("sp", "doctor", "--json"))
+            (project / "demo.py").write_text(run("shepherd", "demo", "write", "quickstart"))
+            result = json.loads(run("python", "-I", "demo.py"))
+            assert result["output_state"] == "released"
+            assert result["run_ref"] in run("shepherd", "run", "list", "--json")
+            note = "SHEPHERD_QUICKSTART.txt"
+            assert note in run("shepherd", "run", "changeset", "--latest")
+            assert (
+                run("shepherd", "run", "changeset", "--latest", "--read", note).strip()
+                == "Hello from a Shepherd retained output."
             )
-            report = check_references(
-                [reference],
-                root / "run",
-                evidence={"1": [source]},
-                retrieve_initial=False,
-                config=CheckerConfig(searches=0, fetches=0),
-            )
-            assert report["complete"]
-            assert report["results"][0]["metadata_status"] == "verified"
-            assert resume(root / "run") == report
-            graph = json.loads((root / "run/task-graph.json").read_text())
-            assert len(graph["stage_runs"]) == 4
-            for name in ("report.json", "report.md", "corrections.bib", "task-trace.json"):
-                assert (root / "run" / name).exists(), name
-    print(json.dumps({"version": version, "base_only": args.base_only, "status": "passed"}))
+            assert not (project / note).exists()
+    print(json.dumps({"version": dist.version, "prepared": args.prepared, "extras": args.extras, "status": "passed"}))
 
 
 if __name__ == "__main__":

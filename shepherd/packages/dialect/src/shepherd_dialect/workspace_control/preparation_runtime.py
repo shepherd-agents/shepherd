@@ -13,6 +13,7 @@ import platform
 import shutil
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from vcs_core.file_images import CapturedFileImage, FileImageManifest, capture_file_image
 from vcs_core.runtime_api import trusted_host_file_io
@@ -22,6 +23,9 @@ from shepherd_dialect.workspace_control._runtime_packages import copy_runtime_pa
 from shepherd_dialect.workspace_control.prepared_admin import LINUX_PROFILE, PROFILE
 from shepherd_dialect.workspace_control.prepared_task_records import validate_prepared_platform
 from shepherd_dialect.workspace_control.runtime_release import copy_interpreter_layer, current_release
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 INTERPRETER = "runtime/bin/python3.12"
 BOOTSTRAP = "worker/declaration_worker.py"
@@ -111,15 +115,23 @@ def validate_task_import_names(runtime: FileImageManifest, task: FileImageManife
 
 def assemble_preparation_runtime(destination: Path) -> CapturedFileImage:
     """Assemble the runtime image into a fresh caller-owned ``destination`` and capture it."""
-    facts = runtime_platform()
+    return _assemble(destination, runtime_platform(), lambda _stage: None)
+
+
+def _assemble(destination: Path, facts: dict[str, str], start: Callable[[str], None]) -> CapturedFileImage:
+    """Share the exact assembly path with diagnostics. Stage notices run outside the I/O guard."""
     if destination.exists():
         raise ValueError("runtime assembly requires a fresh destination")
-    # Metadata reads only; no package is imported and no caller code runs under the guards below.
-    selection = select_runtime_packages()
+    start("interpreter-layer")
     with trusted_host_file_io():
         destination.mkdir(parents=True)
         copy_interpreter_layer(destination / "runtime")
+    start("runtime-packages")
+    # Metadata reads only; no package is imported and no caller code runs under the guards below.
+    selection = select_runtime_packages()
+    with trusted_host_file_io():
         copy_runtime_packages(selection, destination / "packages")
+    start("runtime-assembly")
     # Resolution runs ldd over the image's own ELF files; it stays outside the guard.
     system = resolve_linux_system_files(destination) if facts["system_profile"] == LINUX_PROFILE else None
     with trusted_host_file_io():

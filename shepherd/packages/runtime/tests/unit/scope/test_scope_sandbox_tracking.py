@@ -270,7 +270,7 @@ class TestDiscardCleansSandboxes:
             # Working sandbox should still be cleaned up
             assert working.cleaned_up
             assert "Cleanup failed!" in caplog.text
-            assert len(child._sandbox_tracker._sandboxes) == 0
+            assert child._sandbox_tracker._sandboxes == {"failing": failing}
 
     def test_discard_clears_sandbox_dict(self):
         """discard() clears the sandbox dictionary."""

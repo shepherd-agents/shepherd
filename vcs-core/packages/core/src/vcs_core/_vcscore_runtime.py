@@ -1099,8 +1099,11 @@ def _execute_execution_bound_driver(
                 seal_result = owner.seal(
                     run_scope,
                     output_binding=execution_options.seal_output_binding,
-                    **({"seal_origin": (execution_options.seal_owner, runtime_operation_id)}
-                       if execution_options.seal_owner and runtime_operation_id else {}),
+                    **(
+                        {"seal_origin": (execution_options.seal_owner, runtime_operation_id)}
+                        if execution_options.seal_owner and runtime_operation_id
+                        else {}
+                    ),
                 )
             except BaseException:
                 _discard_execution_run_scope_after_terminalization_failure(owner, run_scope, "seal")

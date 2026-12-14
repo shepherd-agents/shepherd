@@ -10,8 +10,9 @@ from typing import Any, Literal, cast
 
 from vcs_core._errors import InvalidRepositoryStateError
 from vcs_core._world_refs import encode_ref_component
+from vcs_core._world_storage_installation import DEFAULT_WORKSPACE_RESOURCE_ID, DEFAULT_WORKSPACE_STORE_ID
 
-WORKSPACE_AUTHORITY_PENDING_SCHEMA = "vcscore/workspace-authority-pending/v2"
+WORKSPACE_AUTHORITY_PENDING_SCHEMA = "vcscore/workspace-authority-pending/v3"
 
 WorkspaceAuthorityPhase = Literal["opened", "scalar_committed", "v2_selected"]
 
@@ -31,6 +32,8 @@ class WorkspaceAuthorityPending:
     scalar_source_commit: str | None
     workspace_tree_oid: str | None = None
     workspace_output_binding: str = "workspace"
+    workspace_store_id: str = DEFAULT_WORKSPACE_STORE_ID
+    workspace_resource_id: str = DEFAULT_WORKSPACE_RESOURCE_ID
     phase: WorkspaceAuthorityPhase = "opened"
     advance_materialized: bool = False
     retry_count: int = 0
@@ -49,6 +52,8 @@ class WorkspaceAuthorityPending:
             "scope_ref",
             "scope_instance_id",
             "workspace_output_binding",
+            "workspace_store_id",
+            "workspace_resource_id",
         ):
             _require_non_empty_str(getattr(self, field_name), field_name)
         if self.phase not in {"opened", "scalar_committed", "v2_selected"}:
@@ -63,6 +68,15 @@ class WorkspaceAuthorityPending:
             _require_non_empty_str(self.workspace_tree_oid, "workspace_tree_oid")
         if self.retry_count < 0:
             raise ValueError("workspace authority retry_count must be non-negative")
+
+    @property
+    def publication_operation_id(self) -> str:
+        """One stable pending identity across distinct journal/candidate attempts."""
+        if not self.retry_count:
+            return self.operation_id
+        from vcs_core._world_authority_finalizer import WorldAuthorityFinalizer
+
+        return WorldAuthorityFinalizer.retry_operation_id(self.operation_id, self.retry_count)
 
     def with_update(self, **changes: object) -> WorkspaceAuthorityPending:
         now = time.time_ns()
@@ -83,6 +97,8 @@ class WorkspaceAuthorityPending:
     def from_dict(cls, data: object) -> WorkspaceAuthorityPending:
         if not isinstance(data, dict):
             raise TypeError("workspace authority pending record must be an object")
+        if data.get("schema") != WORKSPACE_AUTHORITY_PENDING_SCHEMA:
+            raise ValueError("workspace authority pending record has unsupported schema")
         return cls(
             operation_id=_required_str(data, "operation_id"),
             source_operation_id=_required_str(data, "source_operation_id"),
@@ -94,7 +110,9 @@ class WorkspaceAuthorityPending:
             expected_input_world_oid=_optional_str(data, "expected_input_world_oid"),
             scalar_source_commit=_optional_str(data, "scalar_source_commit"),
             workspace_tree_oid=_optional_str(data, "workspace_tree_oid"),
-            workspace_output_binding=_optional_str(data, "workspace_output_binding") or "workspace",
+            workspace_output_binding=_required_str(data, "workspace_output_binding"),
+            workspace_store_id=_required_str(data, "workspace_store_id"),
+            workspace_resource_id=_required_str(data, "workspace_resource_id"),
             phase=_phase(data.get("phase", "opened")),
             advance_materialized=_bool(data.get("advance_materialized", False), "advance_materialized"),
             retry_count=_int(data.get("retry_count", 0), "retry_count"),

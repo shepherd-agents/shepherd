@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.0 (unreleased)
+
+- Prepare a fresh project with `shepherd runtime install` and verify it with `shepherd doctor`.
+- Continue with another task after combining disjoint proposals. Inspect an interrupted seal by full run ID.
+- Submit explicit task source or a unique import path. Producer attribution and linked execution are unsupported.
+- Start with a fresh workspace. Preserve earlier stores separately. Citation checking is outside this distribution.
+
+
+
 All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),

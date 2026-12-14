@@ -25,6 +25,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
+import zipfile
 from pathlib import Path
 
 import tomllib
@@ -38,7 +41,6 @@ DEFAULT_VERSION = tomllib.loads((REPO / "shepherd/packages/meta/pyproject.toml")
 # This is the runtime install closure of `shepherd[providers,contexts]`:
 # the deterministic quickstart plus the Claude/OpenAI provider lanes.
 PACKAGES = {
-    "shepherd_citation_checker": "shepherd/extras/citation-checker/src/shepherd_citation_checker",
     "shepherd": "shepherd/packages/meta/src/shepherd",
     "shepherd_core": "shepherd/packages/core/src/shepherd_core",
     "shepherd_runtime": "shepherd/packages/runtime/src/shepherd_runtime",
@@ -57,8 +59,6 @@ PACKAGES = {
 # here, or discovery silently finds nothing. Keep in sync with the source
 # packages' pyproject.toml [project.entry-points.*] tables.
 ENTRY_POINTS = """\
-[project.entry-points."shepherd.packages"]
-citation_checker = "shepherd_citation_checker.registration"
 
 [project.entry-points."shepherd.providers"]
 claude = "shepherd_providers.claude:ClaudeProvider"
@@ -123,19 +123,19 @@ dependencies = [
     "pydantic>=2.0",
     "pygit2>=1.13.0",
     "tomli-w>=1.0",
+    "PyYAML>=6.0",
     "tomli>=2.0; python_version < '3.11'",
 ]
 
 [project.optional-dependencies]
 claude = ["claude-agent-sdk>=0.1.18,<0.2"]
 openai = ["openai>=1.66"]
-citation-checker = ["pdfplumber>=0.11,<0.12", "beautifulsoup4>=4.12,<5"]
-all = ["shepherd-ai[claude,openai,citation-checker]"]
+all = ["shepherd-ai[claude,openai]"]
 
 [project.scripts]
 shepherd = "shepherd.cli:main"
 sp = "shepherd.cli:main"
-shepherd-check-citations = "shepherd_citation_checker.cli:main"
+vcs-core = "vcs_core.cli:main"
 
 [project.urls]
 Homepage = "https://shepherd-agents.ai/"
@@ -156,6 +156,8 @@ include = ["/src", "/README.md", "/LICENSE"]
 
 def stage(version: str) -> None:
     """Assemble the bundled source tree and pyproject under STAGE."""
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:\.dev[0-9]+|rc[0-9]+)?", version):
+        raise ValueError("Pass a final, development or RC version")
     if STAGE.exists():
         shutil.rmtree(STAGE)
     src = STAGE / "src"
@@ -169,7 +171,9 @@ def stage(version: str) -> None:
         shutil.copytree(
             REPO / rel,
             src / imp,
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+            ignore=shutil.ignore_patterns(
+                "__pycache__", "*.pyc", "*.pyo", ".pytest_cache", ".ruff_cache", ".mypy_cache", ".DS_Store"
+            ),
         )
 
     # Reconcile the in-code framework version with the release version so
@@ -186,12 +190,16 @@ def stage(version: str) -> None:
     if n != 1:
         raise SystemExit("could not locate __version__ in shepherd/__init__.py")
     init.write_text(new_text)
+    for package in ("shepherd_contexts", "shepherd_core", "shepherd_providers"):
+        component = src / package / "__init__.py"
+        current = component.read_text()
+        updated, count = re.subn(r'^__version__ = "[^"]+"$', f'__version__ = "{version}"', current, flags=re.MULTILINE)
+        if count != 1:
+            raise ValueError(f"Missing version for {package}")
+        component.write_text(updated)
 
     readme = (REPO / "README.md").read_text()
-    readme = readme.replace(
-        "](shepherd/extras/citation-checker/README.md)",
-        f"](https://github.com/shepherd-agents/shepherd/blob/v{version}/shepherd/extras/citation-checker/README.md)",
-    )
+    readme = readme.replace("](examples/", f"](https://github.com/shepherd-agents/shepherd/blob/v{version}/examples/")
     (STAGE / "README.md").write_text(readme)
     shutil.copy(REPO / "LICENSE", STAGE / "LICENSE")
 
@@ -206,6 +214,35 @@ def stage(version: str) -> None:
     )
 
 
+def verify_payload(directory: Path, version: str) -> None:
+    """Match each format to every staged file and forbid additional payload."""
+    stem = f"shepherd_ai-{version}"
+    expected = {
+        p.relative_to(STAGE / "src").as_posix(): p.read_bytes() for p in (STAGE / "src").rglob("*") if p.is_file()
+    }
+    with zipfile.ZipFile(directory / f"{stem}-py3-none-any.whl") as wheel:
+        if len(wheel.namelist()) != len(set(wheel.namelist())):
+            raise ValueError("Duplicate wheel member")
+        payload = {p: wheel.read(p) for p in wheel.namelist() if not p.startswith(f"{stem}.dist-info/")}
+    if payload != expected:
+        raise ValueError("Wheel does not match the reviewed runtime")
+    with tarfile.open(directory / f"{stem}.tar.gz") as source:
+        members = source.getmembers()
+        if any(not m.isfile() or not m.name.startswith(f"{stem}/") for m in members):
+            raise ValueError("Unexpected sdist path or type")
+        files = {m.name.removeprefix(f"{stem}/"): source.extractfile(m).read() for m in members}
+        if len(files) != len(members):
+            raise ValueError("Duplicate sdist member")
+    allowed = {"LICENSE", "README.md", "pyproject.toml", "PKG-INFO", ".gitignore"}
+    if set(files) - allowed != {f"src/{p}" for p in expected} or any(
+        files[f"src/{p}"] != data for p, data in expected.items()
+    ):
+        raise ValueError("Source archive does not match the reviewed runtime")
+    for name in ("LICENSE", "README.md", "pyproject.toml"):
+        if files[name] != (STAGE / name).read_bytes():
+            raise ValueError(f"Source metadata changed: {name}")
+
+
 def main() -> int:
     """Stage the bundle and build sdist + wheel into --out-dir."""
     ap = argparse.ArgumentParser(description=__doc__)
@@ -217,12 +254,18 @@ def main() -> int:
 
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    for f in out.glob("shepherd_ai-*"):
-        f.unlink()
-
-    result = subprocess.run(["uv", "build", "--out-dir", str(out)], cwd=STAGE, check=False)
-    if result.returncode != 0:
-        return result.returncode
+    if out.is_symlink() or any(out.iterdir()):
+        raise SystemExit("Use a fresh empty output directory")
+    # uv may generate a .gitignore marker. Only transfer the audited pair.
+    with tempfile.TemporaryDirectory(prefix="shepherd-build-") as temp:
+        result = subprocess.run(["uv", "build", "--out-dir", temp], cwd=STAGE, check=False)
+        if result.returncode:
+            return result.returncode
+        verify_payload(Path(temp), args.version)
+        for suffix in ("-py3-none-any.whl", ".tar.gz"):
+            source = Path(temp) / f"shepherd_ai-{args.version}{suffix}"
+            with (out / source.name).open("xb") as output:
+                output.write(source.read_bytes())
 
     print("\nArtifacts:")
     for f in sorted(out.glob("shepherd_ai-*")):

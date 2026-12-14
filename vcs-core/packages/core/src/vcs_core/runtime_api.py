@@ -144,6 +144,8 @@ __all__ = [
     "host_cache_home",
     "initialize_ground_world_id",
     "native_jail_available",
+    "preparation_profile_available",
+    "read_installed_ground_binding",
     "resolve_interrupted_seal",
     "run_confined_runtime_probe",
     "substrate_client",
@@ -174,6 +176,34 @@ def version_surfaces() -> dict[str, object]:
         "execution_capability": EXECUTION_CAPABILITY_VERSION,
         "preparation_capability": PREPARATION_CAPABILITY_VERSION,
     }
+
+
+def preparation_profile_available(profile: str) -> bool:
+    """Check native host prerequisites without preparing, launching or granting access."""
+    from vcs_core._preparation import _native_available
+    from vcs_core._preparation_records import PREPARATION_PROFILES
+
+    return profile in PREPARATION_PROFILES and _native_available(profile)
+
+
+def read_installed_ground_binding(repo_path: str, binding: str) -> dict[str, object] | None:
+    """Inspect an existing selection before workspace initialization or activation.
+
+    A fresh repository has no installation. If present, validate its installation
+    and read the selected payload without creating a store, ref or session.
+    """
+    from vcs_core._selected_binding_reader import SelectedBindingReader
+    from vcs_core._world_storage_installation import default_world_storage_exists, open_existing_default_world_storage
+
+    if not default_world_storage_exists(repo_path):
+        return None
+    manager = open_existing_default_world_storage(repo_path)
+    reader = SelectedBindingReader(
+        world_storage=lambda: manager,
+        world_oid=lambda _: VcsCore._current_v2_world_oid(manager, Store.GROUND_REF),
+        bindings=dict,
+    )
+    return reader.read_selected_binding_revision(binding)
 
 
 def native_jail_available() -> bool:

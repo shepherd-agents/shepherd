@@ -37,6 +37,24 @@ class WorkspaceInitError(RuntimeError):
     """Raised when workspace bootstrap cannot proceed (fail-closed)."""
 
 
+def check_workspace_schema(workspace: Path) -> None:
+    """Reject unsupported persisted state before initializing Git, stores or a session."""
+    from vcs_core.runtime_api import read_installed_ground_binding
+
+    from shepherd_dialect.workspace_control.ledger_contracts import TASK_LEDGER_BINDING
+    from shepherd_dialect.workspace_control.prepared_task_records import LEDGER_SCHEMA
+
+    try:
+        selected = read_installed_ground_binding(str(workspace / ".vcscore"), TASK_LEDGER_BINDING)
+    except (RuntimeError, ValueError, OSError) as exc:
+        raise WorkspaceInitError(str(exc)) from exc
+    if selected is not None and selected.get("schema") != LEDGER_SCHEMA:
+        raise WorkspaceInitError(
+            f"unsupported task ledger schema: {selected.get('schema')!r}. "
+            "Preserve this store and initialize a fresh directory with only your project files."
+        )
+
+
 def initialize_workspace(
     workspace: Path,
     *,
@@ -54,6 +72,7 @@ def initialize_workspace(
         initialize_ground_world_id,
     )
 
+    check_workspace_schema(workspace)
     repo_path = workspace / ".vcscore"
     repo_path.mkdir(exist_ok=True)
     store = Store(str(repo_path))

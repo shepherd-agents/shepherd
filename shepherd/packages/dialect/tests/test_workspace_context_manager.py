@@ -69,6 +69,10 @@ def test_workspace_context_close_failure_does_not_mask_body_exception(caplog: py
     assert mg.deactivate_calls == 1
     assert "close() also failed" in "\n".join(getattr(exc_info.value, "__notes__", ()))
     assert "close() failed during exception cleanup" in caplog.text
+    mg.close_error = None
+    ws.close()
+    ws.close()
+    assert mg.deactivate_calls == 2
 
 
 def test_workspace_context_close_failure_without_body_exception_propagates() -> None:

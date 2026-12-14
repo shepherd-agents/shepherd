@@ -446,7 +446,12 @@ def _open_workspace(*, activate: bool = False) -> ShepherdWorkspace:
     repo_path = os.path.join(workspace, ".vcscore")  # noqa: PTH118
     if not os.path.exists(repo_path):  # noqa: PTH110
         raise click.ClickException("not a Shepherd workspace. Run `sp init` first.")
-    return ShepherdWorkspace.discover(workspace, activate=activate)
+    from shepherd_dialect.host_bootstrap import WorkspaceInitError
+
+    try:
+        return ShepherdWorkspace.discover(workspace, activate=activate)
+    except WorkspaceInitError as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 def _close_workspace(workspace: Any) -> None:

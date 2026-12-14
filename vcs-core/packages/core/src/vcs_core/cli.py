@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+from importlib import metadata
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -51,8 +52,16 @@ def _exit_app_error(exc: Exception) -> None:
     exit_app_error(exc)
 
 
+def _distribution_version() -> str:
+    # The consolidated wheel supplies both CLIs under one distribution.
+    try:
+        return metadata.version("shepherd-ai")
+    except metadata.PackageNotFoundError:
+        return metadata.version("vcs-core")
+
+
 @click.group()
-@click.version_option(package_name="vcs-core")
+@click.version_option(version=_distribution_version())
 def main() -> None:
     """vcs-core: provenance-native version control for executable worlds."""
 
@@ -491,6 +500,7 @@ def recovery_cmd(max_count: int) -> None:
 def recover_workspace_authority_cmd() -> None:
     """Resume pending required v2 workspace authority publication."""
     from vcs_core._app import AppOpenMode, VcsCoreApp
+    from vcs_core._errors import InvalidRepositoryStateError
 
     _reject_if_session_running(
         "vcs-core recover-workspace-authority",
@@ -499,6 +509,8 @@ def recover_workspace_authority_cmd() -> None:
     try:
         with VcsCoreApp.open_existing(".", mode=AppOpenMode.RECOVERY) as app:
             recovered = app.mg.recover_workspace_authority()
+    except InvalidRepositoryStateError as exc:
+        raise click.ClickException(str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
         _exit_app_error(exc)
     else:

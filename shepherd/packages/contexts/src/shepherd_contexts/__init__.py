@@ -49,7 +49,7 @@ Each context module also exports its domain-specific effects:
 
 from __future__ import annotations
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 # Workspace context
 # App Store context

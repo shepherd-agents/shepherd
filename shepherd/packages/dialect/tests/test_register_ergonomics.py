@@ -10,6 +10,7 @@ from __future__ import annotations
 import linecache
 import textwrap
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import pytest
 from vcs_core import FilesystemSubstrate, MarkerSubstrate, Store, VcsCore, build_builtin_substrate_context
@@ -274,3 +275,57 @@ def test_callable_lookup_of_custom_id_names_the_explicit_string_remedy(workspace
     workspace.tasks.register("hero_ergo_tasks:custom_task", task_id="custom.artifact")
     with pytest.raises(TaskNotFoundError, match=r"explicit `task_id=`.*run with that id string"):
         workspace.run(hero_ergo_tasks.custom_task, args={"value": 1})
+
+
+@pytest.mark.parametrize(
+    ("method", "fields"),
+    [
+        (method, fields)
+        for method in ("register", "update")
+        for fields in (("produced_by_run",), ("source_identity",), ("produced_by_run", "source_identity"))
+    ]
+    + [(method, ("produced_by_run",)) for method in ("register_source", "update_source")],
+)
+@pytest.mark.parametrize("plausible", [False, True])
+def test_run_producer_fields_refuse_before_source_or_owner(
+    workspace, hero_module, monkeypatch, method, fields, plausible
+):
+    from shepherd_dialect.workspace_control import prepared_ingress
+    from shepherd_dialect.workspace_control import workspace as facade
+
+    before = _selected_registration_state(workspace)
+    forbidden = Mock(side_effect=AssertionError("producer attribution reached source, run lookup, or owner"))
+    monkeypatch.setattr(prepared_ingress, "capture_import_path", forbidden)
+    monkeypatch.setattr(prepared_ingress, "capture_source_text", forbidden)
+    monkeypatch.setattr(workspace.tasks, "_prepared_owner", forbidden)
+    monkeypatch.setattr(facade, "get_run", forbidden)
+    values = {
+        "produced_by_run": "run-producer" if plausible else "",
+        "source_identity": "world:" + "a" * 40 + ":path:work.py" if plausible else "",
+    }
+    kwargs = {key: values[key] for key in fields}
+    if method.startswith("update"):
+        kwargs["base_version"] = "v1"
+    if method.endswith("_source"):
+        kwargs.update(module="work", source_text="def work(): pass" if plausible else "", entrypoint="work")
+    else:
+        kwargs["source"] = "hero_ergo_tasks:value_task" if plausible else "bad:import:path"
+    with pytest.raises(TaskRegistrationError, match=r"producer attribution .* unsupported"):
+        getattr(workspace.tasks, method)(task_id="work", **kwargs)
+    forbidden.assert_not_called()
+    assert _selected_registration_state(workspace) == before
+    assert not (workspace.workspace_path / ".vcscore/prepared-registration.json").exists()
+
+
+@pytest.mark.parametrize("option", ["--source-identity", "--produced-by-run"])
+def test_register_cli_does_not_admit_run_attribution(monkeypatch, option):
+    from click.testing import CliRunner
+
+    from shepherd_dialect import cli
+
+    forbidden = Mock(side_effect=AssertionError("unsupported option reached workspace"))
+    monkeypatch.setattr(cli, "_open_workspace", forbidden)
+    result = CliRunner().invoke(cli.task_register, ["bad:import:path", option, "anything"])
+    assert result.exit_code == 2
+    assert f"No such option: {option}" in result.output
+    forbidden.assert_not_called()

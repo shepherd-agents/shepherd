@@ -28,8 +28,6 @@ from vcs_core.runtime_api import (
 from shepherd_dialect.workspace_control._prepared_json import canonical_bytes
 from shepherd_dialect.workspace_control.drivers import LedgerWriteAuthority, require_ledger_write_authority
 from shepherd_dialect.workspace_control.ledger_contracts import (
-    RUN_LEDGER_BINDING,
-    RUN_RECORDS,
     TASK_ARTIFACT_BINDING,
     TASK_LEDGER_BINDING,
 )
@@ -188,9 +186,11 @@ class RegistrationPreparationOwner:
             or (attempt.mechanism_result is not None and attempt.mechanism_result.cleanup.state == "clean")
         )
 
-    def inspect(self, reference: str) -> RegistrationReceipt:
-        """Observe retained facts only; no launch, cleanup, admission renewal or ref writes."""
+    def inspect(self, reference: str, *, expected_request: RegistrationRequest | None = None) -> RegistrationReceipt:
+        """Observe retained facts only. A failed submit may have reused a different request's ID."""
         admitted = self._admitted(reference)
+        if expected_request is not None and admitted.request.canonical_bytes != expected_request.canonical_bytes:
+            raise ValueError("registration operation belongs to a different request")
         observed = self.publication.inspect(reference)
         attempt = self._attempt(admitted)
         staged = TASK_ARTIFACT_BINDING in self.publication.staged_bindings(reference)
@@ -235,9 +235,7 @@ class RegistrationPreparationOwner:
                 raise PermissionError("registration input belongs to another context")
             if self.runtime is None:
                 raise ValueError("new admission requires explicitly captured runtime bytes")
-            with self.core.read_binding_snapshot(
-                (TASK_LEDGER_BINDING, TASK_ARTIFACT_BINDING, RUN_LEDGER_BINDING)
-            ) as snapshot:
+            with self.core.read_binding_snapshot((TASK_LEDGER_BINDING, TASK_ARTIFACT_BINDING)) as snapshot:
                 if snapshot.world_oid != data["expected_world_oid"]:
                     raise ValueError("stale registration input world")
                 self._preflight(data, snapshot)
@@ -301,27 +299,6 @@ class RegistrationPreparationOwner:
             identity, version = parent.rsplit("@", 1)
             if not any(v["lock"]["node"]["version"] == version for v in tasks.get(identity, [])):
                 raise ValueError("derivation cites a missing captured task version")
-        run = provenance["produced_by_run"]
-        source = provenance["source_identity"]
-        if source is not None and run is None:
-            raise ValueError("source citation requires a recorded producer")
-        if run is not None:
-            from shepherd_dialect.workspace_control.schemas import (
-                RunRecord,
-                run_can_produce_source_identity,
-                run_has_published_workspace_output,
-            )
-
-            raw = snapshot.read_json_entry(RUN_LEDGER_BINDING, RUN_RECORDS.entry_path_for_key(run))
-            if raw is None or source is None:
-                raise ValueError("producer/source citation is absent from captured run records")
-            record = RunRecord.from_json(raw)
-            if (
-                record.run_ref != run
-                or not run_has_published_workspace_output(record)
-                or not run_can_produce_source_identity(record, source.split(":")[1])
-            ):
-                raise ValueError("producer does not cite that source world")
 
     def _image_request(
         self, reference: str, admitted: AdmittedRegistration, *, verify_images: bool = False

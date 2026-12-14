@@ -1,5 +1,11 @@
 # P-030 Workspace Handle Examples
 
+Start with [continue_after_apply.py](continue_after_apply.py) in a prepared CPython 3.12 environment.
+Run `shepherd runtime install` once, then `python examples/workspace-handles/continue_after_apply.py`.
+It uses a temporary project. Each recorded run prints its identity, enforcement and changed path.
+Use `--backend copy` to request the portable filesystem carrier explicitly.
+
+
 These examples show the current public P-030 workspace-handle floor as ordinary
 Python programs.
 

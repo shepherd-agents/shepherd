@@ -20,6 +20,7 @@ from shepherd_dialect.workspace_control.registration_records import (
     CEILING_INTENT_DERIVE,
     CEILING_INTENT_EXPLICIT,
     REQUEST_SCHEMA,
+    UNSUPPORTED_PRODUCER,
     RegistrationRequest,
 )
 
@@ -41,8 +42,18 @@ class TaskRegistrationOutcomeError(TaskRegistrationError):
         receipt: RegistrationReceipt | None = None,
         candidate: PreparedTaskVersion | None = None,
     ) -> None:
-        outcome = "unobserved" if receipt is None else receipt.to_json()["outcome"]
-        super().__init__(f"prepared registration {operation_ref}: {outcome}; inspect or resume this operation")
+        observed = None if receipt is None else receipt.to_json()
+        outcome = "unobserved" if observed is None else observed["outcome"]
+        self.cleanup_pending = None if observed is None else bool(observed["cleanup_pending"])
+        if self.cleanup_pending:
+            action = "cleanup pending. Resume this operation before submitting more work"
+        elif outcome == "published":
+            action = "read the published task version without resubmitting"
+        elif outcome in {"refused", "cancelled", "conflict"}:
+            action = "no task version published. Check the request before submitting a new operation"
+        else:
+            action = "inspect or resume this operation before resubmitting"
+        super().__init__(f"prepared registration {operation_ref}: {outcome}. {action}")
         self.operation_ref = operation_ref
         self.receipt = receipt
         self.candidate = candidate
@@ -115,6 +126,8 @@ def register_captured_source(
     source_identity: str | None,
 ) -> PreparedTaskVersion:
     """Prepare and publish one captured source through the existing coordinator."""
+    if produced_by_run is not None or source_identity is not None:
+        raise TaskRegistrationError(UNSUPPORTED_PRODUCER)
     if may_default is not None and may_default not in {"ReadOnly", "ReadWrite"}:
         raise TaskRegistrationError("prepared registration supports ReadOnly or ReadWrite task authority")
     image = captured.image
@@ -161,6 +174,12 @@ def register_captured_source(
     except TaskRegistrationOutcomeError:
         raise
     except Exception as exc:
+        # Reading the exact journal is side-effect free. Never resume or infer publication
+        # from a candidate, the selected version, or an earlier intermediate receipt.
+        try:
+            receipt = owner.inspect(reference, expected_request=request)
+        except Exception as inspection_error:  # noqa: BLE001 - keep the original failure primary
+            exc.add_note(f"Registration inspection failed for {reference}: {type(inspection_error).__name__}")
         raise TaskRegistrationOutcomeError(reference, receipt=receipt, candidate=version) from exc
     except BaseException as exc:
         exc.add_note(f"Registration operation {reference}; inspect/resume this identity before resubmitting")

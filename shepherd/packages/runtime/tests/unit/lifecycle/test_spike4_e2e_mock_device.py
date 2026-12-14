@@ -601,10 +601,10 @@ class TestOutputDeserialization:
 
 
 @pytest.mark.spike
-class TestFallbackGuardChecks:
-    """Verify fallback conditions that would cause in-process execution."""
+class TestDeviceSourceGuardChecks:
+    """Verify task source and binding prerequisites for isolated execution."""
 
-    def test_source_unavailable_triggers_fallback(self) -> None:
+    def test_source_unavailable_prevents_device_admission(self) -> None:
         """When _task_source is None, the device path should not be taken."""
 
         @task
@@ -622,16 +622,16 @@ class TestFallbackGuardChecks:
         try:
             SourcelessTask._task_source = None
 
-            # The guard check: if _task_source is None, fall back
+            # The guard check: if _task_source is None, refuse
             task_source = getattr(SourcelessTask, "_task_source", None)
             should_use_device = task_source is not None
 
-            assert not should_use_device, "_task_source=None should trigger fallback"
+            assert not should_use_device, "_task_source=None prevents device admission"
         finally:
             SourcelessTask._task_source = original_source
 
-    def test_non_bound_executor_triggers_fallback(self) -> None:
-        """A lambda executor without __self__ should trigger fallback."""
+    def test_non_bound_executor_prevents_device_admission(self) -> None:
+        """A lambda executor without __self__ prevents device admission."""
         executor = lambda: None  # noqa: E731
 
         # Guard check: executor must be a bound method with __self__
@@ -645,7 +645,7 @@ class TestFallbackGuardChecks:
         else:
             has_source = False
 
-        assert not has_source, "Lambda fallback should skip device path"
+        assert not has_source, "Unbound executor has no task source"
 
     def test_bound_method_passes_guard(self) -> None:
         """A bound method on a task instance passes the guard check."""

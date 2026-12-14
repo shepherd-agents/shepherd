@@ -342,6 +342,10 @@ class ExecutionLifecycle:
             if self._pipeline is not None:
                 ctx = self._pipeline.current_context
                 if ctx is not None:
+                    # A refused or failed device launch never enters the host execute
+                    # phase. Cleanup must not accidentally start that phase on exit.
+                    if "execute" not in self._pipeline.completed_phase_names:
+                        self._pipeline._advance_to_cleanup()
                     try:
                         await self._pipeline.run_until(ctx, stop_after="cleanup")
                     except Exception as e:
@@ -468,9 +472,8 @@ class ExecutionLifecycle:
     async def run_executor(self, executor: Any = None) -> None:
         """Execute a programmatic task through the lifecycle.
 
-        This is the programmatic counterpart to execute(prompt). It runs the
-        executor callable through the phase pipeline, emitting TaskStarted/
-        TaskCompleted/TaskFailed effects, while skipping device delegation.
+        Isolated devices require a bound task with captured source. Only local
+        devices and unbound scopes run the executor in the host pipeline.
 
         Args:
             executor: Optional override callable. If None, uses self.executor.
@@ -513,15 +516,15 @@ class ExecutionLifecycle:
             )
         )
 
+        isolated_device = device if device is not None and device.capabilities.isolation_level != "none" else None
+        if isolated_device is not None and not getattr(type(getattr(executor, "__self__", None)), "_task_source", None):
+            raise RuntimeError("isolated execution requires a bound task with captured source")
+
         try:
-            # Check for device-based execution of programmatic tasks
-            if (
-                device is not None
-                and device.capabilities.isolation_level != "none"
-                and hasattr(executor, "__self__")
-                and getattr(executor.__self__.__class__, "_task_source", None) is not None
-            ):
-                result = await self._execute_on_device_scaffold(device, self._build_programmatic_spec(executor))
+            if isolated_device is not None:
+                result = await self._execute_on_device_scaffold(
+                    isolated_device, self._build_programmatic_spec(executor)
+                )
                 self._device_task_outputs = dict(result.metadata.get("task_outputs", {})) if result.metadata else {}
             else:
                 # Existing in-process pipeline path

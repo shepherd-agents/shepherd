@@ -61,6 +61,7 @@ from vcs_core._vcscore_seal import (
     _scope_selector,
     _validate_retained_workspace_handle,
 )
+from vcs_core._workspace_authority_pins import own_tree, resolve_workspace_head, workspace_writer
 from vcs_core._world_authority_finalizer import WorldAuthorityFinalizer
 from vcs_core._world_operation_builder import CandidateSelection, OperationFinalBuilder
 from vcs_core._world_substrate_adapters import WorkspaceSubstrateDriver, workspace_state_revision_payload
@@ -169,16 +170,19 @@ def apply_retained_output(
             )
         cand_head = retained.head
 
-        substrate, basis_tree = _tree_oid_for(manager, basis_head)
-        _, current_tree = _tree_oid_for(manager, current_head)
-        _, cand_tree = _tree_oid_for(manager, cand_head)
-        git_repo = substrate.repo
+        with workspace_writer(manager, owner._repo_path):
+            basis_tree = _tree_oid_for(manager, basis_world.oid, basis_head)
+            current_tree = _tree_oid_for(manager, parent_world.oid, current_head)
+            cand_tree = _tree_oid_for(manager, retained.world.oid, cand_head)
+            substrate = manager.store(basis_head.store_id)
+            git_repo = substrate.repo
 
-        degenerate = current_head.head == basis_head.head
-        merged_tree: pygit2.Oid | None = None
-        if not degenerate:
-            _assert_apply_disjoint(git_repo, basis_tree, current_tree, cand_tree, scope_name=handoff.scope_name)
-            merged_tree = _three_way_merge(git_repo, basis_tree, current_tree, cand_tree)
+            degenerate = current_head.head == basis_head.head
+            merged_tree: pygit2.Oid | None = None
+            if not degenerate:
+                _assert_apply_disjoint(git_repo, basis_tree, current_tree, cand_tree, scope_name=handoff.scope_name)
+                merged_tree = _three_way_merge(git_repo, basis_tree, current_tree, cand_tree)
+                own_tree(git_repo, str(merged_tree), import_missing=True)
 
         # The D7 authority lane: classify + decide over the candidate delta, fail closed on
         # denied/refused (no world, no receipt), pending-record the allowed decision.
@@ -660,14 +664,11 @@ def _merged_manifest_entries(repo: pygit2.Repository, tree: Any, prefix: str = "
             }
 
 
-def _tree_oid_for(manager: WorldStorageManager, head: Any) -> tuple[Any, pygit2.Oid]:
-    substrate = manager.store(head.store_id)
-    meta = substrate.read_revision_metadata(head.head)
-    if meta.byte_authority != "tree-backed" or meta.git_tree_oid is None:
-        raise InvalidRepositoryStateError(
-            f"retained output application requires tree-backed revisions; got {meta.byte_authority!r}"
-        )
-    return substrate, pygit2.Oid(hex=meta.git_tree_oid)
+def _tree_oid_for(manager: WorldStorageManager, world_oid: str, head: Any) -> pygit2.Oid:
+    selected = resolve_workspace_head(manager, world_oid, head)
+    if selected is None:
+        raise InvalidRepositoryStateError("retained output application requires tree-backed revisions")
+    return pygit2.Oid(hex=selected.tree_oid)
 
 
 def _head_at(template_head: Any, new_head_oid: str) -> Any:

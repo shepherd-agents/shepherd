@@ -92,7 +92,10 @@ def _validate_installation_config(
 ) -> None:
     current = _read_installation_config(root)
     if current.get("schema") != INSTALLATION_SCHEMA:
-        raise InvalidRepositoryStateError(f"unsupported world storage installation schema: {current.get('schema')!r}")
+        raise InvalidRepositoryStateError(
+            f"unsupported world storage installation schema: {current.get('schema')!r}. "
+            "Preserve this store and initialize a fresh directory with only your project files."
+        )
     if current.get("world_store_id") != world_store_id:
         raise InvalidRepositoryStateError("world storage installation world_store_id mismatch")
     validate_publication_ownership(root)

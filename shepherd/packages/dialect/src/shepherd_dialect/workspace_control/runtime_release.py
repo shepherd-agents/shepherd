@@ -40,8 +40,7 @@ ARCHIVE_ENV = "SHEPHERD_INTERPRETER_ARCHIVE"
 #: redirect the host cache home, so an installed layer stays visible to isolated sessions.
 LAYERS_ENV = "SHEPHERD_INTERPRETER_LAYERS"
 INSTALL_HINT = (
-    "run `make native-env`, or `python -m shepherd_dialect.workspace_control.runtime_release install`, "
-    "to install the pinned interpreter layer"
+    "run `shepherd runtime install` (contributors can run `make native-env`) to install the pinned interpreter layer"
 )
 _MARKER_SCHEMA = "shepherd.interpreter_layer_marker.v1"
 _DOWNLOAD = "https://github.com/astral-sh/python-build-standalone/releases/download/{tag}/{name}"
@@ -275,6 +274,9 @@ def install_interpreter_layer(archive: Path | None = None) -> Path:
         fcntl.flock(lock, fcntl.LOCK_EX)
         installed = _read_marker(release, root)
         if installed is not None and tree.is_dir() and not tree.is_symlink() and _layer_matches(tree, installed):
+            if archive is not None:
+                # An explicit --archive is an assertion even on a warm installation.
+                _obtain_archive(release, archive, root)
             return tree
         source = _obtain_archive(release, archive, root)
         staging = Path(tempfile.mkdtemp(prefix=release.sha256 + ".build.", dir=root))
@@ -333,12 +335,22 @@ def _remove_frozen(path: Path) -> None:
 def installed_interpreter_layer() -> tuple[Path, FileImageManifest]:
     """Return the installed layer tree and its recorded manifest, or refuse naming the install command."""
     release = current_release()
+    if not default_layer_root().exists():
+        raise RuntimeError(f"the pinned interpreter layer {release.archive} is not installed; {INSTALL_HINT}")
     root = layer_root()
     tree = root / release.sha256
     manifest = _read_marker(release, root)
     if manifest is None or tree.is_symlink() or not tree.is_dir():
         raise RuntimeError(f"the pinned interpreter layer {release.archive} is not installed; {INSTALL_HINT}")
     return tree, manifest
+
+
+def verify_interpreter_layer() -> Path:
+    """Verify the full installed inventory and frozen modes without fetching or repairing."""
+    tree, manifest = installed_interpreter_layer()
+    if not _layer_matches(tree, manifest):
+        raise ValueError(f"the installed interpreter layer differs from its verified manifest. {INSTALL_HINT}")
+    return tree
 
 
 def copy_interpreter_layer(destination: Path) -> None:
