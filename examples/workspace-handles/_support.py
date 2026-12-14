@@ -31,7 +31,7 @@ CANDIDATE_SOURCE = """
 from shepherd_runtime.nucleus import GitRepo
 
 
-def propose(repo: GitRepo, label: str, score: int, accepted: bool = False):
+def propose(repo: GitRepo, label: str, score: int, accepted: bool = False) -> dict[str, str | int | bool]:
     status = "accepted" if accepted else "rejected"
     repo.write("candidate.txt", f"{score}:{label}:{status}\\n".encode())
     return {"label": label, "score": score, "accepted": accepted}
@@ -58,7 +58,7 @@ def demo_workspace(workspace_path: str | None, *, keep: bool) -> Iterator[Shephe
 def open_workspace(root: Path) -> ShepherdWorkspace:
     root.mkdir(parents=True, exist_ok=True)
     store = Store(str(root / ".vcscore"))
-    context = build_builtin_substrate_context(store=store, workspace=root)
+    context = build_builtin_substrate_context(store=store, workspace=root, config={})
     mg = VcsCore(
         str(root),
         substrates=[
@@ -118,11 +118,10 @@ def changeset_stat(output: RunOutput) -> dict[str, object]:
 
 
 def enforcement_of(run: object) -> str:
-    """The honestly-recorded enforcement for a run (`"jail"` or `"advisory"`; A6).
+    """The honestly-recorded enforcement for a run (A6).
 
-    Handle-bearing runs default to `placement="auto"`: the native syscall jail on a jail-capable
-    host, advisory in the in-process dev column. The recorded value is what actually happened —
-    never a hard-coded assumption.
+    Prepared Body runs default to `placement="auto"`, which requires a native syscall jail;
+    a host without one refuses before publication. The recorded value is what actually happened.
     """
     return run.record.enforcement  # type: ignore[attr-defined]
 

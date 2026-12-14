@@ -11,7 +11,7 @@ from typing import Any, Literal, cast
 from vcs_core._errors import InvalidRepositoryStateError
 from vcs_core._world_refs import encode_ref_component
 
-WORKSPACE_AUTHORITY_PENDING_SCHEMA = "vcscore/workspace-authority-pending/v1"
+WORKSPACE_AUTHORITY_PENDING_SCHEMA = "vcscore/workspace-authority-pending/v2"
 
 WorkspaceAuthorityPhase = Literal["opened", "scalar_committed", "v2_selected"]
 
@@ -29,6 +29,7 @@ class WorkspaceAuthorityPending:
     scope_world_id: str | None
     expected_input_world_oid: str | None
     scalar_source_commit: str | None
+    workspace_tree_oid: str | None = None
     workspace_output_binding: str = "workspace"
     phase: WorkspaceAuthorityPhase = "opened"
     advance_materialized: bool = False
@@ -58,6 +59,8 @@ class WorkspaceAuthorityPending:
             _require_non_empty_str(self.expected_input_world_oid, "expected_input_world_oid")
         if self.scalar_source_commit is not None:
             _require_non_empty_str(self.scalar_source_commit, "scalar_source_commit")
+        if self.workspace_tree_oid is not None:
+            _require_non_empty_str(self.workspace_tree_oid, "workspace_tree_oid")
         if self.retry_count < 0:
             raise ValueError("workspace authority retry_count must be non-negative")
 
@@ -90,6 +93,7 @@ class WorkspaceAuthorityPending:
             scope_world_id=_optional_str(data, "scope_world_id"),
             expected_input_world_oid=_optional_str(data, "expected_input_world_oid"),
             scalar_source_commit=_optional_str(data, "scalar_source_commit"),
+            workspace_tree_oid=_optional_str(data, "workspace_tree_oid"),
             workspace_output_binding=_optional_str(data, "workspace_output_binding") or "workspace",
             phase=_phase(data.get("phase", "opened")),
             advance_materialized=_bool(data.get("advance_materialized", False), "advance_materialized"),

@@ -7,7 +7,7 @@ name = "shepherd-contexts"
 version = "0.3.0"
 description = "Generic execution contexts for Shepherd"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = [
     "shepherd-core",
@@ -78,5 +78,15 @@ plugins = ["pydantic.mypy"]
 strict = true
 enable_error_code = "deprecated"
 warn_unreachable = true
+# The repository-root `shepherd/__init__.py` shim would otherwise let mypy crawl above `src/` and
+# map these files to `shepherd.packages.contexts.src.*` as well as their real names.
+explicit_package_bases = true
+mypy_path = "$MYPY_CONFIG_FILE_DIR/src"
+
+[[tool.mypy.overrides]]
+# The optional `simple_workspace` extra's diff-match-patch ships no type information and is not
+# installed by the typing group; `encoding.py` already guards its absence at runtime.
+module = ["diff_match_patch"]
+ignore_missing_imports = true
 
 # Ruff: see ruff.toml at workspace root.

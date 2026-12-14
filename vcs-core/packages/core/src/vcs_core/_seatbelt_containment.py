@@ -11,7 +11,6 @@ Internal runtime surface — not part of the frozen consumer SPI.
 from __future__ import annotations
 
 import os
-import subprocess
 import sys
 from contextlib import suppress
 from pathlib import Path
@@ -20,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 from vcs_core._containment import JailNotEstablished
 
 if TYPE_CHECKING:
+    import subprocess
     from collections.abc import Sequence
 
 _DEV = '(allow file-write* (subpath "/dev"))'  # /dev/null etc. — not the workspace
@@ -136,11 +136,10 @@ class SeatbeltContainmentBackend:
         self, profile: str, working_root: Any, command: list[str], *, env: dict[str, str] | None = None
     ) -> subprocess.CompletedProcess[str]:
         """The launch (containment-and-carriers.md §5): `sandbox-exec -p <profile> <command>`."""
-        return subprocess.run(
+        from vcs_core._confined_process import run_confined_process
+
+        return run_confined_process(
             ["/usr/bin/sandbox-exec", "-p", profile, *command],
             cwd=os.path.realpath(str(working_root)),
             env=env if env is not None else dict(os.environ),
-            capture_output=True,
-            text=True,
-            check=False,
         )

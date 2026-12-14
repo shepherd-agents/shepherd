@@ -8,7 +8,7 @@ version = "0.3.0"
 description = "Provider implementations for shepherd-core (Claude, OpenAI)"
 license = { text = "MIT" }
 readme = "README.md"
-requires-python = ">=3.10.0,<4.0.0"
+requires-python = ">=3.11,<4.0.0"
 dependencies = [
     "shepherd-core",
     "shepherd-runtime",
@@ -75,5 +75,9 @@ plugins = ["pydantic.mypy"]
 strict = true
 enable_error_code = "deprecated"
 warn_unreachable = true
+# The repository-root `shepherd/__init__.py` shim would otherwise let mypy crawl above `src/` and
+# map these files to `shepherd.packages.providers.src.*` as well as their real names.
+explicit_package_bases = true
+mypy_path = "$MYPY_CONFIG_FILE_DIR/src"
 
 # Ruff: see ruff.toml at workspace root.

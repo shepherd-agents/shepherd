@@ -1,4 +1,8 @@
-"""W1: the hybrid trace builder + the D1 harvest import boundary (B4b slice 1)."""
+"""Hybrid trace builder and its component-specific shepherd2 import boundary.
+
+Workspace-control separately consumes shepherd2 schemas and SQLite descriptors;
+the import check here covers importing shepherd_dialect.trace alone.
+"""
 
 from __future__ import annotations
 
@@ -116,7 +120,7 @@ def test_extra_events_get_ids_and_ride_the_owner_path() -> None:
 
 
 def test_harvest_import_boundary_kernel_ring_only() -> None:
-    """D1: importing the dialect's trace component loads shepherd2's kernel ring ONLY.
+    """Importing the trace component does not load runtime, vnext or the SQLite store.
 
     Fresh interpreter with -P (safe path): the repo-root `shepherd2/` DIRECTORY
     otherwise shadows the installed package as a namespace package when cwd is

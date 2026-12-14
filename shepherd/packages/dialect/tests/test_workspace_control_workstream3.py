@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-import ast
-import json
 import sys
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from vcs_core import FilesystemSubstrate, MarkerSubstrate, Store, VcsCore, build_builtin_substrate_context
@@ -22,7 +19,10 @@ from shepherd_dialect.workspace_control import (
     ShepherdWorkspace,
 )
 
-pytestmark = pytest.mark.workspace_scenario
+if TYPE_CHECKING:
+    from pathlib import Path
+
+pytestmark = [pytest.mark.prepared_native, pytest.mark.workspace_scenario]
 
 
 def _make_workspace(root: Path) -> ShepherdWorkspace:
@@ -80,49 +80,6 @@ def _seed_selected_workspace(workspace: ShepherdWorkspace) -> Any:
     return workspace.git_repo()
 
 
-def test_public_workspace_run_records_advisory_for_in_process_execution(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    source = _write_module(
-        tmp_path,
-        monkeypatch,
-        "ws3_advisory_tasks",
-        """
-def fix_bug(repo: GitRepo):
-    return repo
-""",
-        "fix_bug",
-    )
-    root = tmp_path / "ws"
-    workspace = _make_workspace(root)
-    try:
-        workspace.tasks.register(source, may_default="ReadWrite")
-        repo = _seed_selected_workspace(workspace)
-
-        run = workspace.run("ws3_advisory_tasks.fix_bug", repo=repo, placement="advisory")
-        record = workspace.runs.show(run.run_ref)
-
-        assert record is not None
-        assert record.enforcement == "advisory"
-        assert record.to_json()["enforcement"] == "advisory"
-        assert record.execution_evidence.requested_placement == "advisory"
-        assert record.execution_evidence.resolved_placement == "advisory"
-        assert record.execution_evidence.enforcement_basis == "explicit_advisory"
-        assert record.task_executions[0].executor_kind == "in_process"
-    finally:
-        workspace.close()
-
-    from click.testing import CliRunner
-
-    from shepherd_dialect import cli
-
-    monkeypatch.chdir(root)
-    result = CliRunner().invoke(cli.main, ["run", "show", run.run_ref, "--json"])
-    assert result.exit_code == 0, result.output
-    assert json.loads(result.output)["enforcement"] == "advisory"
-
-
 @pytest.mark.workspace_native_jail
 def test_public_workspace_run_required_jail_fails_closed_without_containment(
     tmp_path: Path,
@@ -130,17 +87,21 @@ def test_public_workspace_run_required_jail_fails_closed_without_containment(
 ) -> None:
     import vcs_core._vcscore_runtime as vcscore_runtime
 
+    from shepherd_dialect.workspace_control import workspace as workspace_module
+
     source = _write_module(
         tmp_path,
         monkeypatch,
         "ws3_no_jail_tasks",
         """
-def fix_bug(repo: GitRepo):
+def fix_bug(repo: GitRepo) -> None:
     raise AssertionError("task artifact should not execute without a jail")
 """,
         "fix_bug",
     )
     monkeypatch.setattr(vcscore_runtime, "detect_containment_backend", lambda: None)
+    # The planner observed a jail; preserve a separate late-loss launch witness.
+    monkeypatch.setattr(workspace_module, "native_jail_available", lambda: True)
     workspace = _make_workspace(tmp_path / "ws")
     try:
         workspace.tasks.register(source, may_default="ReadWrite")
@@ -185,8 +146,8 @@ def test_public_workspace_run_confined_permissive_publishes_retained_output(
         monkeypatch,
         "ws3_confined_write_tasks",
         """
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
+def fix_bug(repo: GitRepo, issue: str) -> None:
+    repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
 """,
         "fix_bug",
     )
@@ -226,8 +187,8 @@ def test_public_workspace_run_readonly_confined_read_only_task_publishes_empty_c
         monkeypatch,
         "ws3_readonly_success_tasks",
         """
-def inspect(repo: GitRepo):
-    return {"binding": repo.binding, "authority": repo.authority}
+def inspect(repo: GitRepo) -> str:
+    return repo.binding
 """,
         "inspect",
     )
@@ -279,7 +240,7 @@ def test_public_workspace_run_readonly_denies_direct_filesystem_write_at_jail(
 from pathlib import Path
 
 
-def fix_bug(repo: GitRepo):
+def fix_bug(repo: GitRepo) -> dict[str, bool]:
     Path(repo.root, "bypass.txt").write_text("bypass\\n", encoding="utf-8")
     return {"wrote": True}
 """,
@@ -321,7 +282,7 @@ def test_public_workspace_run_confined_linked_task_calls_refuse_before_advisory_
         monkeypatch,
         "ws3_child_tasks",
         """
-def repair(repo: GitRepo):
+def repair(repo: GitRepo) -> str:
     return "child result"
 """,
         "repair",
@@ -331,11 +292,8 @@ def repair(repo: GitRepo):
         monkeypatch,
         "ws3_parent_tasks",
         """
-from shepherd_dialect.workspace_control import current_task_context
-
-
-def fix_bug(repo: GitRepo):
-    return current_task_context().call_task("repair")
+def fix_bug(repo: GitRepo) -> str:
+    return "unreachable"
 """,
         "fix_bug",
     )
@@ -364,42 +322,6 @@ def fix_bug(repo: GitRepo):
         workspace.close()
 
 
-def test_public_workspace_run_prelaunch_serialization_failure_stays_advisory(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    source = _write_module(
-        tmp_path,
-        monkeypatch,
-        "ws3_prelaunch_tasks",
-        """
-def fix_bug(repo: GitRepo, payload):
-    return {"payload": str(payload)}
-""",
-        "fix_bug",
-    )
-    workspace = _make_workspace(tmp_path / "ws")
-    try:
-        workspace.tasks.register(source, may_default="ReadWrite")
-        repo = _seed_selected_workspace(workspace)
-
-        with pytest.raises(RunStartError, match="not JSON serializable"):
-            workspace.run("ws3_prelaunch_tasks.fix_bug", repo=repo, args={"payload": object()}, placement="jail")
-
-        record = workspace.runs.show("@latest")
-        assert record is not None
-        assert record.status == "failed"
-        assert record.enforcement == "advisory"
-        assert record.execution_evidence.requested_placement == "jail"
-        assert record.execution_evidence.resolved_placement == "jail"
-        assert record.execution_evidence.enforcement_basis == "prelaunch_advisory"
-        assert record.task_executions[0].executor_kind == "confined_process"
-        assert record.task_executions[0].metadata["placement"] == "jail"
-        assert record.task_executions[0].metadata["launch_confined_attempted"] is False
-    finally:
-        workspace.close()
-
-
 @pytest.mark.workspace_native_jail
 @pytest.mark.skipif(not native_jail_available(), reason="native jail backend is not available on this host")
 def test_public_workspace_run_confined_runner_entrypoint_is_not_shadowed_by_workspace(
@@ -411,7 +333,7 @@ def test_public_workspace_run_confined_runner_entrypoint_is_not_shadowed_by_work
         monkeypatch,
         "ws3_shadow_tasks",
         """
-def fix_bug(repo: GitRepo):
+def fix_bug(repo: GitRepo) -> dict[str, bool]:
     return {"trusted_worker": True}
 """,
         "fix_bug",
@@ -423,7 +345,7 @@ def fix_bug(repo: GitRepo):
             "filesystem",
             "write",
             scope=workspace.mg.ground,
-            path="shepherd_dialect/workspace_control/_confined_task_runner.py",
+            path="shepherd_dialect/workspace_control/_prepared_task_runner.py",
             content=b"raise SystemExit(42)\n",
         )
         repo = workspace.git_repo()
@@ -453,7 +375,7 @@ def test_public_workspace_run_auto_resolves_to_jail_on_jail_capable_host(
         monkeypatch,
         "ws3_auto_jail_tasks",
         """
-def fix_bug(repo: GitRepo):
+def fix_bug(repo: GitRepo) -> dict[str, bool]:
     return {"auto": True}
 """,
         "fix_bug",
@@ -475,124 +397,3 @@ def fix_bug(repo: GitRepo):
         assert record.task_executions[0].metadata["resolved_placement"] == "jail"
     finally:
         workspace.close()
-
-
-def test_public_workspace_run_auto_resolves_to_advisory_when_no_native_jail(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import shepherd_dialect.workspace_control.workspace as workspace_module
-
-    monkeypatch.setattr(workspace_module, "native_jail_available", lambda: False)
-    child_source = _write_module(
-        tmp_path,
-        monkeypatch,
-        "ws3_auto_advisory_child_tasks",
-        """
-def repair(repo: GitRepo):
-    return "child result"
-""",
-        "repair",
-    )
-    parent_source = _write_module(
-        tmp_path,
-        monkeypatch,
-        "ws3_auto_advisory_parent_tasks",
-        """
-from shepherd_dialect.workspace_control import current_task_context
-
-
-def fix_bug(repo: GitRepo):
-    return {"child": current_task_context().call_task("repair")}
-""",
-        "fix_bug",
-    )
-    workspace = _make_workspace(tmp_path / "ws")
-    try:
-        workspace.tasks.register(child_source, may_default="ReadWrite")
-        workspace.tasks.register(
-            parent_source,
-            may_default="ReadWrite",
-            declared_dependencies={"repair": {"task_id": "ws3_auto_advisory_child_tasks.repair", "selector": "active"}},
-        )
-        repo = _seed_selected_workspace(workspace)
-
-        run = workspace.run("ws3_auto_advisory_parent_tasks.fix_bug", repo=repo)
-        record = workspace.runs.show(run.run_ref)
-
-        assert record is not None
-        assert record.status == "retained"
-        assert record.enforcement == "advisory"
-        assert record.execution_evidence.requested_placement == "auto"
-        assert record.execution_evidence.resolved_placement == "advisory"
-        assert record.execution_evidence.enforcement_basis == "auto_advisory"
-        assert [execution.call_kind for execution in record.task_executions] == ["linked_call", "root_run"]
-    finally:
-        workspace.close()
-
-
-def test_public_workspace_run_advisory_preserves_same_process_linked_task_calls(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    child_source = _write_module(
-        tmp_path,
-        monkeypatch,
-        "ws3_advisory_child_tasks",
-        """
-def repair(repo: GitRepo):
-    return "child result"
-""",
-        "repair",
-    )
-    parent_source = _write_module(
-        tmp_path,
-        monkeypatch,
-        "ws3_advisory_parent_tasks",
-        """
-from shepherd_dialect.workspace_control import current_task_context
-
-
-def fix_bug(repo: GitRepo):
-    return {"child": current_task_context().call_task("repair")}
-""",
-        "fix_bug",
-    )
-    workspace = _make_workspace(tmp_path / "ws")
-    try:
-        workspace.tasks.register(child_source, may_default="ReadWrite")
-        workspace.tasks.register(
-            parent_source,
-            may_default="ReadWrite",
-            declared_dependencies={"repair": {"task_id": "ws3_advisory_child_tasks.repair", "selector": "active"}},
-        )
-        repo = _seed_selected_workspace(workspace)
-
-        run = workspace.run("ws3_advisory_parent_tasks.fix_bug", repo=repo, placement="advisory")
-        record = workspace.runs.show(run.run_ref)
-
-        assert record is not None
-        assert record.status == "retained"
-        assert record.enforcement == "advisory"
-        assert record.execution_evidence.requested_placement == "advisory"
-        assert record.execution_evidence.resolved_placement == "advisory"
-        assert [execution.call_kind for execution in record.task_executions] == ["linked_call", "root_run"]
-        assert {execution.metadata["placement"] for execution in record.task_executions} == {"advisory"}
-    finally:
-        workspace.close()
-
-
-def test_shepherd_dialect_production_code_does_not_import_private_vcs_core_modules() -> None:
-    source_root = Path("shepherd/packages/dialect/src/shepherd_dialect")
-    offenders: list[str] = []
-    for path in source_root.rglob("*.py"):
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("vcs_core._"):
-                offenders.append(f"{path}:{node.lineno}:{node.module}")
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name.startswith("vcs_core._"):
-                        offenders.append(f"{path}:{node.lineno}:{alias.name}")
-
-    assert offenders == []

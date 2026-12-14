@@ -36,7 +36,7 @@ Example:
 from __future__ import annotations
 
 import hashlib
-from typing import TYPE_CHECKING, Any, ClassVar, Self
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from pydantic import BaseModel, ConfigDict, PrivateAttr
 from shepherd_core.types import (
@@ -285,7 +285,7 @@ class KVStoreContext(BaseModel, Bindable):
 
         return effects
 
-    def apply_effect(self, effect: Effect) -> Self:
+    def apply_effect(self, effect: Effect) -> KVStoreContext:
         """Apply effect to derive new context state. PURE.
 
         Handles:

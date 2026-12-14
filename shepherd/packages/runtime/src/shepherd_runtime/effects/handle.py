@@ -49,7 +49,7 @@ def handle(effects: dict[type, Callable[..., Any]], /) -> _HandleContext: ...
 def handle(effect_kind: str, fn: Callable[..., Any], /) -> _HandleContext: ...
 
 
-def handle(*args, **kwargs) -> _HandleContext:
+def handle(*args: Any, **kwargs: Any) -> _HandleContext:
     """Install a handler in the active binding env for the lexical block.
 
     See module docstring for accepted call shapes. Signatures and keys

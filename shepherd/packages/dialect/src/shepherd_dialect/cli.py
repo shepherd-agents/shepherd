@@ -338,28 +338,37 @@ def run_publish_retained_workspace_output(run_ref: str) -> None:
 
 @run.command("repair")
 @click.option("--json", "json_output", is_flag=True, help="Emit the result as JSON.")
-def run_repair(json_output: bool) -> None:
+@click.option("--seal", metavar="RUN_ID", help="Inspect an interrupted seal by full run ID.")
+@click.option("--cancel", is_flag=True, help="Archive that unsealed child and cancel the run.")
+def run_repair(json_output: bool, seal: str | None, cancel: bool) -> None:
     """Reclaim orphaned operation refs left by an interrupted run.
 
     A run interrupted by Ctrl-C, a kill, or a crash can leave an orphaned operation
     ref that blocks the next run. Starting another run reclaims it automatically; this
-    command does it explicitly. Only orphaned *operations* (a dead run's bookkeeping)
-    are reclaimed — orphaned scopes (work-in-progress) are left for review.
+    command does it explicitly. Scopes remain untouched unless --seal RUN_ID
+    and --cancel identify a verified interrupted child. Inspect with --seal first.
     """
     from vcs_core import VcsCoreError
 
     workspace = _open_workspace(activate=True)
     try:
         try:
+            if seal is not None:
+                from shepherd_dialect.workspace_control.run_ledger import resolve_run_seal
+
+                _emit_json(_query(lambda: resolve_run_seal(workspace.mg, seal, cancel=cancel)))
+                return
+            if cancel:
+                raise click.UsageError("--cancel requires --seal RUN_ID")
             reclaimed = list(workspace.mg.archive_orphaned_operations())
         except VcsCoreError as exc:
             raise click.ClickException(f"could not reclaim orphaned operations: {exc}") from exc
         if json_output:
             _emit_json({"reclaimed": reclaimed})
         elif reclaimed:
-            click.echo(f"Reclaimed {len(reclaimed)} interrupted run(s): {', '.join(reclaimed)}")
+            click.echo(f"Archived {len(reclaimed)} orphaned operation(s): {', '.join(reclaimed)}")
         else:
-            click.echo("Nothing to repair — no orphaned operations.")
+            click.echo("No orphaned operations to archive.")
     finally:
         _close_workspace(workspace)
 
@@ -649,18 +658,18 @@ def _grant_access_label(grant: Any) -> str:
     return "read-write"
 
 
-def _task_binding_grants(signature: Any) -> list[tuple[str, str]]:
+def _task_binding_grants(contract: Any) -> list[tuple[str, str]]:
     """Return ``(parameter, access)`` pairs for every per-binding GitRepo grant, in order."""
     grants: list[tuple[str, str]] = []
-    if not isinstance(signature, dict):
+    if not isinstance(contract, dict):
         return grants
-    parameters = signature.get("parameters")
+    parameters = contract.get("parameters")
     if not isinstance(parameters, list | tuple):
         return grants
     for parameter in parameters:
         if not isinstance(parameter, dict):
             continue
-        grant = parameter.get("gitrepo_grant")
+        grant = parameter.get("grant")
         if grant is None:
             continue
         name = parameter.get("name")
@@ -677,10 +686,12 @@ def _task_grant_summary_line(task: Any) -> str | None:
     falls back to the task-level may profile (``may: ReadOnly``) when there are no
     per-binding grants; returns ``None`` when neither is recorded. Rendering only.
     """
-    grants = _task_binding_grants(task.get("signature_schema") or {}) if isinstance(task, dict) else []
+    contract = task.get("contract") if isinstance(task, dict) else None
+    grants = _task_binding_grants(contract or {})
     if grants:
         return " / ".join(f"{name} {access}" for name, access in grants)
-    may = task.get("may_default") if isinstance(task, dict) else None
+    policy = contract.get("intrinsic_policy") if isinstance(contract, dict) else None
+    may = policy.get("may_default") if isinstance(policy, dict) else None
     if may:
         return f"may: {may}"
     return None
@@ -689,24 +700,28 @@ def _task_grant_summary_line(task: Any) -> str | None:
 def _emit_task_show(value: Any) -> None:
     description = _jsonable(value)
     task = description.get("task") or {}
-    artifact = description.get("artifact") or {}
-    summary = _task_grant_summary_line(task)
+    lock = task["lock"]
+    node = lock["node"]
+    entrypoint = lock["artifact"]["entrypoint"]
+    summary = _task_grant_summary_line(lock)
     if summary is not None:
         click.echo(summary)
-    click.echo(f"Task {task.get('task_id')}@{task.get('version')}")
+    contract = lock["contract"]
+    policy = contract.get("intrinsic_policy") or {} if isinstance(contract, dict) else {}
+    click.echo(f"Task {node['task_id']}@{node['version']}")
     click.echo(f"  status:  {task.get('status')}")
-    click.echo(f"  import:  {task.get('import_path')}")
-    click.echo(f"  may:     {task.get('may_default')}")
-    if task.get("artifact_ref"):
+    click.echo(f"  import:  {entrypoint['module']}:{entrypoint['qualname']}")
+    click.echo(f"  may:     {policy.get('may_default') if isinstance(policy, dict) else None}")
+    if description.get("artifact"):
         click.echo("  artifact: present")
-    if artifact.get("docstring"):
+    docstring = contract.get("docstring") if isinstance(contract, dict) else None
+    if docstring:
         click.echo("  docstring:")
-        for line in str(artifact["docstring"]).splitlines():
+        for line in str(docstring).splitlines():
             click.echo(f"    {line}")
-    signature = task.get("signature_schema") or {}
-    if signature:
-        click.echo("  signature:")
-        for line in json.dumps(signature, indent=4, sort_keys=True, default=str).splitlines():
+    if contract:
+        click.echo("  contract:")
+        for line in json.dumps(contract, indent=4, sort_keys=True, default=str).splitlines():
             click.echo(f"    {line}")
     if description.get("artifact_error"):
         click.echo(f"  artifact_error: {description['artifact_error']}")

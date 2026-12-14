@@ -2,17 +2,30 @@
 
 from __future__ import annotations
 
+import json
+import stat
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 from vcs_core._errors import VcsCoreError
 from vcs_core._substrate_runtime import InternalMaterializerProvider
 from vcs_core._upstream import PreflightResult
+from vcs_core._workspace_materialization import (
+    FrozenWorkspaceInput,
+    apply_workspace,
+    classify_physical,
+    complete_workspace,
+    read_checkpoint,
+    restore_workspace_input,
+    verify_workspace,
+)
 from vcs_core.types import CommitInfo, DiffSummary, FileChange, MaterializationPhase, MaterializationPlan, Status
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
     from pathlib import Path
+
+    import pygit2
 
 
 PHASE_ORDER = {"auto": 0, "compensable": 1, "none": 2}
@@ -164,13 +177,50 @@ class InternalVerificationProvider(Protocol):
     ) -> Mapping[str, VerificationResult]: ...
 
 
+@runtime_checkable
+class InternalRunRestorationProvider(Protocol):
+    """Restore original materialization units from the durable run, without replanning."""
+
+    def restore_units(
+        self, *, run_state: Mapping[str, Mapping[str, object]], run_directory: Path
+    ) -> Sequence[MaterializationUnit]: ...
+
+
+@runtime_checkable
+class InternalCompletionProvider(Protocol):
+    """Publish exact completion evidence after all planned physical work verifies."""
+
+    def complete_units(self, *, run_state: Mapping[str, Mapping[str, object]]) -> None: ...
+
+
+@runtime_checkable
+class InternalWorkspacePathProvider(Protocol):
+    """Paths whose exact physical baseline/target checks belong to their materializer."""
+
+    def admitted_workspace_paths(self) -> frozenset[Path]: ...
+
+
+@runtime_checkable
+class _WorkspaceMaterializationOwner(Protocol):
+    def _materialization_input(self) -> FrozenWorkspaceInput: ...
+
+    @property
+    def _materialization_workspace(self) -> Path: ...
+
+    @property
+    def _materialization_repository(self) -> pygit2.Repository: ...
+
+
 class _FilesystemMaterializer:
-    """Compatibility materializer for the current diff-based filesystem path."""
+    """Filesystem materializer with frozen original input and verified completion."""
 
     materializer_key = "builtin:filesystem"
 
     def __init__(self, substrate: object | None = None) -> None:
         self._substrate = substrate
+        self._frozen: FrozenWorkspaceInput | None = None
+        self._run_state: dict[str, dict[str, object]] = {}
+        self._run_directory: Path | None = None
 
     def collect_units(
         self,
@@ -180,6 +230,25 @@ class _FilesystemMaterializer:
         status: Status,
     ) -> Sequence[MaterializationUnit]:
         del status
+        if isinstance(self._substrate, _WorkspaceMaterializationOwner):
+            self._frozen = self._substrate._materialization_input()
+            classify_physical(self._substrate._materialization_workspace, self._frozen)
+            _, baseline = read_checkpoint(self._frozen.repo, self._frozen.baseline_oid)
+            previous = baseline["identity"]
+            assert isinstance(previous, dict)
+            if (
+                previous.get("source_kind") == "initialized-baseline"
+                and self._frozen.identity.get("source_kind") == "initial-scalar"
+                and previous.get("tree_oid") == self._frozen.identity.get("tree_oid")
+            ):
+                return ()
+            if all(previous.get(key) == value for key, value in self._frozen.identity.items() if key != "world_oid"):
+                return ()
+            changes = self._frozen.changes()
+            index = 0
+            if diff.files:
+                index = self._commit_index(pending_commits, diff=diff)
+            return (self._unit(self._frozen, commit_index=index, changes=changes),)
         if not diff.files:
             return ()
 
@@ -196,7 +265,11 @@ class _FilesystemMaterializer:
         )
 
     def apply_units(self, units: Sequence[MaterializationUnit]) -> None:
-        del units
+        if isinstance(self._substrate, _WorkspaceMaterializationOwner):
+            frozen = self._require_frozen(units)
+            self._validate_run_artifact()
+            apply_workspace(self._substrate._materialization_workspace, frozen)
+            return
         if self._substrate is None:
             return
         materialize_workspace = getattr(self._substrate, "materialize_workspace", None)
@@ -204,6 +277,139 @@ class _FilesystemMaterializer:
             msg = "Filesystem substrate does not provide planner-owned workspace materialization."
             raise RuntimeError(msg)
         materialize_workspace()
+
+    @staticmethod
+    def _unit(
+        frozen: FrozenWorkspaceInput, *, commit_index: int = 0, changes: tuple[FileChange, ...] | None = None
+    ) -> MaterializationUnit:
+        return MaterializationUnit(
+            unit_id=frozen.unit_id,
+            materializer_key="builtin:filesystem",
+            substrate="filesystem",
+            target_id=str(frozen.identity["tree_oid"]),
+            reversibility="auto",
+            commit_index=commit_index,
+            file_changes=frozen.changes() if changes is None else changes,
+        )
+
+    def _require_frozen(self, units: Sequence[MaterializationUnit]) -> FrozenWorkspaceInput:
+        if self._frozen is None or tuple(unit.unit_id for unit in units) != (self._frozen.unit_id,):
+            raise RuntimeError("Filesystem materialization units disagree with the frozen original input.")
+        return self._frozen
+
+    def preflight_units(
+        self, units: Sequence[MaterializationUnit], *, mode: PreflightMode = "pure"
+    ) -> Mapping[str, PreflightResult]:
+        del mode
+        if isinstance(self._substrate, _WorkspaceMaterializationOwner):
+            classify_physical(self._substrate._materialization_workspace, self._require_frozen(units))
+        return {}
+
+    def prepare_run_artifacts(
+        self, units: Sequence[MaterializationUnit], *, run_directory: Path
+    ) -> Mapping[str, Mapping[str, object]]:
+        if not isinstance(self._substrate, _WorkspaceMaterializationOwner):
+            raise NotImplementedError("Filesystem materialization requires an explicit workspace owner.")
+        if self._frozen is None:
+            self._frozen = self._substrate._materialization_input()
+        frozen = self._require_frozen(units)
+        state = frozen.retain(run_id=run_directory.name)
+        run_directory.mkdir(parents=True, exist_ok=True)
+        (run_directory / "workspace-input.json").write_text(json.dumps(state, sort_keys=True))
+        self._run_state = {frozen.unit_id: state}
+        self._run_directory = run_directory
+        self._frozen = restore_workspace_input(self._substrate._materialization_repository, state)
+        return self._run_state
+
+    def restore_units(
+        self, *, run_state: Mapping[str, Mapping[str, object]], run_directory: Path
+    ) -> Sequence[MaterializationUnit]:
+        if not isinstance(self._substrate, _WorkspaceMaterializationOwner) or len(run_state) != 1:
+            raise NotImplementedError("Cannot restore filesystem materialization without its original workspace owner.")
+        unit_id, raw_state = next(iter(run_state.items()))
+        state = dict(raw_state)
+        frozen = restore_workspace_input(self._substrate._materialization_repository, state)
+        if frozen.unit_id != unit_id:
+            raise RuntimeError("Filesystem run unit disagrees with its frozen target identity.")
+        self._frozen = frozen
+        self._run_state = {unit_id: state}
+        self._run_directory = run_directory
+        self._validate_run_artifact()
+        return (self._unit(frozen),)
+
+    def _validate_run_artifact(self) -> None:
+        if self._frozen is None or self._run_directory is None:
+            raise RuntimeError("Filesystem effects require prepared original run artifacts.")
+        from vcs_core._errors import InvalidRepositoryStateError
+
+        artifact_path = self._run_directory / "workspace-input.json"
+        # A missing duplicate is admissible only after proved completion. Links and other
+        # existing non-regular artifacts are corrupt input, including dangling links.
+        try:
+            for directory in (self._run_directory.parent, self._run_directory):
+                try:
+                    directory_mode = directory.lstat().st_mode
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISDIR(directory_mode):
+                    raise InvalidRepositoryStateError("Original filesystem run artifact directory is unsafe.")
+            try:
+                artifact_mode = artifact_path.lstat().st_mode
+            except FileNotFoundError:
+                pass
+            else:
+                if not stat.S_ISREG(artifact_mode):
+                    raise InvalidRepositoryStateError("Original filesystem run artifact is not a regular file.")
+            artifact = json.loads(artifact_path.read_text())
+        except FileNotFoundError as exc:
+            from vcs_core._workspace_materialization import verify_completed_workspace
+
+            # Directory cleanup may have removed this duplicate descriptor before
+            # failing. The ledger and immutable checkpoint still prove exact input,
+            # but only both published cursors and fresh physical proof admit cleanup.
+            if isinstance(self._substrate, _WorkspaceMaterializationOwner) and verify_completed_workspace(
+                self._substrate._materialization_repository,
+                self._run_state[self._frozen.unit_id],
+                self._substrate._materialization_workspace,
+            ):
+                return
+            raise InvalidRepositoryStateError("Original filesystem run artifact is missing before completion.") from exc
+        except (OSError, ValueError) as exc:
+            raise InvalidRepositoryStateError("Original filesystem run artifact is missing or unreadable.") from exc
+        if artifact != self._run_state[self._frozen.unit_id]:
+            raise RuntimeError("Filesystem run artifact disagrees with the recorded original input.")
+
+    def verify_units(
+        self,
+        units: Sequence[MaterializationUnit],
+        *,
+        run_state: Mapping[str, Mapping[str, object]],
+        run_directory: Path,
+    ) -> Mapping[str, VerificationResult]:
+        frozen = self._require_frozen(units)
+        if dict(run_state) != self._run_state:
+            raise RuntimeError("Filesystem run state disagrees with its original input.")
+        if self._run_directory != run_directory:
+            raise RuntimeError("Filesystem run artifact directory disagrees with its original run.")
+        self._validate_run_artifact()
+        if not isinstance(self._substrate, _WorkspaceMaterializationOwner):
+            raise NotImplementedError("Filesystem verification requires a workspace owner.")
+        verify_workspace(self._substrate._materialization_workspace, frozen)
+        return {frozen.unit_id: VerificationResult(ok=True)}
+
+    def complete_units(self, *, run_state: Mapping[str, Mapping[str, object]]) -> None:
+        if not isinstance(self._substrate, _WorkspaceMaterializationOwner):
+            raise NotImplementedError("Filesystem completion requires a workspace owner.")
+        for state in run_state.values():
+            complete_workspace(
+                self._substrate._materialization_repository, dict(state), self._substrate._materialization_workspace
+            )
+
+    def admitted_workspace_paths(self) -> frozenset[Path]:
+        if self._frozen is None or not isinstance(self._substrate, _WorkspaceMaterializationOwner):
+            return frozenset()
+        baseline, target = self._frozen.files()
+        return frozenset(self._substrate._materialization_workspace / path for path in set(baseline) | set(target))
 
     @staticmethod
     def _commit_index(pending_commits: Sequence[CommitInfo], *, diff: DiffSummary) -> int:

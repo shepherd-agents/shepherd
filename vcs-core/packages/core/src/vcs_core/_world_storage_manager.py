@@ -2,17 +2,27 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from vcs_core._errors import InvalidRepositoryStateError
+from vcs_core._publication_ownership import PublicationOwnership, provision_publication_ownership, publication_owned
 from vcs_core._substrate_store import SubstrateStore
+from vcs_core._world_installation import (
+    DEFAULT_COORDINATOR_LOCATOR,
+    SubstrateStoreSpec,
+    _installation_config_path,
+    _read_installation_config,
+    _specs_by_id,
+    _store_specs_from_config,
+    _validate_installation_config,
+    _validate_relative_locator,
+    _write_installation_config,
+)
 from vcs_core._world_operation_journal import OperationJournalStore
 from vcs_core._world_refs import (
     world_fork_origin_receipt_ref,
-    world_open_operation_journal_index_ref,
 )
 from vcs_core._world_storage_records import (
     DEFAULT_GROUND_REF,
@@ -34,24 +44,13 @@ from vcs_core._world_transition_coordinator import (
     WorldTransitionCoordinator,
     WorldTransitionCoordinatorProtocol,
 )
-from vcs_core._world_types import (
-    CandidateRevision,
-    OperationFinalRecord,
-    StructuredIssue,
-    SubstrateHead,
-    SubstrateStoreIdentity,
-    WorldCommit,
-    WorldRefPayload,
-    WorldSnapshot,
-    compact_json_bytes,
-)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     import pygit2
 
-    from vcs_core._incremental import Health, OpenOperationJournalIndex
+    from vcs_core._incremental import Health
 
     # Return types of the publication delegation shims (logic in PublicationRetentionController).
     from vcs_core._publication_retention_controller import PreparedPublication
@@ -86,36 +85,15 @@ if TYPE_CHECKING:
         OperationJournalSummary,
     )
     from vcs_core._world_publication_plan import PublicationPlan
-
-INSTALLATION_SCHEMA = "vcscore/world-storage-installation/v1"
-DEFAULT_COORDINATOR_LOCATOR = "worlds.git"
-
-
-@dataclass(frozen=True)
-class SubstrateStoreSpec:
-    """Installation-local locator plus stable substrate store identity."""
-
-    identity: SubstrateStoreIdentity
-    locator: str
-
-    def __post_init__(self) -> None:
-        _validate_relative_locator(self.locator)
-
-    def to_json(self) -> dict[str, object]:
-        return {
-            "identity": self.identity.to_json(),
-            "locator": self.locator,
-        }
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, object]) -> SubstrateStoreSpec:
-        raw_identity = value.get("identity")
-        if not isinstance(raw_identity, dict):
-            raise TypeError("substrate store spec identity must be an object")
-        locator = value.get("locator")
-        if not isinstance(locator, str) or not locator:
-            raise ValueError("substrate store spec locator is required")
-        return cls(identity=SubstrateStoreIdentity.from_json(raw_identity), locator=locator)
+    from vcs_core._world_types import (
+        CandidateRevision,
+        OperationFinalRecord,
+        StructuredIssue,
+        SubstrateHead,
+        WorldCommit,
+        WorldRefPayload,
+        WorldSnapshot,
+    )
 
 
 @dataclass(frozen=True)
@@ -186,6 +164,7 @@ class WorldStorageManager:
         store_specs: Mapping[str, SubstrateStoreSpec],
         stores: Mapping[str, SubstrateStore],
     ) -> None:
+        self._publication_ownership = PublicationOwnership(root)
         self._root = root
         self._world_store = world_store
         self._operation_journal = OperationJournalStore(world_store.repo)
@@ -204,6 +183,7 @@ class WorldStorageManager:
         from vcs_core._publication_retention_controller import PublicationRetentionController
 
         self._pubret = PublicationRetentionController(
+            publication_ownership=self._publication_ownership,
             stores=self._stores,
             transition_coordinator=self._transition_coordinator,
             world_store=self._world_store,
@@ -216,6 +196,7 @@ class WorldStorageManager:
         # Journal state machine, extracted to OperationJournalController (V2.1). Its
         # publication-plan validator now binds to the pub/ret controller (V2.2c tripwire flip).
         self._journal = OperationJournalController(
+            publication_ownership=self._publication_ownership,
             operation_journal=self._operation_journal,
             world_store=self._world_store,
             stores=self._stores,
@@ -301,9 +282,6 @@ class WorldStorageManager:
 
     def _release_publication_leases(self, lease_refs: tuple[str, ...], *, world_oid: str) -> None:
         return self._pubret._release_publication_leases(lease_refs, world_oid=world_oid)
-
-    def _reset_lease_index(self) -> None:
-        return self._pubret._reset_lease_index()
 
     def _validate_authority_retention_preflight(
         self, authority_refs: tuple[str, ...], *, allow_same_resource_alias: bool
@@ -515,6 +493,7 @@ class WorldStorageManager:
                 for store_id, spec in specs_by_id.items()
             }
         else:
+            provision_publication_ownership(root_path)
             _write_installation_config(root_path, world_store_id=world_store_id, specs_by_id=specs_by_id)
             world_store = WorldStore.open_or_init(
                 root_path / DEFAULT_COORDINATOR_LOCATOR,
@@ -539,7 +518,7 @@ class WorldStorageManager:
         stores: tuple[SubstrateStoreSpec, ...],
         substrate_shared_object_repo_path: str | Path | None = None,
     ) -> WorldStorageManager:
-        """Open an existing v2 world installation without creating filesystem state.
+        """Open an existing supported world installation without creating filesystem state.
 
         See :meth:`open_or_init` for the ``substrate_shared_object_repo_path``
         alternates contract.
@@ -572,24 +551,28 @@ class WorldStorageManager:
     ) -> None:
         """Rewrite one install-local locator after validating the target existing store."""
         root_path = Path(root)
-        _validate_relative_locator(locator)
-        current = _read_installation_config(root_path)
-        if current.get("world_store_id") != world_store_id:
-            raise InvalidRepositoryStateError("world storage installation world_store_id mismatch")
-        specs_by_id = _store_specs_from_config(current)
-        try:
-            current_spec = specs_by_id[store_id]
-        except KeyError as exc:
-            raise InvalidRepositoryStateError(f"world storage installation has no store {store_id!r}") from exc
-        target_path = root_path / locator
-        SubstrateStore.open_existing(target_path, current_spec.identity)
-        next_specs = {
-            existing_store_id: (
-                SubstrateStoreSpec(identity=spec.identity, locator=locator) if existing_store_id == store_id else spec
-            )
-            for existing_store_id, spec in specs_by_id.items()
-        }
-        _write_installation_config(root_path, world_store_id=world_store_id, specs_by_id=next_specs)
+        with PublicationOwnership(root_path).hold():
+            _validate_relative_locator(locator)
+            current = _read_installation_config(root_path)
+            if current.get("world_store_id") != world_store_id:
+                raise InvalidRepositoryStateError("world storage installation world_store_id mismatch")
+            specs_by_id = _store_specs_from_config(current)
+            _validate_installation_config(root_path, world_store_id=world_store_id, specs_by_id=specs_by_id)
+            try:
+                current_spec = specs_by_id[store_id]
+            except KeyError as exc:
+                raise InvalidRepositoryStateError(f"world storage installation has no store {store_id!r}") from exc
+            target_path = root_path / locator
+            SubstrateStore.open_existing(target_path, current_spec.identity)
+            next_specs = {
+                existing_store_id: (
+                    SubstrateStoreSpec(identity=spec.identity, locator=locator)
+                    if existing_store_id == store_id
+                    else spec
+                )
+                for existing_store_id, spec in specs_by_id.items()
+            }
+            _write_installation_config(root_path, world_store_id=world_store_id, specs_by_id=next_specs)
 
     @property
     def root(self) -> Path:
@@ -1117,6 +1100,7 @@ class WorldStorageManager:
                 continue
             operation_id = _world_operation_id(lineage_world)
             producer_operation_id = _candidate_outcome_producer_operation_id(lineage_world, outcome)
+            producer_world_oid = _candidate_outcome_producer_world_oid(lineage_world, outcome)
             candidate_id = _candidate_outcome_candidate_id(outcome)
             candidate_tuple = self._candidate_tuple_for_selected_head(
                 operation_id=operation_id,
@@ -1133,7 +1117,7 @@ class WorldStorageManager:
             )
             return SelectedHeadCandidateProvenance(
                 world_oid=selected_world.oid,
-                producer_world_oid=lineage_world.oid,
+                producer_world_oid=producer_world_oid,
                 producer_operation_id=producer_operation_id,
                 selected_head=selected_head,
                 candidate_tuple=candidate_tuple,
@@ -1158,6 +1142,7 @@ class WorldStorageManager:
         input_world_oid: str | None,
         parent_operation_id: str | None = None,
         causal_links: Mapping[str, object] | None = None,
+        request_bytes: bytes | None = None,
     ) -> OperationJournalEntry:
         return self._journal.open_operation_journal(
             operation_id=operation_id,
@@ -1166,25 +1151,8 @@ class WorldStorageManager:
             input_world_oid=input_world_oid,
             parent_operation_id=parent_operation_id,
             causal_links=causal_links,
+            request_bytes=request_bytes,
         )
-
-    def _open_journal_index(self) -> OpenOperationJournalIndex:
-        return self._journal._open_journal_index()
-
-    def _scan_open_operation_journal_refs(self) -> frozenset[str]:
-        return self._journal._scan_open_operation_journal_refs()
-
-    def verify_open_operation_journal_index(self) -> Health:
-        return self._journal.verify_open_operation_journal_index()
-
-    def rebuild_open_operation_journal_index(self) -> None:
-        self._journal.rebuild_open_operation_journal_index()
-
-    def read_open_operation_journal_index(self) -> frozenset[str] | None:
-        return self._journal.read_open_operation_journal_index()
-
-    def open_operation_journal_index_corruption(self) -> str | None:
-        return self._journal.open_operation_journal_index_corruption()
 
     def record_operation_prepared(
         self,
@@ -1241,8 +1209,10 @@ class WorldStorageManager:
     def archive_operation_journal(self, operation_id: str, *, error: str | None = None) -> OperationJournalEntry:
         return self._journal.archive_operation_journal(operation_id, error=error)
 
-    def read_operation_journal(self, operation_id: str, *, family: str = "open") -> OperationJournalHistory:
-        return self._journal.read_operation_journal(operation_id, family=family)
+    def read_operation_journal(
+        self, operation_id: str, *, family: str = "open", tip_oid: str | None = None
+    ) -> OperationJournalHistory:
+        return self._journal.read_operation_journal(operation_id, family=family, tip_oid=tip_oid)
 
     def list_operation_journals(self, *, family: str | None = None) -> tuple[OperationJournalSummary, ...]:
         return self._journal.list_operation_journals(family=family)
@@ -1293,27 +1263,9 @@ class WorldStorageManager:
             family = item.fields.get("family")
             if isinstance(family, str) and operation_id is not None:
                 issues.extend(self.fsck_operation_journal(operation_id, family=family).issue_details)
-        # Deep, off-hot-path drift check of the open-journal accelerator against the authoritative
-        # open refs. Atomic co-write precludes phantoms in the normal writer model, but an
-        # out-of-model writer (manual/private-ref edit) can leave the index STALE, so the store-wide
-        # journal fsck is where that drift surfaces (mirrors the lease verify in fsck_world).
-        index_health = self.verify_open_operation_journal_index()
-        if index_health.status in ("stale", "corrupt"):
-            issues.append(
-                _issue(
-                    f"open_operation_journal_index_{index_health.status}",
-                    f"open-operation-journal accelerator is {index_health.status} versus the authoritative "
-                    f"open journal refs: {index_health.detail}",
-                    store_id=self._world_store.world_store_id,
-                    ref=world_open_operation_journal_index_ref(self._world_store.world_store_id),
-                    recovery_hint=(
-                        "Run rebuild_open_operation_journal_index() to reconcile the accelerator; "
-                        "the authority is unaffected."
-                    ),
-                ),
-            )
         return OperationJournalsFsckReport(scanned=len(items), issue_details=tuple(issues))
 
+    @publication_owned
     def advance_world_ref(
         self,
         *,
@@ -1336,6 +1288,7 @@ class WorldStorageManager:
         self.complete_publication(prepared)
         return published
 
+    @publication_owned
     def fork_world_ref(
         self,
         *,
@@ -1441,91 +1394,6 @@ class WorldStorageManager:
         return tuple(lineage)
 
 
-def _specs_by_id(stores: tuple[SubstrateStoreSpec, ...]) -> dict[str, SubstrateStoreSpec]:
-    specs: dict[str, SubstrateStoreSpec] = {}
-    for spec in stores:
-        store_id = spec.identity.store_id
-        if store_id in specs:
-            raise ValueError(f"duplicate substrate store spec for {store_id!r}")
-        specs[store_id] = spec
-    return specs
-
-
-def _installation_config_path(root: Path) -> Path:
-    return root / "world-stores.json"
-
-
-def _write_installation_config(
-    root: Path,
-    *,
-    world_store_id: str,
-    specs_by_id: Mapping[str, SubstrateStoreSpec],
-) -> None:
-    _installation_config_path(root).write_bytes(
-        compact_json_bytes(_installation_config(world_store_id=world_store_id, specs_by_id=specs_by_id)) + b"\n",
-    )
-
-
-def _read_installation_config(root: Path) -> dict[str, object]:
-    config_path = _installation_config_path(root)
-    if not config_path.exists():
-        raise InvalidRepositoryStateError(f"world storage installation config is missing: {config_path}")
-    current = json.loads(config_path.read_text(encoding="utf-8"))
-    if not isinstance(current, dict):
-        raise InvalidRepositoryStateError("world-stores.json must contain a JSON object")
-    return current
-
-
-def _validate_installation_config(
-    root: Path,
-    *,
-    world_store_id: str,
-    specs_by_id: Mapping[str, SubstrateStoreSpec],
-) -> None:
-    current = _read_installation_config(root)
-    if current.get("schema") != INSTALLATION_SCHEMA:
-        raise InvalidRepositoryStateError(f"unsupported world storage installation schema: {current.get('schema')!r}")
-    if current.get("world_store_id") != world_store_id:
-        raise InvalidRepositoryStateError("world storage installation world_store_id mismatch")
-    current_specs = _store_specs_from_config(current)
-    if set(current_specs) != set(specs_by_id):
-        raise InvalidRepositoryStateError("world storage installation store set mismatch")
-    for store_id, spec in specs_by_id.items():
-        current_spec = current_specs[store_id]
-        if current_spec.identity != spec.identity:
-            raise InvalidRepositoryStateError(f"world storage installation identity mismatch for {store_id!r}")
-        if current_spec.locator != spec.locator:
-            raise InvalidRepositoryStateError(f"world storage installation locator mismatch for {store_id!r}")
-    expected = _installation_config(world_store_id=world_store_id, specs_by_id=specs_by_id)
-    if current != expected:
-        raise InvalidRepositoryStateError("world storage installation config mismatch")
-
-
-def _installation_config(
-    *,
-    world_store_id: str,
-    specs_by_id: Mapping[str, SubstrateStoreSpec],
-) -> dict[str, object]:
-    return {
-        "schema": INSTALLATION_SCHEMA,
-        "world_store_id": world_store_id,
-        "coordinator": DEFAULT_COORDINATOR_LOCATOR,
-        "stores": {store_id: spec.to_json() for store_id, spec in sorted(specs_by_id.items())},
-    }
-
-
-def _store_specs_from_config(current: Mapping[str, object]) -> dict[str, SubstrateStoreSpec]:
-    raw_stores = current.get("stores")
-    if not isinstance(raw_stores, dict):
-        raise InvalidRepositoryStateError("world storage installation stores must be an object")
-    specs: dict[str, SubstrateStoreSpec] = {}
-    for store_id, raw_spec in raw_stores.items():
-        if not isinstance(store_id, str) or not isinstance(raw_spec, dict):
-            raise InvalidRepositoryStateError("world storage installation stores must map strings to objects")
-        specs[store_id] = SubstrateStoreSpec.from_json(raw_spec)
-    return specs
-
-
 def _same_selected_head(left: SubstrateHead, right: SubstrateHead) -> bool:
     return (
         left.binding == right.binding
@@ -1566,6 +1434,17 @@ def _candidate_outcome_producer_operation_id(world: WorldCommit, outcome: Mappin
     return producer_operation_id
 
 
+def _candidate_outcome_producer_world_oid(world: WorldCommit, outcome: Mapping[str, object]) -> str:
+    producer_world_oid = outcome.get("producer_world_oid")
+    if producer_world_oid is None:
+        return world.oid
+    if not isinstance(producer_world_oid, str) or not producer_world_oid:
+        raise InvalidRepositoryStateError("candidate outcome producer_world_oid must be a non-empty string")
+    if producer_world_oid not in world.parent_oids:
+        raise InvalidRepositoryStateError("candidate outcome producer_world_oid must be a parent world")
+    return producer_world_oid
+
+
 def _candidate_outcome_candidate_id(outcome: Mapping[str, object]) -> str:
     candidate_id = outcome.get("candidate_id", "primary")
     if not isinstance(candidate_id, str) or not candidate_id:
@@ -1593,9 +1472,3 @@ def _read_optional_world_fork_origin_receipt(repo: pygit2.Repository, ref: str) 
         return _read_world_fork_origin_receipt(repo, ref)
     except KeyError:
         return None
-
-
-def _validate_relative_locator(locator: str) -> None:
-    path = Path(locator)
-    if path.is_absolute() or any(part in {"", ".", ".."} for part in path.parts):
-        raise ValueError(f"substrate store locator must be a relative path without traversal: {locator!r}")

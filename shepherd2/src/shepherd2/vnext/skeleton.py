@@ -185,10 +185,13 @@ class RunOutput:
     def read_file(self, path: str) -> tuple[bytes, int] | None:
         """Read one file from the retained tree-backed output."""
         self._session._ensure_available()
-        if self.descriptor.materialization_kind != "tree":
+        payload = self._custody_payload()
+        if payload["materialization_kind"] != "tree":
             return None
-        handle = self._session._retained_handle_from_output(self._payload)
-        return cast("tuple[bytes, int] | None", self._session._mg.read_retained_workspace_file(handle.scope_name, path))
+        return cast(
+            "tuple[bytes, int] | None",
+            self._session._mg.read_retained_workspace_file(str(payload["scope_name"]), path),
+        )
 
     def select(self) -> Any:
         """Select this retained output into its parent binding."""
@@ -515,8 +518,7 @@ class Session:
 
     def _output_payload_from_query_row(self, row: Any) -> dict[str, Any]:
         try:
-            handle = self._mg.retained_workspace_handle(row.scope_name)
-            handoff = self._mg.retained_workspace_handoff(handle)
+            handoff = self._mg.retained_workspace_handoff(row.scope_name)
         except Exception as exc:
             raise SkeletonUnavailableError(
                 "skeleton retained-output query row cannot be revalidated against custody."
@@ -540,12 +542,12 @@ class Session:
             "store_id": handoff.store_id,
             "resource_id": handoff.resource_id,
             "materialization_kind": _materialization_kind_for_store(handoff.store_id),
-            "retained_handle_head": handle.head,
+            "retained_handle_head": handoff.candidate_head,
             "changed_paths": list(handoff.changed_paths),
         }
         if parent_identity["instance_id"] is not None:
             payload["parent_scope_instance_id"] = parent_identity["instance_id"]
-        return self._validated_output_payload(payload)
+        return self._validate_output_handoff(payload, handoff)
 
     def _validated_output_payload(
         self,
@@ -561,10 +563,19 @@ class Session:
         except KeyError as exc:
             raise SkeletonUnavailableError("skeleton run output is missing retained custody metadata.") from exc
         try:
-            handle = self._mg.retained_workspace_handle(scope_name)
-            handoff = self._mg.retained_workspace_handoff(handle)
+            handoff = self._mg.retained_workspace_handoff(scope_name)
         except Exception as exc:
             raise SkeletonUnavailableError("skeleton run output cannot be validated against retained custody.") from exc
+        return self._validate_output_handoff(payload, handoff, trace_ids=trace_ids)
+
+    def _validate_output_handoff(
+        self,
+        payload: Mapping[str, Any],
+        handoff: Any,
+        *,
+        trace_ids: TraceRef | None = None,
+    ) -> dict[str, Any]:
+        """Compare a citation with the handoff resolved by this query only."""
         parent_identity = self._parent_identity_from_handoff(handoff)
         expected_fields: list[tuple[str, Any]] = [
             ("scope_name", handoff.scope_name),
@@ -579,10 +590,10 @@ class Session:
             ("parent_ref", handoff.parent_ref),
             ("parent_basis_world_oid", handoff.parent_basis_world_oid),
             ("parent_scope_name", parent_identity["name"]),
-            ("retained_handle_head", handle.head),
-            ("store_id", handle.store_id),
-            ("resource_id", handle.resource_id),
-            ("materialization_kind", _materialization_kind_for_store(handle.store_id)),
+            ("retained_handle_head", handoff.candidate_head),
+            ("store_id", handoff.store_id),
+            ("resource_id", handoff.resource_id),
+            ("materialization_kind", _materialization_kind_for_store(handoff.store_id)),
         ]
         if parent_identity["instance_id"] is not None:
             expected_fields.append(("parent_scope_instance_id", parent_identity["instance_id"]))
@@ -608,9 +619,9 @@ class Session:
                     f"{field_name} expected {expected!r}, got {actual!r}."
                 )
             canonical[field_name] = expected
-        if tuple(payload.get("changed_paths", ())) != tuple(handle.changed_paths):
+        if tuple(payload.get("changed_paths", ())) != tuple(handoff.changed_paths):
             raise SkeletonUnavailableError("skeleton run output disagrees with retained custody: changed_paths.")
-        canonical["changed_paths"] = list(handle.changed_paths)
+        canonical["changed_paths"] = list(handoff.changed_paths)
         return canonical
 
     def _run_output_ref_from_payload(

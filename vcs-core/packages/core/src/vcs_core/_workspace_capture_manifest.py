@@ -145,6 +145,7 @@ def workspace_state_payload_from_store(
     scope: ScopeInfo,
     tree_backed: bool = False,
     effects: Sequence[EffectRecord] = (),
+    base_workspace_tree_oid: str | None = None,
 ) -> WorkspaceStatePayload:
     """Build a full-state workspace payload from a scalar scope tree.
 
@@ -160,6 +161,7 @@ def workspace_state_payload_from_store(
             store=store,
             source_commit=source_commit,
             effects=effects,
+            base_workspace_tree_oid=base_workspace_tree_oid,
         )
         entries = tuple(_workspace_state_entries_from_tree(store, workspace_tree_oid))
     else:
@@ -183,8 +185,9 @@ def _effective_workspace_tree_oid(
     store: Store,
     source_commit: pygit2.Commit | None,
     effects: Sequence[EffectRecord],
+    base_workspace_tree_oid: str | None = None,
 ) -> str | None:
-    source_tree_oid = _workspace_tree_oid_from_commit(store, source_commit)
+    source_tree_oid = base_workspace_tree_oid or _workspace_tree_oid_from_commit(store, source_commit)
     workspace_changes = _workspace_changes_from_effects(effects)
     if not workspace_changes:
         return source_tree_oid

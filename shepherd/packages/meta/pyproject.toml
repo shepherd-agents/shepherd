@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "shepherd"
-version = "0.3.1"
+version = "0.3.0"
 description = "Effect-based framework for building AI agents with multi-provider support"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -28,6 +28,9 @@ dependencies = [
     "shepherd-runtime",
     # CLI
     "click>=8.0",
+    # Imported directly at module level by `shepherd.autoconfig`.
+    "pydantic>=2.0",
+    "pyyaml>=6.0",
 ]
 
 [project.scripts]
@@ -114,6 +117,10 @@ testpaths = ["tests"]
 
 [tool.mypy]
 python_version = "3.11"
+# The repository-root `shepherd/__init__.py` shim would otherwise let mypy crawl above `src/` and
+# map these files to `shepherd.packages.meta.src.*` as well as their real names.
+explicit_package_bases = true
+mypy_path = "$MYPY_CONFIG_FILE_DIR/src"
 strict = true
 warn_return_any = true
 warn_unused_ignores = true

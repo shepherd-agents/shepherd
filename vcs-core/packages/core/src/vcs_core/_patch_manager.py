@@ -72,6 +72,28 @@ PatchCallable = Callable[..., Any]
 ExternalWriteAuthorizer = Callable[[str], None]
 
 
+@contextmanager
+def trusted_host_file_io() -> Iterator[None]:
+    """Bypass advisory path classification for callback-free host-owned I/O only.
+
+    The scope is thread-local and process-wide. It exists for leaf host I/O such as image
+    capture, materialization and cleanup of caller-owned trees. Nothing that executes on
+    behalf of a run's task, and no provider, user program or user callback, may run inside
+    it. Its uses outside vcs-core are counted by ``scripts/check_host_io_guard_sites.py``.
+
+    ``PatchManager.guard()`` shares this counter with a different meaning: the mechanism
+    itself is executing. Host-trusted SPI code (substrate handlers, drivers, command
+    admission providers and lifecycle callbacks) may run under ``guard()``; their file I/O
+    is the mechanism's, not the task's. Operator decision, 2026-09-25.
+    """
+    depth = getattr(PatchManager._tls, "depth", 0)
+    PatchManager._tls.depth = depth + 1
+    try:
+        yield
+    finally:
+        PatchManager._tls.depth -= 1
+
+
 class PatchManager:
     """Install and remove Python-level interception for active substrates."""
 
@@ -102,12 +124,17 @@ class PatchManager:
 
     @contextmanager
     def guard(self) -> Iterator[None]:
-        depth = getattr(self._tls, "depth", 0)
-        self._tls.depth = depth + 1
-        try:
+        """Suspend interception while the mechanism executes.
+
+        Raised around the substrate handler that performs an intercepted call, around
+        effect recording, coordinator bookkeeping and the host-trusted SPI extension points
+        (drivers dispatched by publication staging, command admission providers, merge and
+        discard callbacks). It is never raised around a run's task body: the execution
+        dispatch sites in ``_vcscore_runtime`` enter the driver with the counter at zero,
+        which ``test_execution_capability`` pins.
+        """
+        with trusted_host_file_io():
             yield
-        finally:
-            self._tls.depth -= 1
 
     @contextmanager
     def activity(
@@ -355,6 +382,8 @@ class PatchManager:
         *args: Any,
         **kwargs: Any,
     ) -> Any:
+        if getattr(cls._tls, "depth", 0) > 0:
+            return original(*args, **kwargs)
         with cls._registry_lock:
             shared = cls._shared_patches.get(key)
             registrations = list(shared.registrations) if shared is not None else []

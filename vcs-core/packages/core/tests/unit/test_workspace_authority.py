@@ -33,6 +33,7 @@ def test_workspace_authority_pending_round_trips_canonical_record(tmp_path: Path
         scope_world_id="world-1",
         expected_input_world_oid=None,
         scalar_source_commit="abc123",
+        workspace_tree_oid="def456",
     ).with_update(phase="scalar_committed")
 
     write_pending_workspace_authority(tmp_path, pending)
@@ -42,25 +43,25 @@ def test_workspace_authority_pending_round_trips_canonical_record(tmp_path: Path
     assert pending_workspace_authority_records_for_scope(tmp_path, "refs/vcscore/scopes/task") == (pending,)
     assert workspace_authority_operation_labels(tmp_path) == ("wv_scan_op_123",)
     assert pending.workspace_output_binding == "workspace"
+    assert pending.workspace_tree_oid == "def456"
 
     clear_pending_workspace_authority(tmp_path, "wv_scan_op_123")
     assert pending_workspace_authority_records(tmp_path) == ()
 
 
-def test_workspace_authority_pending_decodes_legacy_record_without_output_binding() -> None:
-    pending = WorkspaceAuthorityPending.from_dict(
-        {
-            "schema": "vcscore/workspace-authority-pending/v1",
-            "operation_id": "wv_scan_op_123",
-            "source_operation_id": "op_123",
-            "driver_command": "scan",
-            "scope_name": "task",
-            "scope_ref": "refs/vcscore/scopes/task",
-            "scope_instance_id": "scope-1",
-        }
-    )
-
-    assert pending.workspace_output_binding == "workspace"
+def test_workspace_authority_pending_refuses_v1_record() -> None:
+    with pytest.raises(ValueError, match="unsupported schema"):
+        WorkspaceAuthorityPending.from_dict(
+            {
+                "schema": "vcscore/workspace-authority-pending/v1",
+                "operation_id": "wv_scan_op_123",
+                "source_operation_id": "op_123",
+                "driver_command": "scan",
+                "scope_name": "task",
+                "scope_ref": "refs/vcscore/scopes/task",
+                "scope_instance_id": "scope-1",
+            }
+        )
 
 
 def test_workspace_authority_pending_writes_reversible_locator(tmp_path: Path) -> None:

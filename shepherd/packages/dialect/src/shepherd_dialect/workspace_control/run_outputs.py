@@ -10,8 +10,11 @@ from typing import TYPE_CHECKING, Any
 from shepherd_dialect.workspace_control.errors import WorkspaceControlError
 
 if TYPE_CHECKING:
-    from shepherd2.schemas.run_outputs import RunOutputRef
+    from collections.abc import Callable
+
+    from shepherd2.schemas.run_outputs import RunOutputIdentity, RunOutputRef
     from shepherd_runtime.nucleus import GitRepo
+    from vcs_core.runtime_api import VcsCore
     from vcs_core.types import RetainedOutputSelectionResult, RetainedOutputSettlementResult
 
     from shepherd_dialect.workspace_control.authority_read_model import (
@@ -24,6 +27,12 @@ if TYPE_CHECKING:
     from shepherd_dialect.workspace_control.workspace import ShepherdWorkspace
 
 JsonObject = dict[str, object]
+
+
+def _retained_file_reader(mg: VcsCore) -> Callable[[str, str], tuple[bytes, int] | None] | None:
+    # The public VcsCore reader is typed; doubles may omit it to exercise refusal.
+    reader: Callable[[str, str], tuple[bytes, int] | None] | None = getattr(mg, "read_retained_workspace_file", None)
+    return reader if callable(reader) else None
 
 
 @dataclass(frozen=True, eq=False)
@@ -44,7 +53,7 @@ class RunOutput:
         return self._ref
 
     @property
-    def identity(self) -> Any:
+    def identity(self) -> RunOutputIdentity:
         return self._ref.identity
 
     @property
@@ -140,7 +149,7 @@ class RunOutput:
         )
 
         _validate_retained_run_output_read_handle(self._workspace, self._ref)
-        reader = getattr(self._workspace.mg, "read_retained_workspace_file", None)
+        reader = _retained_file_reader(self._workspace.mg)
         if not callable(reader):
             raise WorkspaceControlError("VcsCore.read_retained_workspace_file is required for run-output file reads")
         return reader(self.identity.scope_name, path)

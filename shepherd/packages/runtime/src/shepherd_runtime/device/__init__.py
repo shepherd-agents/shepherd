@@ -44,7 +44,7 @@ import contextlib
 import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .container import (
     ContainerDevice,
@@ -175,8 +175,10 @@ def list_devices() -> list[str]:
 # =============================================================================
 
 
+# Custom registered devices accept heterogeneous constructor options; the registry
+# does not prescribe a single keyword schema for those extension points.
 @contextmanager
-def Device(name: str, **kwargs) -> Iterator[DeviceProtocol]:  # type: ignore[no-untyped-def]
+def Device(name: str, **kwargs: Any) -> Iterator[DeviceProtocol]:
     """Context manager for setting the active device.
 
     Sets the device for the duration of the context. All scope operations
@@ -305,7 +307,7 @@ def Device(name: str, **kwargs) -> Iterator[DeviceProtocol]:  # type: ignore[no-
                         sandbox_tracker._sandboxes.pop(sandbox_id, None)
 
 
-def _create_device_with_options(name: str, **kwargs) -> DeviceProtocol:  # type: ignore[no-untyped-def]
+def _create_device_with_options(name: str, **kwargs: Any) -> DeviceProtocol:
     """Create a device instance with custom options.
 
     Args:

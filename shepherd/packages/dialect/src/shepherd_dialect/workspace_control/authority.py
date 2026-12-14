@@ -1,4 +1,4 @@
-"""authority helpers for the workspace-control vertical slice."""
+"""Core-free GitRepo grant nouns, descriptors and policy values."""
 
 from __future__ import annotations
 
@@ -14,7 +14,8 @@ from typing import Literal, cast, get_args, get_origin
 
 from shepherd_runtime.effects import Match
 from shepherd_runtime.nucleus import GitRepo
-from vcs_core.runtime_api import AuthorityDecision, AuthorityOutcome
+
+from shepherd_dialect.workspace_control.task_contracts import _allow_path_prefix_metadata
 
 _MATCH_DESCRIPTOR_SCHEMA = "shepherd.workspace-control.match.v1"
 _AUTHORITY_SURFACE_PLAN_DESCRIPTOR_SCHEMA = "shepherd.workspace-control.authority-surface-plan.v1"
@@ -74,11 +75,12 @@ def _allow_path_prefix_grants() -> Iterator[None]:
     ``path_prefix`` grants. This context manager scopes that permission around a public compile
     call without exposing a public registration keyword. It is intentionally underscore-private.
     """
-    token = _ALLOW_PATH_PREFIX_GRANTS.set(True)
-    try:
-        yield
-    finally:
-        _ALLOW_PATH_PREFIX_GRANTS.reset(token)
+    with _allow_path_prefix_metadata():
+        token = _ALLOW_PATH_PREFIX_GRANTS.set(True)
+        try:
+            yield
+        finally:
+            _ALLOW_PATH_PREFIX_GRANTS.reset(token)
 
 
 def _reject_path_scoped_clauses(clauses: Iterable[GitRepoGrantClause]) -> None:
@@ -266,7 +268,12 @@ def GitRepoPath(
     binding_ref: str = "workspace",
     mutates: bool | None = True,
 ) -> GitRepoGrant:
-    """Return a public path-sensitive GitRepo grant for ``May[GitRepo, ...]``."""
+    """Build an internal-preview path-sensitive GitRepo grant.
+
+    Public registration and generated-source compile seams reject this value unless the
+    underscore-private adoption/settlement escape is active. Whole-profile ``ReadOnly`` and
+    ``ReadWrite`` are the shipped public grant vocabulary.
+    """
     return GitRepoGrant(
         label=f"GitRepoPath:{path_prefix}",
         binding_ref=binding_ref,
@@ -506,7 +513,7 @@ def build_gitrepo_field_authority_surface(
     }
     match_descriptor.update(descriptor_fields)
     match_digest = _descriptor_digest(match_descriptor)
-    surface_plan_descriptor = {
+    surface_plan_descriptor: dict[str, object] = {
         "schema": _AUTHORITY_SURFACE_PLAN_DESCRIPTOR_SCHEMA,
         "label": label,
         "allow_only": match_digest,
@@ -519,168 +526,6 @@ def build_gitrepo_field_authority_surface(
         authority_surface_plan_descriptor=surface_plan_descriptor,
         authority_surface_plan_digest=_descriptor_digest(surface_plan_descriptor),
         path_sensitive=_has_path_constraint(normalized_clauses),
-    )
-
-
-def decide_gitrepo_authority_request(
-    *,
-    request: object,
-    surface: GitRepoAuthoritySurface,
-    policy: GitRepoAuthorityDecisionPolicy,
-) -> AuthorityDecision:
-    """Evaluate a classified flat GitRepo authority request against a surface."""
-    request_reason = getattr(request, "reason_code", None)
-    if request_reason is not None:
-        return _authority_decision(
-            request=request,
-            surface=surface,
-            policy=policy,
-            mapping=_best_effort_match_mapping(request),
-            outcome="refused",
-            reason_code=str(request_reason),
-            completeness="incomplete",
-        )
-
-    try:
-        view = GitRepoAuthorityView.from_mapping(dict(request.match_view.as_mapping()))  # type: ignore[attr-defined]
-    except (AttributeError, TypeError, ValueError) as exc:
-        return _authority_decision(
-            request=request,
-            surface=surface,
-            policy=policy,
-            mapping=None,
-            outcome="refused",
-            reason_code=f"{policy.invalid_view_reason_code_prefix}:{type(exc).__name__}",
-            completeness="incomplete",
-        )
-    mapping = view.as_mapping()
-
-    if view.domain != policy.domain:
-        return _authority_decision(
-            request=request,
-            surface=surface,
-            policy=policy,
-            mapping=mapping,
-            outcome="refused",
-            reason_code=_unsupported_reason(policy, "domain"),
-            completeness="incomplete",
-        )
-    if view.route not in policy.routes:
-        return _authority_decision(
-            request=request,
-            surface=surface,
-            policy=policy,
-            mapping=mapping,
-            outcome="refused",
-            reason_code=_unsupported_reason(policy, "route"),
-            completeness="incomplete",
-        )
-    if policy.binding_refs is not None and view.binding_ref not in policy.binding_refs:
-        return _authority_decision(
-            request=request,
-            surface=surface,
-            policy=policy,
-            mapping=mapping,
-            outcome="refused",
-            reason_code=_unsupported_reason(policy, "binding"),
-            completeness="incomplete",
-        )
-    if view.control_plane and not policy.allow_control_plane:
-        return _authority_decision(
-            request=request,
-            surface=surface,
-            policy=policy,
-            mapping=mapping,
-            outcome="refused",
-            reason_code=_unsupported_reason(policy, "control_plane"),
-            completeness="incomplete",
-        )
-    if view.classification_basis == "unclassifiable":
-        return _authority_decision(
-            request=request,
-            surface=surface,
-            policy=policy,
-            mapping=mapping,
-            outcome="refused",
-            reason_code=policy.unclassifiable_reason_code,
-            completeness="incomplete",
-        )
-    if view.classification_basis == "changed_paths_fallback":
-        if not policy.allow_changed_paths_fallback:
-            return _authority_decision(
-                request=request,
-                surface=surface,
-                policy=policy,
-                mapping=mapping,
-                outcome="refused",
-                reason_code=_unsupported_reason(policy, "classification_basis"),
-                completeness="incomplete",
-            )
-        if surface.path_sensitive and not policy.allow_changed_paths_fallback_for_path_sensitive:
-            return _authority_decision(
-                request=request,
-                surface=surface,
-                policy=policy,
-                mapping=mapping,
-                outcome="refused",
-                reason_code=policy.path_fallback_incomplete_reason_code,
-                completeness="incomplete",
-            )
-        completeness: GitRepoCompleteness = "advisory"
-    elif view.classification_basis in policy.allowed_classification_bases:
-        completeness = "complete"
-    else:
-        return _authority_decision(
-            request=request,
-            surface=surface,
-            policy=policy,
-            mapping=mapping,
-            outcome="refused",
-            reason_code=_unsupported_reason(policy, "classification_basis"),
-            completeness="incomplete",
-        )
-
-    try:
-        allowed = surface.effective_match.matches(mapping)
-    except (AttributeError, KeyError, TypeError, ValueError) as exc:
-        return _authority_decision(
-            request=request,
-            surface=surface,
-            policy=policy,
-            mapping=mapping,
-            outcome="refused",
-            reason_code=f"{policy.match_evaluation_failed_reason_code_prefix}:{type(exc).__name__}",
-            completeness="incomplete",
-        )
-    if allowed:
-        return _authority_decision(
-            request=request,
-            surface=surface,
-            policy=policy,
-            mapping=mapping,
-            outcome="allowed",
-            reason_code=policy.allow_reason_code,
-            completeness=completeness,
-            matched=True,
-        )
-    if view.mutates and policy.denied_when_mutates_outside_match:
-        return _authority_decision(
-            request=request,
-            surface=surface,
-            policy=policy,
-            mapping=mapping,
-            outcome="denied",
-            reason_code=policy.mutating_outside_match_reason_code,
-            completeness=completeness,
-        )
-    return _authority_decision(
-        request=request,
-        surface=surface,
-        policy=policy,
-        mapping=mapping,
-        outcome="refused",
-        reason_code=policy.outside_match_reason_code,
-        completeness=completeness,
     )
 
 
@@ -711,6 +556,7 @@ def clamp_gitrepo_grants(
 ) -> GitRepoGrantClamp:
     """Intersect two internal GitRepo grants without widening authority."""
     effective_clauses: list[GitRepoGrantClause] = []
+    effective: GitRepoGrantClause | GitRepoGrantDescriptor | None
     for parent_clause in parent_ceiling.clauses:
         for requested_clause in requested.clauses:
             effective = _intersect_gitrepo_clause(parent_clause, requested_clause)
@@ -848,50 +694,8 @@ def _required_view_classification_basis(mapping: Mapping[object, object]) -> Git
     value = _required_view_string(mapping, "classification_basis")
     if value not in _CLASSIFICATION_BASIS_VALUES:
         raise ValueError(f"GitRepo authority classification basis is unsupported: {value!r}")
+    # Membership in _CLASSIFICATION_BASIS_VALUES above establishes the classification literal.
     return cast("GitRepoClassificationBasis", value)
-
-
-def _best_effort_match_mapping(request: object) -> dict[object, object] | None:
-    try:
-        return GitRepoAuthorityView.from_mapping(dict(request.match_view.as_mapping())).as_mapping()  # type: ignore[attr-defined]
-    except (AttributeError, TypeError, ValueError):
-        return None
-
-
-def _authority_decision(
-    *,
-    request: object,
-    surface: GitRepoAuthoritySurface,
-    policy: GitRepoAuthorityDecisionPolicy,
-    mapping: dict[object, object] | None,
-    outcome: AuthorityOutcome,
-    reason_code: str,
-    completeness: GitRepoCompleteness,
-    matched: bool = False,
-) -> AuthorityDecision:
-    request_id = getattr(request, "request_id", None)
-    monitor_basis = policy.default_monitor_basis
-    if mapping is not None:
-        mapped_monitor_basis = mapping.get("monitor_basis")
-        if isinstance(mapped_monitor_basis, str) and mapped_monitor_basis:
-            monitor_basis = mapped_monitor_basis
-    matched_grant_ref = None
-    if matched:
-        grant_ref = surface.effective_match_descriptor.get("grant_ref")
-        if isinstance(grant_ref, str) and grant_ref:
-            matched_grant_ref = grant_ref
-    return AuthorityDecision(
-        outcome=outcome,
-        reason_code=reason_code,
-        request_id=request_id if isinstance(request_id, str) else None,
-        matched_grant_ref=matched_grant_ref,
-        monitor_basis=monitor_basis,
-        completeness=completeness,
-    )
-
-
-def _unsupported_reason(policy: GitRepoAuthorityDecisionPolicy, field: str) -> str:
-    return f"unsupported_{policy.reason_code_subject}_{field}"
 
 
 def _require_non_empty_string(value: object, label: str) -> None:
@@ -913,8 +717,10 @@ def _intersect_gitrepo_clause(
         return None
     return GitRepoGrantClause(
         binding_ref=parent.binding_ref,
-        path_prefix=path_prefix,
-        mutates=mutates,
+        # The _EMPTY case is excluded above; path intersection otherwise returns str or None.
+        path_prefix=cast("str | None", path_prefix),
+        # The _EMPTY case is excluded above; mutation intersection otherwise returns bool or None.
+        mutates=cast("bool | None", mutates),
     )
 
 

@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from vcs_core._hooks import SystemHook
     from vcs_core._patch_paths import PatchPathCandidateLike
     from vcs_core._substrate_driver import ParamSpec
+    from vcs_core._workspace_snapshot import SelectedWorkspaceTree
     from vcs_core.materialization import InternalMaterializer
     from vcs_core.recording import RecordingPipeline
     from vcs_core.types import EffectRecord, FileState, ScopeInfo
@@ -84,6 +85,9 @@ class BuiltInRuntimeBinding:
     # Tranche 1's manifest/tree correspondence validator should make
     # unreachable. The warning is observability, not enforcement.
     ground_workspace_is_tree_backed: Callable[[], bool] = field(default=lambda: False)
+    # Exact selected execution input. None is reserved for supported initial
+    # scalar/digest-only state; unreadable selected state must raise.
+    selected_workspace_tree: Callable[[], SelectedWorkspaceTree | None] = field(default=lambda: None)
 
 
 @dataclass(frozen=True)

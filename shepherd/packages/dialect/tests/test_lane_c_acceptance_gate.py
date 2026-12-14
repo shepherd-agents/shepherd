@@ -22,16 +22,10 @@ import sys
 from typing import TYPE_CHECKING
 
 import pytest
-from vcs_core import FilesystemSubstrate, MarkerSubstrate, Store, VcsCore, build_builtin_substrate_context
 from vcs_core.runtime_api import native_jail_available
-from vcs_core.runtime_substrate import TaskTraceSubstrateDriver
 
-from shepherd_dialect.run_driver import ShepherdRunDriver
 from shepherd_dialect.workspace_control import (
     RunStartError,
-    ShepherdRunLedgerDriver,
-    ShepherdTaskArtifactDriver,
-    ShepherdTaskLedgerDriver,
     ShepherdWorkspace,
     WorkspaceControlError,
 )
@@ -39,7 +33,7 @@ from shepherd_dialect.workspace_control import (
 if TYPE_CHECKING:
     from pathlib import Path
 
-pytestmark = pytest.mark.workspace_scenario
+pytestmark = [pytest.mark.prepared_native, pytest.mark.workspace_scenario]
 
 _JAIL_ONLY = pytest.mark.skipif(not native_jail_available(), reason="native jail backend is not available on this host")
 # Stacked with _JAIL_ONLY on every jailed leg: the marker routes collection (native-jail lane);
@@ -58,83 +52,64 @@ from shepherd_dialect.workspace_control import May, ReadOnly, ReadWrite
 from shepherd_runtime.nucleus import GitRepo
 
 
-def apply_documented_fix(docs: May[GitRepo, ReadOnly], backend: May[GitRepo, ReadWrite], issue: str):
+def apply_documented_fix(docs: May[GitRepo, ReadOnly], backend: May[GitRepo, ReadWrite], issue: str) -> dict:
     backend.write("candidate.py", f"# fix for {issue}\\n".encode())
-    return {"issue": issue, "docs_authority": docs.authority, "backend_binding": backend.binding}
+    return {"issue": issue, "docs_authority": sorted(docs.authority), "backend_binding": backend.binding}
 
 
-def raw_docs_write(docs: May[GitRepo, ReadOnly], backend: May[GitRepo, ReadWrite]):
+def raw_docs_write(docs: May[GitRepo, ReadOnly], backend: May[GitRepo, ReadWrite]) -> dict:
     # Raw filesystem I/O under the ReadOnly root — NOT the handle. The jail must refuse this.
     Path(docs.root, "leak.md").write_text("nope\\n", encoding="utf-8")
     return {"wrote": True}
 
 
-def handle_docs_write(docs: May[GitRepo, ReadOnly], backend: May[GitRepo, ReadWrite]):
+def handle_docs_write(docs: May[GitRepo, ReadOnly], backend: May[GitRepo, ReadWrite]) -> dict:
     # The in-body handle layer must refuse a write under a ReadOnly binding (the second layer).
     docs.write("leak.md", b"nope\\n")
     return {"wrote": True}
 
 
-def unbound_write(docs: May[GitRepo, ReadOnly], backend: May[GitRepo, ReadWrite]):
+def unbound_write(docs: May[GitRepo, ReadOnly], backend: May[GitRepo, ReadWrite]) -> dict:
     # A managed path inside NO bound root — must fail closed at the jail (deny-closed).
     Path(os.getcwd(), "unbound.txt").write_text("nope\\n", encoding="utf-8")
     return {"wrote": True}
 
 
-def two_writable(docs: May[GitRepo, ReadWrite], backend: May[GitRepo, ReadWrite]):
+def two_writable(docs: May[GitRepo, ReadWrite], backend: May[GitRepo, ReadWrite]) -> dict:
     backend.write("candidate.py", b"# fix\\n")
     return {"ok": True}
 
 
-def read_only_pair(docs: May[GitRepo, ReadOnly], backend: May[GitRepo, ReadOnly]):
-    return {"docs": docs.authority, "backend": backend.authority}
+def read_only_pair(docs: May[GitRepo, ReadOnly], backend: May[GitRepo, ReadOnly]) -> dict:
+    return {"docs": sorted(docs.authority), "backend": sorted(backend.authority)}
 """
 
 
 def _make_workspace(root: Path) -> ShepherdWorkspace:
+    # Adopt the seed before opening the carrier: registration may initialize its
+    # retained baseline, so later ground writes are not an initial worktree capture.
+    from shepherd_dialect.host_bootstrap import initialize_workspace
+
     root.mkdir(parents=True, exist_ok=True)
-    store = Store(str(root / ".vcscore"))
-    # Carrier follows the platform pairing (Seatbelt x clonefile on macOS,
-    # Landlock x fuse-overlayfs on Linux — the same split as test_jailed_run.py
-    # vs test_jailed_run_linux.py), so the gate's jailed legs execute on both
-    # platforms instead of failing on the macOS-only clonefile backend.
-    carrier_backend = "clonefile" if sys.platform == "darwin" else "fuse"
-    context = build_builtin_substrate_context(store=store, workspace=root, config={"backend": carrier_backend})
-    mg = VcsCore(
-        str(root),
-        substrates=[
-            MarkerSubstrate(context),
-            FilesystemSubstrate(context),
-            TaskTraceSubstrateDriver(),
-            ShepherdTaskLedgerDriver(),
-            ShepherdTaskArtifactDriver(),
-            ShepherdRunLedgerDriver(),
-            ShepherdRunDriver(),
-        ],
-        store=store,
-    )
-    mg.activate()
-    return ShepherdWorkspace(
-        mg,
-        trace_store_path=root / ".vcscore" / "shepherd" / "trace.sqlite",
-        workspace_path=root,
-    )
+    (root / "docs").mkdir()
+    (root / "backend").mkdir()
+    (root / "docs/guide.md").write_bytes(b"guide\n")
+    (root / "backend/app.py").write_bytes(b"app\n")
+    initialize_workspace(root, adopt="worktree")
+    return ShepherdWorkspace.discover(root)
 
 
-def _register_gate_tasks(workspace: ShepherdWorkspace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _register_gate_tasks(
+    workspace: ShepherdWorkspace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qualnames: tuple[str, ...]
+) -> None:
+    if not qualnames:
+        return
     module_path = tmp_path / "lanec_gate_tasks.py"
     module_path.write_text(_TASK_SOURCE, encoding="utf-8")
     sys.modules.pop("lanec_gate_tasks", None)
     monkeypatch.syspath_prepend(str(tmp_path))
-    for qualname in (
-        "apply_documented_fix",
-        "raw_docs_write",
-        "handle_docs_write",
-        "unbound_write",
-        "two_writable",
-        "read_only_pair",
-    ):
-        workspace.tasks.register(f"lanec_gate_tasks:{qualname}", may_default="Permissive")
+    for qualname in qualnames:
+        workspace.tasks.register(f"lanec_gate_tasks:{qualname}", may_default="ReadWrite")
 
 
 def _seed_bound_workspace(workspace: ShepherdWorkspace) -> None:
@@ -143,9 +118,9 @@ def _seed_bound_workspace(workspace: ShepherdWorkspace) -> None:
     workspace.mg.exec("filesystem", "write", scope=workspace.mg.ground, path="backend/app.py", content=b"app\n")
 
 
-def _bound_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ShepherdWorkspace:
+def _bound_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *qualnames: str) -> ShepherdWorkspace:
     workspace = _make_workspace(tmp_path / "ws")
-    _register_gate_tasks(workspace, tmp_path, monkeypatch)
+    _register_gate_tasks(workspace, tmp_path, monkeypatch, qualnames)
     _seed_bound_workspace(workspace)
     return workspace
 
@@ -156,7 +131,7 @@ def _bound_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Shepher
 @_NATIVE_JAIL
 @_JAIL_ONLY
 def test_a1_backend_write_lands_on_jailed_placement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    workspace = _bound_workspace(tmp_path, monkeypatch)
+    workspace = _bound_workspace(tmp_path, monkeypatch, "apply_documented_fix")
     try:
         docs = workspace.bind(root="docs/", name="docs")
         backend = workspace.bind(root="backend/", name="backend")
@@ -184,7 +159,7 @@ def test_a1_backend_write_lands_on_jailed_placement(tmp_path: Path, monkeypatch:
 @_NATIVE_JAIL
 @_JAIL_ONLY
 def test_a2_readonly_root_raw_write_refused_at_the_syscall(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    workspace = _bound_workspace(tmp_path, monkeypatch)
+    workspace = _bound_workspace(tmp_path, monkeypatch, "raw_docs_write")
     try:
         docs = workspace.bind(root="docs/", name="docs")
         backend = workspace.bind(root="backend/", name="backend")
@@ -204,7 +179,7 @@ def test_a2_readonly_root_raw_write_refused_at_the_syscall(tmp_path: Path, monke
 @_NATIVE_JAIL
 @_JAIL_ONLY
 def test_a2_readonly_handle_write_refused_at_the_handle_layer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    workspace = _bound_workspace(tmp_path, monkeypatch)
+    workspace = _bound_workspace(tmp_path, monkeypatch, "handle_docs_write")
     try:
         docs = workspace.bind(root="docs/", name="docs")
         backend = workspace.bind(root="backend/", name="backend")
@@ -226,7 +201,7 @@ def test_a2_readonly_handle_write_refused_at_the_handle_layer(tmp_path: Path, mo
 @_NATIVE_JAIL
 @_JAIL_ONLY
 def test_a3_unattributed_managed_write_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    workspace = _bound_workspace(tmp_path, monkeypatch)
+    workspace = _bound_workspace(tmp_path, monkeypatch, "unbound_write")
     try:
         docs = workspace.bind(root="docs/", name="docs")
         backend = workspace.bind(root="backend/", name="backend")
@@ -262,32 +237,32 @@ def test_a4_overlapping_and_nested_binds_refused_at_bind_time(tmp_path: Path, mo
         workspace.close()
 
 
-# --- A5: device honesty — advisory labelling, RO+advisory refused ----------------------------
+# --- A5: prepared Body refuses advisory placement before publication -------------------------
 
 
-def test_a5_all_writable_advisory_run_records_advisory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    workspace = _bound_workspace(tmp_path, monkeypatch)
+def test_a5_all_writable_prepared_body_advisory_refused_before_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = _bound_workspace(tmp_path, monkeypatch, "two_writable")
     try:
         docs = workspace.bind(root="docs/", name="docs")
         backend = workspace.bind(root="backend/", name="backend")
-        run = workspace.run(
-            "lanec_gate_tasks.two_writable",
-            bindings={"docs": docs, "backend": backend},
-            placement="advisory",
-        )
-        record = workspace.runs.show(run.run_ref)
-        assert record is not None
-        assert record.status == "retained"
-        assert record.enforcement == "advisory"
-        assert record.execution_evidence.resolved_placement == "advisory"
-        assert record.task_executions[0].executor_kind == "in_process"
-        assert run.output().changed_paths == ("backend/candidate.py",)
+        before_world = workspace.mg.world_oid()
+        before_runs = workspace.runs.list()
+        with pytest.raises(RunStartError, match="prepared Body requires"):
+            workspace.run(
+                "lanec_gate_tasks.two_writable",
+                bindings={"docs": docs, "backend": backend},
+                placement="advisory",
+            )
+        assert workspace.mg.world_oid() == before_world
+        assert workspace.runs.list() == before_runs
     finally:
         workspace.close()
 
 
 def test_a5_readonly_binding_under_advisory_refused_at_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    workspace = _bound_workspace(tmp_path, monkeypatch)
+    workspace = _bound_workspace(tmp_path, monkeypatch, "apply_documented_fix")
     try:
         docs = workspace.bind(root="docs/", name="docs")
         backend = workspace.bind(root="backend/", name="backend")
@@ -311,7 +286,7 @@ def test_a5_readonly_binding_under_advisory_refused_at_start(tmp_path: Path, mon
 def test_a6_any_writable_selects_once_then_consume_once_refuses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    workspace = _bound_workspace(tmp_path, monkeypatch)
+    workspace = _bound_workspace(tmp_path, monkeypatch, "apply_documented_fix")
     try:
         docs = workspace.bind(root="docs/", name="docs")
         backend = workspace.bind(root="backend/", name="backend")
@@ -333,7 +308,7 @@ def test_a6_any_writable_selects_once_then_consume_once_refuses(
 @_NATIVE_JAIL
 @_JAIL_ONLY
 def test_a6_all_readonly_run_select_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    workspace = _bound_workspace(tmp_path, monkeypatch)
+    workspace = _bound_workspace(tmp_path, monkeypatch, "read_only_pair")
     try:
         docs = workspace.bind(root="docs/", name="docs")
         backend = workspace.bind(root="backend/", name="backend")
@@ -355,7 +330,7 @@ def test_a6_all_readonly_run_select_refused(tmp_path: Path, monkeypatch: pytest.
 @_NATIVE_JAIL
 @_JAIL_ONLY
 def test_a7_per_binding_changeset_view(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    workspace = _bound_workspace(tmp_path, monkeypatch)
+    workspace = _bound_workspace(tmp_path, monkeypatch, "apply_documented_fix")
     try:
         docs = workspace.bind(root="docs/", name="docs")
         backend = workspace.bind(root="backend/", name="backend")

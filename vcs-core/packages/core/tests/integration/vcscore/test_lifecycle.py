@@ -11,6 +11,7 @@ import pygit2
 import pytest
 import vcs_core.vcscore as vcscore_module
 from vcs_core import (
+    EffectRecord,
     InvalidIdentityError,
     InvalidRepositoryStateError,
     OpenScopeError,
@@ -188,6 +189,55 @@ def test_filesystem_command_v2_selection_failure_requires_workspace_authority_re
     )
     assert provenance.transition.semantic_op == "workspace-scan"
 
+    mg.discard(task)
+
+
+def test_workspace_authority_recovery_reuses_prepared_effect_overlay_tree(
+    mg: VcsCore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ISS-013: recovery must not re-derive an overlay merge from the stale scalar scope."""
+    task = mg.fork(mg.ground, "task-workspace-overlay-recovery")
+    mg.exec("filesystem", "write", scope=task, path="seed.txt", content=b"seed")
+    manager = mg._world_storage()
+    mg._select_workspace_state_from_store_required(
+        scope=task,
+        operation_id="wv_overlay_merge_first",
+        source_operation_id="op_overlay_first",
+        driver_command="overlay-merge",
+        effects=(EffectRecord(effect_type="write", metadata={}, workspace_changes=(("a.txt", b"A", 0o100644),)),),
+        workspace_effect_overlay=True,
+    )
+
+    original_advance_publication = manager.advance_publication
+    failed_once = False
+
+    def fail_once_advance(prepared):
+        nonlocal failed_once
+        if prepared.plan.authority_ref == task.ref and not failed_once:
+            failed_once = True
+            return False
+        return original_advance_publication(prepared)
+
+    monkeypatch.setattr(manager, "advance_publication", fail_once_advance)
+    with pytest.raises(InvalidRepositoryStateError, match="workspace selection"):
+        mg._select_workspace_state_from_store_required(
+            scope=task,
+            operation_id="wv_overlay_merge_second",
+            source_operation_id="op_overlay_second",
+            driver_command="overlay-merge",
+            effects=(EffectRecord(effect_type="write", metadata={}, workspace_changes=(("b.txt", b"B", 0o100644),)),),
+            workspace_effect_overlay=True,
+        )
+
+    (pending,) = vcscore_module.pending_workspace_authority_records(mg._repo_path)
+    assert pending.workspace_tree_oid is not None
+    monkeypatch.setattr(manager, "advance_publication", original_advance_publication)
+    assert mg.recover_workspace_authority() == ("wv_overlay_merge_second",)
+
+    selected_head = manager.read_world(task.ref).snapshot.head_for("workspace").head
+    payload = _workspace_revision_payload(mg, selected_head)
+    assert [entry["path"] for entry in payload["state_manifest"]["entries"]] == ["a.txt", "b.txt", "seed.txt"]
     mg.discard(task)
 
 

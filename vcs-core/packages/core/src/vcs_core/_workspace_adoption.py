@@ -193,6 +193,9 @@ def adopt_workspace_baseline(
     )
 
     if acknowledge_materialized:
+        from vcs_core._workspace_materialization import acknowledge_initial_adoption
+
+        acknowledge_initial_adoption(store, workspace)
         store.advance_materialized()
 
     return AdoptionResult(source=source, effect_count=effect_count, oids=tuple(oids))

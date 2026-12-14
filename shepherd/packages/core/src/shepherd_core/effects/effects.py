@@ -53,7 +53,7 @@ PREVIEW_LENGTH_API_BODY = 500  # API request/response body preview
 # to HEAD + TAIL with a marker in between. Hash is always computed from
 # the full content before truncation.
 #
-# See: truncate_with_hash() and docs/architecture/effect-system.md
+# The truncate_with_hash helper implements this; docs/architecture/effect-system.md explains it.
 MAX_CONTENT_SIZE = 1_048_576  # 1MB threshold for truncation
 TRUNCATE_HEAD_SIZE = 512_000  # 500KB from start (imports, setup, context)
 TRUNCATE_TAIL_SIZE = 512_000  # 500KB from end (errors, output, traces)
@@ -1193,9 +1193,6 @@ EFFECT_TYPES: dict[str, type[Effect]] = {
     "stage_failed": StageFailed,
     # Cache effects now live under shepherd_runtime.cache and are composed
     # explicitly into the runtime registry.
-    # "cache_hit": CacheHit,
-    # "cache_miss": CacheMiss,
-    # "cache_stored": CacheStored,
 }
 
 KERNEL_EFFECT_REGISTRY = EffectTypeRegistry(EFFECT_TYPES)

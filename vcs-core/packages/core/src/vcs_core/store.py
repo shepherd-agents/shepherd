@@ -174,6 +174,9 @@ class Store:
             oid = create_commit_with_recovery(self._repo, None, sig, sig, "effect:Init scope:ground\n", root_tree, [])
             create_or_update_reference(self._repo, GROUND_REF, oid)
             create_or_update_reference(self._repo, MATERIALIZED_REF, oid)
+            from vcs_core._workspace_materialization import initialize_workspace_checkpoint
+
+            initialize_workspace_checkpoint(self._repo, tree_oid=str(ws_tree), scalar_oid=str(oid))
             initialize_ground_world_id(self._repo_path)
             self.initialize_scope_registry_projection()
             return str(oid)
@@ -1280,6 +1283,17 @@ class Store:
         with self._mutation_lock:
             ground_oid = self._repo.references[GROUND_REF].peel(pygit2.Commit).id
             create_or_update_reference(self._repo, MATERIALIZED_REF, ground_oid, force=True)
+
+    def _advance_materialized_to(self, target_oid: str, *, expected_baseline_oid: str) -> None:
+        """Publish only the frozen coordination target after materialization verification."""
+        with self._mutation_lock:
+            from vcs_core._pygit2_helpers import require_commit
+
+            target = require_commit(self._repo, pygit2.Oid(hex=target_oid), context="materialized target")
+            current = str(self._repo.references[MATERIALIZED_REF].target)
+            if current not in (expected_baseline_oid, target_oid):
+                raise InvalidRepositoryStateError("Materialized coordination cursor differs from the original run.")
+            create_or_update_reference(self._repo, MATERIALIZED_REF, target.id, force=True)
 
     def reset_ground_to_materialized(self) -> int:
         """Rewind ground to materialized. Archive old ground tip.

@@ -16,7 +16,6 @@ from __future__ import annotations
 import ctypes
 import json
 import os
-import subprocess
 import sys
 from contextlib import suppress
 from pathlib import Path
@@ -25,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 from vcs_core._containment import JailNotEstablished
 
 if TYPE_CHECKING:
+    import subprocess
     from collections.abc import Sequence
 
 # Landlock raw syscalls (same numbers on x86_64 and aarch64); glibc lacks wrappers pre-2.36.
@@ -133,13 +133,12 @@ class LandlockContainmentBackend:
         self, profile: str, working_root: Any, command: list[str], *, env: dict[str, str] | None = None
     ) -> subprocess.CompletedProcess[str]:
         """Run command under a Landlock confine-then-exec runner (this module's ``__main__``)."""
-        return subprocess.run(
+        from vcs_core._confined_process import run_confined_process
+
+        return run_confined_process(
             [sys.executable, "-m", "vcs_core._landlock_containment", _RUNNER_SENTINEL, profile, *command],
             cwd=os.path.realpath(str(working_root)),
             env=env if env is not None else dict(os.environ),
-            capture_output=True,
-            text=True,
-            check=False,
         )
 
     def _write_result(self, profile: str, working_root: Any, target: Path) -> int:

@@ -210,16 +210,15 @@ def test_bare_base_driver_required_hooks_raise() -> None:
     """BaseSubstrateDriver provides stubs that raise NotImplementedError.
 
     The mixin is incomplete by design — subclasses MUST override
-    ``prepare`` / ``describe`` / ``capabilities``. Stubs are present so
-    that mypy sees the methods exist and ``isinstance(x, SubstrateDriver)``
-    returns ``True`` structurally, but direct invocation on the bare
-    base raises clearly. This matches the "abstract base without ABC"
+    ``prepare`` / ``describe`` / ``capabilities``. Direct invocation on the bare
+    base raises clearly. Protocol membership is tested on the concrete minimal
+    driver above: Python 3.11 probes properties during isinstance(), so an
+    intentionally incomplete base is not a portable membership probe.
+    This matches the "abstract base without ABC"
     pattern in Python without forcing ``@runtime_checkable Protocol``
     plus ABC composition (which the SPI doc explicitly avoids).
     """
     base = BaseSubstrateDriver()
-    # Structurally satisfies the Protocol (methods exist):
-    assert isinstance(base, SubstrateDriver)
     # But calling any required hook raises:
     for raise_call in (
         lambda: base.capabilities,

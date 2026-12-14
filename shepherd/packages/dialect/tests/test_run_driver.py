@@ -315,6 +315,24 @@ def test_run_driver_absent_binding_grants_uses_may_path_unchanged(mg: VcsCore) -
     assert provider.confinement.writable_roots == ()  # byte-identical to the pre-LC-3d may= path
 
 
+def test_run_driver_explicit_empty_binding_grants_deny_default_workspace_authority(mg: VcsCore) -> None:
+    provider = CapturingConfinementProvider()
+
+    mg.execute_recorded(
+        "runtime",
+        "run",
+        scope=mg.ground,
+        task_id=DEMO_TASK_ID,
+        may="ReadWrite",
+        binding_grants=[],
+        provider=provider,
+    )
+
+    assert provider.confinement is not None
+    assert provider.confinement.writable_roots == ()
+    assert provider.confinement.network.mode is NetMode.DENY_ALL
+
+
 def test_run_driver_args_schema_is_opaque_object() -> None:
     spec = ShepherdRunDriver().describe().commands["run"].params["args"]
     assert spec.type == "object"
@@ -516,7 +534,12 @@ def test_literal_canonical_cli_runtime_run_and_operation_show(
     init = runner.invoke(main, ["init", "."])
     assert init.exit_code == 0, init.output
     (root / "vcscore.toml").write_text(
-        '[bindings.filesystem]\ntype = "filesystem"\n\n[bindings.runtime]\ntype = "shepherd.run_driver"\n',
+        "[bindings.filesystem]\n"
+        'type = "filesystem"\n'
+        'backend = "copy"\n'
+        "\n"
+        "[bindings.runtime]\n"
+        'type = "shepherd.run_driver"\n',
         encoding="utf-8",
     )
 

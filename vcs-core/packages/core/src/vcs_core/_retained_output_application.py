@@ -46,8 +46,6 @@ from vcs_core._retained_output_selection import (
     _required_transition_str,
     _retained_output_authority_pending,
     _selection_admission,
-    _settlement_operation_id,
-    _snapshot_head_or_none,
     record_retained_output_authority_final_settlement,
 )
 from vcs_core._retained_output_settlement import (
@@ -55,6 +53,7 @@ from vcs_core._retained_output_settlement import (
     retained_output_settlement_ref,
     write_retained_output_settlement,
 )
+from vcs_core._retained_selection_world import _settlement_operation_id, _snapshot_head_or_none
 from vcs_core._substrate_driver import DriverIngressResult, ObservationDraft, TransitionDraft
 from vcs_core._transition_kernel_records import PayloadDescriptorClaim
 from vcs_core._vcscore_seal import (
@@ -307,7 +306,11 @@ def _publish_application_world(
 ) -> tuple[str, str]:
     # child-produced selection (degenerate FF) names the retained output world as
     # a parent; a freshly-minted new-candidate (three-way) needs only the parent world.
-    parent_worlds: tuple[str, ...] = (parent_world_oid, handoff.output_world_oid) if degenerate else (parent_world_oid,)
+    parent_worlds: tuple[str, ...] = (
+        tuple(dict.fromkeys((parent_world_oid, handoff.output_world_oid, handoff.producer_world_oid)))
+        if degenerate
+        else (parent_world_oid,)
+    )
 
     def prepared_factory(current_operation_id: str) -> Any:
         transition: dict[str, object] = {
@@ -326,7 +329,7 @@ def _publish_application_world(
                 selection=_candidate_selection(retained),
                 selection_kind="child-produced",
                 producer_operation_id=handoff.producer_operation_id,
-                producer_world_oid=handoff.output_world_oid,
+                producer_world_oid=handoff.producer_world_oid,
                 role=cand_head.role,
             )
         else:
@@ -546,6 +549,12 @@ def _write_application_settlement(
         parent_world_before=parent_world_before,
         parent_world_after=parent_world_after,
         applied_head=applied_head,
+    )
+    owner._refresh_carrier_layer_from_world(
+        scope=parent,
+        world_oid=parent_world_after,
+        binding=handoff.binding,
+        changed_paths=handoff.changed_paths,
     )
     settlement = RetainedOutputSettlement(
         scope_name=handoff.scope_name,

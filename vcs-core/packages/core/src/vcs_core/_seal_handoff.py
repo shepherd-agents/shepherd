@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from vcs_core.store import Store
     from vcs_core.types import ScopeInfo
 
-SEAL_HANDOFF_SCHEMA = "vcscore/seal-handoff/v1"
+SEAL_HANDOFF_SCHEMA = "vcscore/seal-handoff/v2"
 SEAL_HANDOFF_PATH = "meta/seal-handoff.json"
 SEAL_CANDIDATE_TUPLE_PATH = "data/prepared-candidate-tuple.json"
 
@@ -148,6 +148,7 @@ def _handoff_to_json(handoff: SealCandidateHandoff) -> dict[str, object]:
         "parent_ref": handoff.parent_ref,
         "parent_basis_world_oid": handoff.parent_basis_world_oid,
         "output_world_oid": handoff.output_world_oid,
+        "producer_world_oid": handoff.producer_world_oid,
         "binding": handoff.binding,
         "store_id": handoff.store_id,
         "resource_id": handoff.resource_id,
@@ -172,6 +173,7 @@ def _handoff_from_json(value: dict[str, object]) -> SealCandidateHandoff:
         "parent_ref",
         "parent_basis_world_oid",
         "output_world_oid",
+        "producer_world_oid",
         "binding",
         "store_id",
         "resource_id",
@@ -200,6 +202,7 @@ def _handoff_from_json(value: dict[str, object]) -> SealCandidateHandoff:
         parent_ref=_required_str(value, "parent_ref"),
         parent_basis_world_oid=_required_str(value, "parent_basis_world_oid"),
         output_world_oid=_required_str(value, "output_world_oid"),
+        producer_world_oid=_required_str(value, "producer_world_oid"),
         binding=_required_str(value, "binding"),
         store_id=_required_str(value, "store_id"),
         resource_id=_required_str(value, "resource_id"),

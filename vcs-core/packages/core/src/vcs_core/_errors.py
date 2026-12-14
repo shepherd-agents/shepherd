@@ -241,6 +241,27 @@ class RefResolutionError(VcsCoreError, ValueError):
     """A commitish could not be resolved to a valid commit."""
 
 
+class MalformedRevisionHeadError(VcsCoreError, ValueError):
+    """A caller-named substrate revision head is not a well-formed Git object id.
+
+    Raised by the exact-head reads (``VcsCore.read_binding_revision`` and
+    ``VcsCore.read_trace_revision(head)``). It keeps the ``ValueError`` base the
+    Git object-id parse raised before vcs-core named this failure.
+    """
+
+
+class UnknownRevisionHeadError(VcsCoreError, KeyError):
+    """A caller-named substrate revision head names no object in the store it was read from.
+
+    Raised by the same exact-head reads. It keeps the ``KeyError`` base the Git
+    object lookup raised before vcs-core named this failure, but prints its
+    message unquoted.
+    """
+
+    def __str__(self) -> str:
+        return Exception.__str__(self)
+
+
 class SubstrateCommandError(VcsCoreError):
     """Expected failure while executing a substrate command."""
 

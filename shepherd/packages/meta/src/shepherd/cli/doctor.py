@@ -6,9 +6,12 @@ import json
 import shutil
 import sys
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import click
+
+if TYPE_CHECKING:
+    from shepherd.cli.init import WorkspaceBackendOption
 
 DoctorMode = Literal["core", "claude"]
 
@@ -23,7 +26,7 @@ DoctorMode = Literal["core", "claude"]
     help="Workspace backend to validate.",
 )
 @click.pass_context
-def doctor(ctx: click.Context, json_output: bool, backend: str) -> None:
+def doctor(ctx: click.Context, json_output: bool, backend: WorkspaceBackendOption) -> None:
     """Check whether the current directory is ready for the quickstart."""
     if ctx.invoked_subcommand is not None:
         return
@@ -45,12 +48,12 @@ def doctor(ctx: click.Context, json_output: bool, backend: str) -> None:
     help="Check Claude CLI auth under Shepherd's scrubbed config/seeding conditions "
     "(reaches the network; may briefly call the model). Not a jailed run.",
 )
-def doctor_claude(json_output: bool, backend: str, probe: bool) -> None:
+def doctor_claude(json_output: bool, backend: WorkspaceBackendOption, probe: bool) -> None:
     """Check whether the live Claude runtime lane is available."""
     _run_doctor(mode="claude", json_output=json_output, backend=backend, probe=probe)
 
 
-def _run_doctor(*, mode: DoctorMode, json_output: bool, backend: str, probe: bool = False) -> None:
+def _run_doctor(*, mode: DoctorMode, json_output: bool, backend: WorkspaceBackendOption, probe: bool = False) -> None:
     checks = _core_checks(backend=backend)
     if mode == "claude":
         checks.extend(_claude_checks(probe=probe))
@@ -64,7 +67,7 @@ def _run_doctor(*, mode: DoctorMode, json_output: bool, backend: str, probe: boo
         raise SystemExit(1)
 
 
-def _core_checks(*, backend: str) -> list[dict[str, object]]:
+def _core_checks(*, backend: WorkspaceBackendOption) -> list[dict[str, object]]:
     cwd = Path.cwd()
     checks: list[dict[str, object]] = [
         _check(
@@ -128,7 +131,7 @@ def _claude_checks(*, probe: bool = False) -> list[dict[str, object]]:
     return checks
 
 
-def _workspace_activation_check(cwd: Path, *, backend: str) -> dict[str, object]:
+def _workspace_activation_check(cwd: Path, *, backend: WorkspaceBackendOption) -> dict[str, object]:
     try:
         from shepherd_dialect.workspace_control import ShepherdWorkspace
 

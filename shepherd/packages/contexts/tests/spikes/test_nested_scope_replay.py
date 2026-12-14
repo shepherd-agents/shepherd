@@ -20,6 +20,8 @@ The distinction between emit() and replay_effects() is critical:
 - replay_effects(): No propagation (cache replay, isolation needed)
 """
 
+from pathlib import Path
+
 import pytest
 from shepherd_contexts.workspace import WorkspaceRef
 from shepherd_contexts.workspace.effects import WorkspacePatchCaptured
@@ -567,6 +569,10 @@ class TestSpike6UpdateContextApproach:
 
 class TestSpike5PersistenceBehavior:
     """Verify that persistence only happens at root scope."""
+
+    @pytest.fixture(autouse=True)
+    def isolated_persistence_home(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
 
     def test_child_emit_persists_at_root(self, git_workspace, sample_patch, tmp_path):
         """Child emit should persist to disk via root scope."""

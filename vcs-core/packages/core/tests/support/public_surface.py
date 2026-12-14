@@ -9,6 +9,7 @@ PUBLIC_LOOKING_TOP_LEVEL_MODULES = {
     "config",
     "discovery",
     "git_store",
+    "file_images",
     "git_substrate",
     "keyed_json_tree",
     "manifest",

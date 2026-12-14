@@ -57,6 +57,7 @@ from vcs_core.spi import (
 )
 from vcs_core.store import Store
 from vcs_core.substrates import FilesystemSubstrate, MarkerSubstrate
+from vcs_core.testing import host_io_guard_depth
 from vcs_core.types import AuthorityExecutionOutcome, ScopeInfo, SealedExecutionOutcome
 from vcs_core.vcscore import VcsCore
 
@@ -198,6 +199,8 @@ class _RunDriver(BaseSubstrateDriver):
     admission_error: Exception | None = None
     seen: list[dict[str, Any]] = field(default_factory=list)
     admissions: list[dict[str, Any]] = field(default_factory=list)
+    #: (entry point, advisory-bypass depth) at each dispatch; the exec path must show zero.
+    guard_depths: list[tuple[str, int]] = field(default_factory=list)
 
     @property
     def capabilities(self) -> CapabilitySet:
@@ -233,6 +236,7 @@ class _RunDriver(BaseSubstrateDriver):
             raise ExecutionAuthorityRequired(
                 f"{self.binding}.{request.command} requires execution authority; refusing to run real."
             )
+        self.guard_depths.append(("prepare", host_io_guard_depth()))
         self.seen.append({"entry": "prepare", "command": request.command})
         return _result(context, request, reached="prepare")
 
@@ -243,6 +247,7 @@ class _RunDriver(BaseSubstrateDriver):
         execution: ExecutionCapability,
     ) -> DriverIngressResult:
         behavior = request.params.get("behavior", "noop")
+        self.guard_depths.append(("prepare_bound", host_io_guard_depth()))
         self.seen.append(
             {
                 "entry": "prepare_bound",
@@ -1054,3 +1059,24 @@ def test_recovery_of_orphaned_reversible_run_never_auto_merges_and_archives(tmp_
         assert mg2.list_orphaned_operations() == ()
     finally:
         mg2.deactivate()
+
+
+# --- Operator decision 2026-09-25: the task body is never entered under the mechanism's guard ----
+
+
+def test_execution_dispatch_enters_the_driver_with_interception_active(
+    env: tuple[VcsCore, _RunDriver, MockOverlayBackend],
+) -> None:
+    """Host-trusted SPI code may run under ``PatchManager.guard()``; a run's task body must not.
+
+    The publication staging path dispatches ledger drivers under the guard by design. The
+    execution dispatch sites in ``_vcscore_runtime`` are the ones that reach a task body, so
+    they must enter the driver with the advisory bypass depth at zero. A copy of the
+    publication pattern (``with owner._lock, owner._patch_manager.guard(): ...``) around an
+    exec path would silently exempt task writes from advisory classification; this pins it.
+    """
+    mg, driver, _backend = env
+    mg.execute_recorded("runprobe", "run", scope=mg.ground, behavior="write")
+    mg.execute_recorded("runprobe", "list", scope=mg.ground)
+    assert dict(driver.guard_depths) == {"prepare_bound": 0, "prepare": 0}
+    assert len(driver.guard_depths) == 2

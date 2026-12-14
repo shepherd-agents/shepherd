@@ -1,8 +1,14 @@
-"""Private operation journal storage for v2 world workflows."""
+"""Private operation journal storage for v2 world workflows.
+
+Failure-model qualification: multi-ref batches refuse expected-OID/lock preparation
+conflicts before mutation, but late filesystem failure can partially advance refs
+and leave lock residue. No failed batch promises rollback. General reconciliation
+remains with the prepared-registration publication ExecPlan.
+"""
 
 from __future__ import annotations
 
-import contextlib
+import hashlib
 import subprocess
 import threading
 import time
@@ -12,10 +18,12 @@ from typing import TYPE_CHECKING, Any
 import pygit2
 
 from vcs_core._errors import InvalidRepositoryStateError
+from vcs_core._publication_ownership import publication_writer_fds
 from vcs_core._pygit2_helpers import require_commit
 from vcs_core._ref_txn import RefMove, run_update_ref_stdin
 from vcs_core._world_operation_protocol import (
     TERMINAL_OPERATION_STATUSES,
+    _OperationPayloadValidation,
     validate_operation_status,
     validate_operation_status_fields,
     validate_operation_transition,
@@ -26,11 +34,13 @@ from vcs_core._world_types import canonical_bytes, load_canonical_json
 from vcs_core.git_store import create_commit_with_recovery, insert_tree_entry
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Mapping
 
 OPERATION_JOURNAL_SCHEMA = "vcscore/operation-journal/v1"
 OPERATION_JOURNAL_PATH = "meta/operation-journal.json"
+OPERATION_REQUEST_PATH = "meta/operation-request.bin"
 OPERATION_JOURNAL_REF_FAMILIES = ("open", "closed", "archived")
+MAX_OPERATION_REQUEST_BYTES = 16 * 1024 * 1024
 _PROTECTED_APPEND_FIELDS = {
     "schema",
     "operation_id",
@@ -43,6 +53,8 @@ _PROTECTED_APPEND_FIELDS = {
     "previous_journal_oid",
     "created_at_unix_ns",
     "updated_at_unix_ns",
+    "request",
+    "causal_links",
 }
 
 
@@ -53,6 +65,8 @@ class OperationJournalEntry:
     oid: str
     payload: dict[str, Any]
     parent_oid: str | None
+
+    request_bytes: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -90,17 +104,6 @@ class OperationJournalStore:
         self._repo = repo
         self._mutation_lock = threading.RLock()
 
-    @contextlib.contextmanager
-    def mutation_transaction(self) -> Iterator[None]:
-        """Hold the store's in-process mutation lock across an external prepare + co-write.
-
-        Lets the manager run ``prepare_*`` and the atomic index co-write under the SAME in-process
-        serialization the store has always provided, without the store learning about the
-        accelerator. Re-entrant, so the ``prepare_*`` methods may re-acquire it freely.
-        """
-        with self._mutation_lock:
-            yield
-
     def open_operation(
         self,
         *,
@@ -110,6 +113,7 @@ class OperationJournalStore:
         input_world_oid: str | None,
         parent_operation_id: str | None = None,
         causal_links: Mapping[str, object] | None = None,
+        request_bytes: bytes | None = None,
     ) -> OperationJournalEntry:
         """Create an opened operation journal under the open ref family (full commit, no accelerator)."""
         with self._mutation_lock:
@@ -120,6 +124,7 @@ class OperationJournalStore:
                 input_world_oid=input_world_oid,
                 parent_operation_id=parent_operation_id,
                 causal_links=causal_links,
+                request_bytes=request_bytes,
             )
             _commit_moves(self._repo, moves)
             return entry
@@ -133,12 +138,11 @@ class OperationJournalStore:
         input_world_oid: str | None,
         parent_operation_id: str | None = None,
         causal_links: Mapping[str, object] | None = None,
+        request_bytes: bytes | None = None,
     ) -> tuple[OperationJournalEntry, tuple[RefMove, ...]]:
         """Prepare an open: write the entry commit and return ``(entry, authority RefMoves)``.
 
-        Validates, writes the opened journal entry commit, and returns the entry plus authority
-        RefMoves (create the open ref). Moves NO ref — the caller commits the moves atomically (via
-        :func:`_commit_moves`, or the manager's index co-write) under :meth:`mutation_transaction`.
+        Validate and write the entry; the store commits its expected-OID move under its lock.
         """
         _require_non_empty_str(operation_id, "operation_id")
         _require_non_empty_str(operation_kind, "operation_kind")
@@ -165,6 +169,15 @@ class OperationJournalStore:
             payload["parent_operation_id"] = parent_operation_id
         if causal_links is not None:
             payload["causal_links"] = dict(causal_links)
+        if request_bytes is not None:
+            if type(request_bytes) is not bytes or len(request_bytes) > MAX_OPERATION_REQUEST_BYTES:
+                raise ValueError("operation request must be bounded immutable bytes")
+            payload["request"] = {
+                "schema": "vcscore/operation-request/v1",
+                "blob": str(self._repo.create_blob(request_bytes)),
+                "size": len(request_bytes),
+                "digest": "sha256:" + hashlib.sha256(request_bytes).hexdigest(),
+            }
         with self._mutation_lock:
             _reject_existing_operation_refs(self._repo, operation_id)
             entry = self._write_entry(payload, parent_oid=None)
@@ -209,7 +222,7 @@ class OperationJournalStore:
     ) -> OperationJournalEntry:
         with self._mutation_lock:
             entry, moves = self.prepare_terminal(operation_id, family=family, status=status, updates=updates)
-            _commit_moves(self._repo, moves)  # ATOMIC: create terminal + delete open together
+            _commit_moves(self._repo, moves)
             return entry
 
     def prepare_terminal(
@@ -222,11 +235,8 @@ class OperationJournalStore:
     ) -> tuple[OperationJournalEntry, tuple[RefMove, ...]]:
         """Prepare a terminal: write the entry commit and return ``(entry, authority RefMoves)``.
 
-        Validates the terminal transition, writes the terminal entry commit, and returns the entry
-        plus authority RefMoves (create the terminal ref, delete the open ref). Moves NO ref — the
-        caller commits these two **atomically together** (all-or-none, retiring the old split-brain
-        where the terminal ref was published but a delete failure left a stale open ref) under
-        :meth:`mutation_transaction`, optionally co-written with the open-journal index tombstone.
+        Validate and write the terminal entry. The store submits create-terminal and delete-open
+        together, but a late filesystem failure may apply only part of the batch.
         """
         with self._mutation_lock:
             history = self.read(operation_id, family="open")
@@ -241,17 +251,22 @@ class OperationJournalStore:
             )
             return entry, moves
 
+    def cleanup_stale_open_ref(self, operation_id: str, *, terminal_family: str) -> bool:
+        """Delete only the terminal journal's known stale open ref."""
+        with self._mutation_lock:
+            ref, moves = self.prepare_cleanup_stale_open_ref(operation_id, terminal_family=terminal_family)
+            if ref is None:
+                return False
+            _commit_moves(self._repo, moves)
+            return True
+
     def prepare_cleanup_stale_open_ref(
         self, operation_id: str, *, terminal_family: str
     ) -> tuple[str | None, tuple[RefMove, ...]]:
         """Prepare deleting a stale open ref left after a terminal family ref was published.
 
-        Returns ``(open_ref, (delete RefMove,))`` when a stale open ref exists at the terminal tip
-        (or its parent), or ``(None, ())`` when there is nothing to clean up. Moves NO ref — the
-        caller commits the delete atomically, co-written with the open-journal index tombstone, so
-        this THIRD ``ops/open/*`` membership writer is on the co-write like open/terminal. The
-        atomic transaction is itself all-or-none and surfaces a precondition failure, so no
-        post-delete re-read is needed here. Raises if the open ref points at an unexpected commit.
+        Return an expected-OID delete when the open ref matches the terminal tip or its parent.
+        Refuse unexpected targets; absence is an idempotent no-op.
         """
         if terminal_family not in {"closed", "archived"}:
             raise ValueError(f"terminal_family must be 'closed' or 'archived': {terminal_family!r}")
@@ -270,14 +285,15 @@ class OperationJournalStore:
                 )
             return open_ref, (RefMove(open_ref, None, expected_oid=open_target),)
 
-    def read(self, operation_id: str, *, family: str = "open") -> OperationJournalHistory:
+    def read(self, operation_id: str, *, family: str = "open", tip_oid: str | None = None) -> OperationJournalHistory:
         """Read and validate one operation journal by operation id and ref family."""
         _validate_family(family)
         ref = operation_journal_ref(family, operation_id)
-        try:
-            tip_oid = str(self._repo.references[ref].target)
-        except KeyError as exc:
-            raise InvalidRepositoryStateError(f"operation journal ref is missing: {ref}") from exc
+        if tip_oid is None:
+            try:
+                tip_oid = str(self._repo.references[ref].target)
+            except KeyError as exc:
+                raise InvalidRepositoryStateError(f"operation journal ref is missing: {ref}") from exc
         return self.read_ref(ref, expected_family=family, expected_operation_id=operation_id, tip_oid=tip_oid)
 
     def read_ref(
@@ -297,8 +313,12 @@ class OperationJournalStore:
             except KeyError as exc:
                 raise InvalidRepositoryStateError(f"operation journal ref is missing: {ref}") from exc
         entries_descending: list[OperationJournalEntry] = []
+        # Request bytes are immutable and retained by every state. Share their
+        # validated value within this read, while checking each state's custody.
+        request_cache: dict[tuple[str, int, str], bytes] = {}
+        validation = _OperationPayloadValidation()
         while current_oid is not None:
-            entry = self._read_entry(current_oid)
+            entry = self._read_entry(current_oid, request_cache=request_cache, validation=validation)
             entries_descending.append(entry)
             current_oid = entry.parent_oid
         entries = tuple(reversed(entries_descending))
@@ -353,6 +373,17 @@ class OperationJournalStore:
         _validate_payload(payload)
         with self._mutation_lock:
             meta_builder = self._repo.TreeBuilder()
+            request_bytes = None
+            if "request" in payload:
+                descriptor = _request_descriptor(payload["request"])
+                request_bytes = self._read_request(descriptor)
+                insert_tree_entry(
+                    self._repo,
+                    meta_builder,
+                    "operation-request.bin",
+                    pygit2.Oid(hex=descriptor["blob"]),
+                    pygit2.GIT_FILEMODE_BLOB,
+                )
             insert_tree_entry(
                 self._repo,
                 meta_builder,
@@ -374,12 +405,47 @@ class OperationJournalStore:
                 root_tree,
                 parent_oids,
             )
-            return OperationJournalEntry(oid=str(oid), payload=dict(payload), parent_oid=parent_oid)
+            return OperationJournalEntry(
+                oid=str(oid), payload=dict(payload), parent_oid=parent_oid, request_bytes=request_bytes
+            )
 
-    def _read_entry(self, oid: str) -> OperationJournalEntry:
+    def _read_request(self, descriptor: Mapping[str, Any]) -> bytes:
+        try:
+            blob = self._repo[pygit2.Oid(hex=descriptor["blob"])]
+        except (KeyError, ValueError) as exc:
+            raise InvalidRepositoryStateError("operation request blob is missing") from exc
+        if not isinstance(blob, pygit2.Blob) or blob.size != descriptor["size"]:
+            raise InvalidRepositoryStateError("operation request blob has invalid kind/size")
+        data = bytes(blob.data)
+        if "sha256:" + hashlib.sha256(data).hexdigest() != descriptor["digest"]:
+            raise InvalidRepositoryStateError("operation request bytes/digest disagree")
+        return data
+
+    def _read_entry(
+        self,
+        oid: str,
+        *,
+        request_cache: dict[tuple[str, int, str], bytes] | None = None,
+        validation: _OperationPayloadValidation | None = None,
+    ) -> OperationJournalEntry:
         commit = require_commit(self._repo, pygit2.Oid(hex=oid), context="operation journal commit")
         payload = load_canonical_json(_read_blob_bytes(self._repo, commit.tree, OPERATION_JOURNAL_PATH))
-        _validate_payload(payload)
+        _validate_payload(payload, validation=validation)
+        request_bytes = None
+        if "request" in payload:
+            descriptor = _request_descriptor(payload["request"])
+            try:
+                entry = commit.tree[OPERATION_REQUEST_PATH]
+            except KeyError as exc:
+                raise InvalidRepositoryStateError("operation request has no retained tree entry") from exc
+            if str(entry.id) != descriptor["blob"] or entry.filemode != pygit2.GIT_FILEMODE_BLOB:
+                raise InvalidRepositoryStateError("operation request tree entry disagrees with descriptor")
+            key = descriptor["blob"], descriptor["size"], descriptor["digest"]
+            request_bytes = None if request_cache is None else request_cache.get(key)
+            if request_bytes is None:
+                request_bytes = self._read_request(descriptor)
+                if request_cache is not None:
+                    request_cache[key] = request_bytes
         parent_oids = tuple(str(parent) for parent in commit.parent_ids)
         previous_journal_oid = payload.get("previous_journal_oid")
         if not isinstance(previous_journal_oid, str):
@@ -388,7 +454,9 @@ class OperationJournalStore:
             raise InvalidRepositoryStateError("operation journal root state must not have Git parents")
         if previous_journal_oid is not None and parent_oids != (previous_journal_oid,):
             raise InvalidRepositoryStateError("operation journal previous_journal_oid disagrees with Git parent")
-        return OperationJournalEntry(oid=str(commit.id), payload=payload, parent_oid=previous_journal_oid)
+        return OperationJournalEntry(
+            oid=str(commit.id), payload=payload, parent_oid=previous_journal_oid, request_bytes=request_bytes
+        )
 
 
 def _next_payload(
@@ -468,7 +536,7 @@ def _validate_history(
         raise InvalidRepositoryStateError("open operation journal ref must not point at a terminal status")
 
 
-def _validate_payload(payload: Mapping[str, object]) -> None:
+def _validate_payload(payload: Mapping[str, object], *, validation: _OperationPayloadValidation | None = None) -> None:
     if payload.get("schema") != OPERATION_JOURNAL_SCHEMA:
         raise InvalidRepositoryStateError(f"unsupported operation journal schema: {payload.get('schema')!r}")
     _required_str(payload, "operation_id")
@@ -485,10 +553,34 @@ def _validate_payload(payload: Mapping[str, object]) -> None:
     _optional_str(payload, "world_oid")
     _optional_str(payload, "operation_final_digest")
     _optional_str(payload, "error")
+    if "request" in payload:
+        _request_descriptor(payload["request"])
     _validate_candidate_refs(payload.get("candidate_refs", []))
     _validate_object_list(payload.get("candidate_outcomes", []), "candidate_outcomes")
     _validate_string_map(payload.get("selected", {}), "selected")
-    validate_operation_status_fields(payload)
+    validate_operation_status_fields(payload, validation=validation)
+
+
+def _request_descriptor(value: object) -> dict[str, Any]:
+    """Validate opaque byte custody; dialect admission separately interprets its schema."""
+    if type(value) is not dict or set(value) != {"schema", "blob", "size", "digest"}:
+        raise InvalidRepositoryStateError("invalid operation request envelope")
+    if value["schema"] != "vcscore/operation-request/v1":
+        raise InvalidRepositoryStateError("unsupported operation request schema")
+    if type(value["size"]) is not int or not 0 <= value["size"] <= MAX_OPERATION_REQUEST_BYTES:
+        raise InvalidRepositoryStateError("oversized or invalid operation request size")
+    blob, digest = value["blob"], value["digest"]
+    if (
+        type(blob) is not str
+        or len(blob) != 40
+        or any(c not in "0123456789abcdef" for c in blob)
+        or type(digest) is not str
+        or not digest.startswith("sha256:")
+        or len(digest) != 71
+        or any(c not in "0123456789abcdef" for c in digest[7:])
+    ):
+        raise InvalidRepositoryStateError("invalid operation request digest")
+    return value
 
 
 def _validate_candidate_refs(value: object) -> None:
@@ -585,10 +677,7 @@ def _read_blob_bytes(repo: pygit2.Repository, tree: pygit2.Tree, path: str) -> b
 
 
 def _commit_moves(repo: pygit2.Repository, moves: tuple[RefMove, ...]) -> None:
-    """Commit operation-journal RefMoves as one atomic ``git update-ref --stdin`` (no accelerator).
-
-    Under the store's mutation lock these moves are contention-free, so a rejection is a real error.
-    """
+    """Submit an expected-OID batch once; failure may leave partially advanced authority."""
     result = run_update_ref_stdin(repo, moves)
     if not result.ok:
         raise InvalidRepositoryStateError(f"operation journal ref transaction failed: {result.detail}")
@@ -598,7 +687,9 @@ def _cas_update_ref(repo: pygit2.Repository, ref: str, new_oid: str, *, expected
     if not pygit2.reference_is_valid_name(ref):
         raise InvalidRepositoryStateError(f"invalid operation journal ref name: {ref!r}")
     cmd = ["git", "update-ref", ref, new_oid, expected_oid or ""]
-    result = subprocess.run(cmd, cwd=repo.path, capture_output=True, check=False, text=True)
+    result = subprocess.run(
+        cmd, pass_fds=publication_writer_fds(), cwd=repo.path, capture_output=True, check=False, text=True
+    )
     if result.returncode == 0:
         return
     current_target = _current_ref_target(repo, ref)

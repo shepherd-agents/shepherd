@@ -1,60 +1,28 @@
-"""Call-shape sugar: task arguments pass as keywords, matching the spec's ``task.run(args)``.
+"""Task arguments use keyword sugar without weakening run-option boundaries.
 
-``ws.run(task, repo=h, topic="x", output_path="y")`` is the natural spelling; ``args={...}``
-remains the explicit equivalent and the escape hatch for a task parameter whose name collides
-with a run option. This covers: the natural spelling end to end through both run facades, the
-``args=`` escape hatch, the duplicate-key refusal, and the shadow-name guard (a task *value*
-parameter named like a run option must route through ``args=``) with its disambiguation.
+Positive execution registers explicit source and runs by task identity. Pure contract tests own the
+call-shape grammar that does not require preparation: ``args=`` equivalence, duplicate rejection,
+reserved-option shadowing, and handle parameters being excluded from ordinary task values.
 """
 
 from __future__ import annotations
 
 import inspect
-import linecache
 import textwrap
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
-from vcs_core import FilesystemSubstrate, MarkerSubstrate, Store, VcsCore, build_builtin_substrate_context
-from vcs_core.runtime_substrate import TaskTraceSubstrateDriver
+from test_register_ergonomics import _make_workspace
 
-from shepherd_dialect.run_driver import ShepherdRunDriver
-from shepherd_dialect.workspace_control import (
-    ShepherdRunLedgerDriver,
-    ShepherdTaskArtifactDriver,
-    ShepherdTaskLedgerDriver,
-    ShepherdWorkspace,
-    WorkspaceControlError,
-)
+from shepherd_dialect.workspace_control import ShepherdWorkspace, WorkspaceControlError
+from shepherd_dialect.workspace_control.task_contracts import compile_task_contract_from_source
 from shepherd_dialect.workspace_control.task_handles import WorkspaceTask
-from shepherd_dialect.workspace_control.workspace import _signature_schema, _task_value_param_names
+from shepherd_dialect.workspace_control.workspace import _task_value_param_names
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Iterator
     from pathlib import Path
-
-
-def _make_workspace(root: Path) -> ShepherdWorkspace:
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "base.txt").write_text("base\n", encoding="utf-8")
-    store = Store(str(root / ".vcscore"))
-    context = build_builtin_substrate_context(store=store, workspace=root)
-    mg = VcsCore(
-        str(root),
-        substrates=[
-            MarkerSubstrate(context),
-            FilesystemSubstrate(context),
-            TaskTraceSubstrateDriver(),
-            ShepherdTaskLedgerDriver(),
-            ShepherdTaskArtifactDriver(),
-            ShepherdRunLedgerDriver(),
-            ShepherdRunDriver(),
-        ],
-        store=store,
-    )
-    mg.activate()
-    mg.exec("filesystem", "write", scope=mg.ground, path="base.txt", content=b"base\n")
-    return ShepherdWorkspace(mg, trace_store_path=root / ".vcscore" / "shepherd" / "trace.sqlite", workspace_path=root)
 
 
 @pytest.fixture
@@ -66,38 +34,13 @@ def workspace(tmp_path: Path) -> Iterator[ShepherdWorkspace]:
         ws.close()
 
 
-@pytest.fixture
-def define_in_main() -> Iterator[Callable[[str, str], Callable[..., object]]]:
-    """Define a function as if it lived in a run-as-script ``__main__`` module (the hero shape)."""
-    import sys
-
-    main_module = sys.modules["__main__"]
-    injected: list[str] = []
-
-    def _define(src: str, name: str) -> Callable[..., object]:
-        src = textwrap.dedent(src)
-        filename = f"<kwargs-sim-{name}>"
-        linecache.cache[filename] = (len(src), None, src.splitlines(keepends=True), filename)
-        namespace = main_module.__dict__
-        before = set(namespace)
-        exec(compile(src, filename, "exec"), namespace)
-        injected.extend(set(namespace) - before)
-        return namespace[name]  # type: ignore[return-value]
-
-    try:
-        yield _define
-    finally:
-        for name in injected:
-            main_module.__dict__.pop(name, None)
-
-
 _WRITE_NOTE = '''
 import shepherd as sp
 
-@sp.task
 def write_note(repo: sp.GitRepo, topic: str,
                output_path: str, output_text: str) -> None:
     """Write one note about `topic` into the repository."""
+    repo.write(output_path, output_text.encode())
 '''
 
 _UNANNOTATED_REPO = '''
@@ -105,62 +48,64 @@ def unannotated_repo(repo, output_path: str, output_text: str) -> None:
     """Unannotated repo is an ordinary value parameter, not a workspace handle."""
 '''
 
-# A task whose *value* parameter `runtime` shadows the run option of the same name.
 _SHADOWING = '''
 import shepherd as sp
 
-@sp.task
 def shadowing(repo: sp.GitRepo, runtime: str,
               output_path: str, output_text: str) -> None:
-    """A task whose `runtime` value parameter shadows the `runtime` run option."""
+    """A task whose `runtime` value parameter shadows the run option."""
+    repo.write(output_path, output_text.encode())
 '''
 
 _SHADOWING_REPO = '''
 import shepherd as sp
 
-@sp.task
 def shadow_repo(target: sp.GitRepo, repo: str,
                 output_path: str, output_text: str) -> None:
-    """A task whose `repo` value parameter shadows the `repo` run option."""
+    """A task whose `repo` value parameter shadows the run option."""
+    target.write(output_path, output_text.encode())
 '''
 
 _SHADOWING_BINDINGS = '''
 import shepherd as sp
 
-@sp.task
 def shadow_bindings(target: sp.GitRepo, bindings: str,
                     output_path: str, output_text: str) -> None:
-    """A task whose `bindings` value parameter shadows the `bindings` run option."""
+    """A task whose `bindings` value parameter shadows the run option."""
+    target.write(output_path, output_text.encode())
 '''
 
 _SHADOWING_ARGS = '''
 import shepherd as sp
 
-@sp.task
 def shadow_args(target: sp.GitRepo, args: str,
                 output_path: str, output_text: str) -> None:
-    """A task whose `args` value parameter shadows the `args` run option."""
+    """A task whose `args` value parameter shadows the run option."""
+    target.write(output_path, output_text.encode())
 '''
 
 
-def _register(workspace: ShepherdWorkspace, define_in_main, source: str, name: str):
-    fn = define_in_main(source, name)
-    workspace.tasks.register(fn)
-    return fn
+def _register(workspace: ShepherdWorkspace, source: str, name: str) -> str:
+    version = workspace.tasks.register_source(
+        task_id=f"kwargs.{name}",
+        module=f"kwargs_{name}",
+        source_text=textwrap.dedent(source),
+        entrypoint=name,
+    )
+    return version.task_id
 
 
-# --- the natural spelling, end to end ----------------------------------------
-
-
-def test_keyword_task_args_run_and_settle(workspace: ShepherdWorkspace, define_in_main) -> None:
-    fn = _register(workspace, define_in_main, _WRITE_NOTE, "write_note")
+@pytest.mark.prepared_native
+@pytest.mark.workspace_native_jail
+def test_keyword_task_args_run_and_settle(workspace: ShepherdWorkspace) -> None:
+    task_id = _register(workspace, _WRITE_NOTE, "write_note")
     run = workspace.run(
-        fn,
+        task_id,
         repo=workspace.git_repo(),
         topic="shepherd",
         output_path="NOTE.txt",
         output_text="hello from kwargs\n",
-        runtime={"provider": "static"},
+        placement="jail",
     )
     output = run.output()
     assert output.changeset().inspect()["changed_paths"] == ["NOTE.txt"]
@@ -168,183 +113,127 @@ def test_keyword_task_args_run_and_settle(workspace: ShepherdWorkspace, define_i
     output.select()
 
 
-def test_task_facade_keyword_args(workspace: ShepherdWorkspace, define_in_main) -> None:
-    fn = _register(workspace, define_in_main, _WRITE_NOTE, "write_note")
-    task: WorkspaceTask = workspace.tasks.task(fn)
-    run = task.run(
-        repo=workspace.git_repo(),
+def test_task_facade_forwards_keyword_values_to_workspace() -> None:
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    expected = object()
+    repo = object()
+
+    def run(*args: object, **kwargs: object) -> object:
+        calls.append((args, kwargs))
+        return expected
+
+    task = WorkspaceTask(SimpleNamespace(run=run), "kwargs.write_note")
+    actual = task.run(  # type: ignore[arg-type]
+        repo=repo,
         topic="shepherd",
         output_path="NOTE.txt",
         output_text="via task facade\n",
-        runtime={"provider": "static"},
+        placement="jail",
     )
-    output = run.output()
-    assert "NOTE.txt" in output.changeset().inspect()["changed_paths"]
-    output.release()
+
+    assert actual is expected
+    assert calls == [
+        (
+            (task.ref,),
+            {
+                "repo": repo,
+                "bindings": None,
+                "args": None,
+                "placement": "jail",
+                "topic": "shepherd",
+                "output_path": "NOTE.txt",
+                "output_text": "via task facade\n",
+            },
+        )
+    ]
 
 
-def test_args_mapping_escape_hatch_still_works(workspace: ShepherdWorkspace, define_in_main) -> None:
-    fn = _register(workspace, define_in_main, _WRITE_NOTE, "write_note")
-    run = workspace.run(
-        fn,
-        repo=workspace.git_repo(),
-        args={"topic": "x", "output_path": "NOTE.txt", "output_text": "via args mapping\n"},
-        runtime={"provider": "static"},
-    )
-    assert run.output().changeset().inspect()["changed_paths"] == ["NOTE.txt"]
+def test_args_mapping_escape_hatch_matches_keyword_values() -> None:
+    values = {"topic": "x", "output_path": "NOTE.txt", "output_text": "via args mapping\n"}
+    assert _resolve_args(_WRITE_NOTE, "write_note", args=values) == values
+    assert _resolve_args(_WRITE_NOTE, "write_note", task_args=values) == values
 
 
-# --- the two fail-closed guards ----------------------------------------------
+def _resolve_args(source: str, name: str, **options):
+    """Exercise the call-shape owner with a real contract and no execution fixture."""
+    contract = compile_task_contract_from_source(module_name="test_run_kwargs_sugar", qualname=name, source_text=source)
+    owner = SimpleNamespace(_contract_for_ref=lambda _ref: contract)
+    supplied = {
+        name: inspect.signature(ShepherdWorkspace.run).parameters[name].default
+        for name in ("repo", "bindings", "args", "may", "placement", "runtime")
+    }
+    supplied["task_args"] = {}
+    supplied.update(options)
+    return ShepherdWorkspace._resolve_run_task_args(owner, "task", **supplied)
 
 
-def test_duplicate_key_between_args_and_kwargs_refused(workspace: ShepherdWorkspace, define_in_main) -> None:
-    fn = _register(workspace, define_in_main, _WRITE_NOTE, "write_note")
+def test_duplicate_key_between_args_and_kwargs_refused() -> None:
     with pytest.raises(WorkspaceControlError, match="both in args= and as keyword"):
-        workspace.run(
-            fn,
-            repo=workspace.git_repo(),
-            args={"topic": "a"},
-            topic="b",
-            output_path="NOTE.txt",
-            output_text="x\n",
-            runtime={"provider": "static"},
-        )
+        _resolve_args(_WRITE_NOTE, "write_note", args={"topic": "a"}, task_args={"topic": "b"})
 
 
-def test_shadow_name_refused_with_args_remedy(workspace: ShepherdWorkspace, define_in_main) -> None:
-    fn = _register(workspace, define_in_main, _SHADOWING, "shadowing")
+def test_shadow_name_refused_with_args_remedy() -> None:
     with pytest.raises(WorkspaceControlError, match=r"shadow reserved run option.*args=\{"):
-        workspace.run(
-            fn,
-            repo=workspace.git_repo(),
-            runtime="oops",  # binds to the run option; the task's `runtime` arg would vanish
-            output_path="S.txt",
-            output_text="s\n",
-        )
+        _resolve_args(_SHADOWING, "shadowing", runtime="oops")
 
 
-def test_shadow_name_disambiguated_via_args(workspace: ShepherdWorkspace, define_in_main) -> None:
-    fn = _register(workspace, define_in_main, _SHADOWING, "shadowing")
-    run = workspace.run(
-        fn,
-        repo=workspace.git_repo(),
-        args={"runtime": "a-value", "output_path": "S.txt", "output_text": "s\n"},
-        runtime={"provider": "static"},
-    )
-    assert run.output().changeset().inspect()["changed_paths"] == ["S.txt"]
+def test_shadow_name_disambiguated_via_args() -> None:
+    assert _resolve_args(_SHADOWING, "shadowing", args={"runtime": "a-value"}, runtime={"provider": "static"}) == {
+        "runtime": "a-value"
+    }
 
 
-def test_repo_value_param_shadow_refused_with_args_remedy(workspace: ShepherdWorkspace, define_in_main) -> None:
-    fn = _register(workspace, define_in_main, _SHADOWING_REPO, "shadow_repo")
+def test_repo_value_param_shadow_refused_with_args_remedy() -> None:
     with pytest.raises(WorkspaceControlError, match=r"shadow reserved run option.*args=\{"):
-        workspace.run(
-            fn,
-            repo=workspace.git_repo(),
-            output_path="R.txt",
-            output_text="r\n",
-            runtime={"provider": "static"},
-        )
+        _resolve_args(_SHADOWING_REPO, "shadow_repo", repo=object())
 
 
-def test_repo_value_param_disambiguated_via_args(workspace: ShepherdWorkspace, define_in_main) -> None:
-    fn = _register(workspace, define_in_main, _SHADOWING_REPO, "shadow_repo")
-    run = workspace.run(
-        fn,
-        repo=workspace.git_repo(),
-        args={"repo": "value", "output_path": "R.txt", "output_text": "r\n"},
-        runtime={"provider": "static"},
-    )
-    assert run.output().changeset().changed_paths == ("R.txt",)
+def test_repo_value_param_disambiguated_via_args() -> None:
+    assert _resolve_args(_SHADOWING_REPO, "shadow_repo", repo=object(), args={"repo": "value"}) == {"repo": "value"}
 
 
-def test_bindings_value_param_shadow_refused_before_target_validation(
-    workspace: ShepherdWorkspace, define_in_main
-) -> None:
-    fn = _register(workspace, define_in_main, _SHADOWING_BINDINGS, "shadow_bindings")
+def test_args_value_param_shadow_refused_with_args_remedy() -> None:
     with pytest.raises(WorkspaceControlError, match=r"shadow reserved run option.*args=\{"):
-        workspace.run(
-            fn,
-            repo=workspace.git_repo(),
-            bindings="value",  # type: ignore[arg-type]
-            output_path="B.txt",
-            output_text="b\n",
-            runtime={"provider": "static"},
-        )
+        _resolve_args(_SHADOWING_ARGS, "shadow_args", args={"output_path": "A.txt"})
 
 
-def test_args_value_param_shadow_refused_with_args_remedy(workspace: ShepherdWorkspace, define_in_main) -> None:
-    fn = _register(workspace, define_in_main, _SHADOWING_ARGS, "shadow_args")
-    with pytest.raises(WorkspaceControlError, match=r"shadow reserved run option.*args=\{"):
-        workspace.run(
-            fn,
-            repo=workspace.git_repo(),
-            args={"output_path": "A.txt", "output_text": "a\n"},
-            runtime={"provider": "static"},
-        )
-
-
-def test_args_must_be_mapping(workspace: ShepherdWorkspace, define_in_main) -> None:
-    fn = _register(workspace, define_in_main, _WRITE_NOTE, "write_note")
+def test_args_must_be_mapping() -> None:
     with pytest.raises(WorkspaceControlError, match="args= must be a mapping"):
-        workspace.run(
-            fn,
-            repo=workspace.git_repo(),
-            args="topic=bad",  # type: ignore[arg-type]
-            runtime={"provider": "static"},
-        )
+        _resolve_args(_WRITE_NOTE, "write_note", args="topic=bad")
 
 
-def test_bindings_must_be_mapping(workspace: ShepherdWorkspace, define_in_main) -> None:
-    fn = _register(workspace, define_in_main, _WRITE_NOTE, "write_note")
-    with pytest.raises(WorkspaceControlError, match="bindings= must be a non-empty mapping"):
-        workspace.run(
-            fn,
-            bindings="not-a-mapping",  # type: ignore[arg-type]
-            topic="shepherd",
-            output_path="NOTE.txt",
-            output_text="x\n",
-            runtime={"provider": "static"},
-        )
+def test_unpassed_shadow_option_does_not_false_fire() -> None:
+    assert _resolve_args(_SHADOWING, "shadowing", task_args={"output_text": "s"}) == {"output_text": "s"}
 
 
-def test_unpassed_shadow_option_does_not_false_fire(workspace: ShepherdWorkspace, define_in_main) -> None:
-    # `runtime={"provider": ...}` is not one of the shadowed values here; the task declares a
-    # `runtime` value param but the caller supplies it via args=, and does not pass may/placement.
-    fn = _register(workspace, define_in_main, _SHADOWING, "shadowing")
-    run = workspace.run(
-        fn,
-        repo=workspace.git_repo(),
-        args={"runtime": "a-value", "output_path": "S.txt", "output_text": "s\n"},
-        runtime={"provider": "static"},
+def test_handle_param_is_excluded_from_value_params() -> None:
+    contract = compile_task_contract_from_source(
+        module_name="test_run_kwargs_sugar",
+        qualname="write_note",
+        source_text=_WRITE_NOTE,
     )
-    assert run.output().state is not None
-
-
-# --- structural guards -------------------------------------------------------
-
-
-def test_handle_param_is_excluded_from_value_params(define_in_main) -> None:
-    fn = define_in_main(_WRITE_NOTE, "write_note")
-    names = _task_value_param_names(_signature_schema(inspect.unwrap(fn)))
+    names = _task_value_param_names(contract)
     assert names == {"topic", "output_path", "output_text"}
-    assert "repo" not in names  # the May[GitRepo, ...] handle param, fed by repo=
+    assert "repo" not in names
 
 
-def test_unannotated_repo_param_is_a_value_param(define_in_main) -> None:
-    fn = define_in_main(_UNANNOTATED_REPO, "unannotated_repo")
-    names = _task_value_param_names(_signature_schema(inspect.unwrap(fn)))
+def test_unannotated_repo_param_is_a_value_param() -> None:
+    contract = compile_task_contract_from_source(
+        module_name="test_run_kwargs_sugar",
+        qualname="unannotated_repo",
+        source_text=_UNANNOTATED_REPO,
+    )
+    names = _task_value_param_names(contract)
     assert names == {"repo", "output_path", "output_text"}
 
 
-def test_unannotated_repo_param_refused_with_annotation_remedy(workspace: ShepherdWorkspace, define_in_main) -> None:
-    fn = define_in_main(_UNANNOTATED_REPO, "unannotated_repo")
+def test_unannotated_repo_value_refuses_with_annotation_remedy() -> None:
     with pytest.raises(WorkspaceControlError, match="annotate it as GitRepo"):
-        workspace.run(
-            fn,
-            repo=workspace.git_repo(),
-            output_path="R.txt",
-            output_text="r\n",
-            runtime={"provider": "static"},
+        _resolve_args(
+            _UNANNOTATED_REPO,
+            "unannotated_repo",
+            repo=object(),
+            task_args={"output_path": "R.txt", "output_text": "r\n"},
         )
 
 

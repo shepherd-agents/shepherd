@@ -44,6 +44,7 @@ class TestScopeDeviceIntegration:
             # Outer device still active after failed nesting attempt
             assert scope.current_device.name == "local"
 
+    @pytest.mark.container
     def test_scope_current_device_sequential(self):
         """Test scope.current_device with sequential Device contexts."""
         with Scope() as scope:
@@ -57,6 +58,7 @@ class TestScopeDeviceIntegration:
 
             assert scope.current_device is None
 
+    @pytest.mark.container
     def test_scope_set_device_explicit(self):
         """Test scope.set_device() overrides context var."""
         local_device = get_device("local")
@@ -118,6 +120,7 @@ class TestExecutionLifecycleDeviceBranch:
                 assert device.capabilities.isolation_level == "none"
 
     @pytest.mark.asyncio
+    @pytest.mark.container
     async def test_lifecycle_container_device_branches(self):
         """Test lifecycle branches to device path for container device."""
         with Scope() as scope, Device("container"):
@@ -139,6 +142,7 @@ class TestDeviceContextManagerScoping:
             child_scope = parent_scope.child()
             assert child_scope.current_device.name == "local"
 
+    @pytest.mark.container
     def test_nested_scope_inherits_device(self):
         """Test nested scopes inherit device from parent context."""
         with Scope() as outer, Device("container"):
@@ -160,6 +164,7 @@ class TestDeviceWithForkedScope:
             # Forked scope sees device from context
             assert forked.current_device.name == "local"
 
+    @pytest.mark.container
     def test_forked_scope_with_explicit_device(self):
         """Test forked scope can have its own explicit device."""
         container_device = get_device("container")

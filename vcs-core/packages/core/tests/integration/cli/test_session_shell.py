@@ -143,6 +143,8 @@ def test_session_shell_capture_is_linux_only(tmp_path: Path, monkeypatch: pytest
     runner = CliRunner()
     _init(runner, tmp_path)
 
+    monkeypatch.setattr("sys.platform", "darwin")
+
     info = _session_info(tmp_path)
 
     monkeypatch.setattr("vcs_core._ipc.is_session_alive", lambda repo_path: True)
@@ -627,6 +629,9 @@ def test_session_shell_capture_errors_cleanly_when_prerequisites_fail(
     runner = CliRunner()
     _init(runner, tmp_path)
 
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.setattr("shutil.which", lambda binary: None)
+
     info = _session_info(tmp_path)
 
     monkeypatch.setattr("vcs_core._ipc.is_session_alive", lambda repo_path: True)
@@ -637,10 +642,10 @@ def test_session_shell_capture_errors_cleanly_when_prerequisites_fail(
         lambda socket_path, method, params=None: pytest.fail("shell capture must not reach session IPC"),
     )
 
-    result = runner.invoke(main, ["session", "shell", "--capture"])
+    result = runner.invoke(main, ["session", "shell", "--capture", "--create", "--scope", "scratch"])
 
     assert result.exit_code == 1
-    assert "session shell --capture" in result.output
+    assert "requires Bash on PATH" in result.output
 
 
 def test_session_shell_create_switches_then_launches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

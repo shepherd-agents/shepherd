@@ -10,7 +10,7 @@ from vcs_core._workspace_external import (
     ExternalWorkspace,
     ExternalWorkspaceFile,
 )
-from vcs_core.store import MATERIALIZED_REF
+from vcs_core.store import MATERIALIZED_REF, Store
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -57,6 +57,16 @@ def format_external_state_blockers(blockers: tuple[ExternalStateBlocker, ...], *
 
 
 def _store_snapshot(store: WorkspaceStateStore, ref: str) -> dict[str, WorkspaceFileState]:
+    if ref == MATERIALIZED_REF and isinstance(store, Store):
+        from vcs_core._workspace_materialization import read_checkpoint, read_tree_files
+
+        _, checkpoint = read_checkpoint(store._repo)
+        identity = checkpoint["identity"]
+        assert isinstance(identity, dict)
+        return {
+            path: WorkspaceFileState(content=content, mode=mode)
+            for path, (content, mode, _oid) in read_tree_files(store._repo, str(identity["tree_oid"])).items()
+        }
     return {
         path: WorkspaceFileState(content=store.read_workspace_file(ref, path) or b"", mode=mode)
         for path, _oid, mode in store.list_workspace_files(ref)
@@ -106,8 +116,9 @@ def external_workspace_blockers(
     refs based on the admission timing:
 
     - ``MATERIALIZED_REF`` (default): for session-start and re-
-      materialization admission — the worktree should match what was
-      last materialized.
+      materialization admission — a real Store uses its separate verified
+      workspace completion checkpoint, including selected-only file work.
+      The scalar coordination cursor retains its existing meaning.
     - ``GROUND_REF``: for push admission — the worktree should match
       what's about to be published. Pre-T4a push admission used the
       default (``MATERIALIZED_REF``) which fails after Python-tier

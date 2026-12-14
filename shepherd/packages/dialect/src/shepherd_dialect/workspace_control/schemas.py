@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Literal
 
 from shepherd2.schemas.run_outputs import (
     run_output_descriptor_locator_from_payload,
@@ -21,6 +22,25 @@ from shepherd_kernel_v3_reference.vcscore_certificate import (
     VcsCoreCertificateError,
     validate_vcscore_run_proof_envelope,
 )
+
+from shepherd_dialect.workspace_control._launch_policy import (
+    _validate_execution_enforcement_policy,
+    _validate_runtime_policy,
+)
+from shepherd_dialect.workspace_control.prepared_task_records import PreparedTaskLock
+from shepherd_dialect.workspace_control.task_contracts import CompiledTaskContract
+from shepherd_dialect.workspace_control.task_records import (
+    RESOLVED_TASK_GRAPH_SCHEMA,
+    ResolvedTaskGraphRecord,
+    ResolvedTaskNode,
+    TaskAttestationRecord,
+    TaskDependencySpec,
+    TaskRevisionSpec,
+)
+from shepherd_dialect.workspace_control.task_schemas import TaskArtifactRef
+
+if TYPE_CHECKING:
+    from shepherd_dialect.workspace_control.prepared_contracts import PreparedTaskContract
 
 TaskVersionStatus = Literal["active", "superseded", "deprecated", "draft"]
 RunStatus = Literal["pending", "running", "merged", "retained", "discarded", "failed", "cancelled"]
@@ -83,157 +103,82 @@ _LAUNCH_SETTLEMENT_POLICY_KINDS = frozenset(
         RETAINED_OUTPUT_SELECTION_KIND,
     }
 )
-_RUNTIME_POLICY_FIELDS = frozenset({"requested", "resolved"})
-_RUNTIME_REQUESTED_FIELDS = frozenset({"trace", "provider", "model"})
-_RUNTIME_RESERVED_FIELDS = frozenset(
-    {
-        "budget",
-        "budget_seconds",
-        "device",
-        "max_turns",
-        "plan",
-        "provider_options",
-        "session",
-        "timeout",
-        "tools",
-        "world",
-    }
-)
-_RUNTIME_RESOLVED_FIELDS = frozenset({"provider", "model"})
-_V011_RUNTIME_PROVIDERS = frozenset({"claude", "static"})
-_EXECUTION_ENFORCEMENT_FIELDS = frozenset(
-    {
-        "authority_basis",
-        "body_refusal",
-        "established_monitor",
-        "executor_kind",
-        "mode",
-        "monitor_refusal",
-        "monitor_required",
-        "prelaunch_refusal",
-        "profile",
-        "provider",
-        "requested_monitor",
-    }
-)
 _RUN_AUTHORITY_CONTEXT_SCHEMA = "shepherd.workspace_control.run_authority_context.v1"
 _WORKSPACE_REPO_AUTHORITIES = frozenset({"readonly", "readwrite"})
 
 JsonObject = dict[str, object]
 
 
-@dataclass(frozen=True)
-class TaskArtifactRef:
-    """Structured citation to one immutable task artifact revision."""
-
-    binding: str
-    store_id: str
-    resource_id: str
-    head: str
-    artifact_digest: str
-    schema: str = "shepherd.workspace_control.task_artifact_ref.v1"
-
-    def __post_init__(self) -> None:
-        _require_non_empty_str(self.schema, "task_artifact_ref.schema")
-        for field_name, value in (
-            ("binding", self.binding),
-            ("store_id", self.store_id),
-            ("resource_id", self.resource_id),
-            ("head", self.head),
-            ("artifact_digest", self.artifact_digest),
-        ):
-            _require_non_empty_str(value, f"task_artifact_ref.{field_name}")
-
-    def to_json(self) -> JsonObject:
-        return {
-            "schema": self.schema,
-            "binding": self.binding,
-            "store_id": self.store_id,
-            "resource_id": self.resource_id,
-            "head": self.head,
-            "artifact_digest": self.artifact_digest,
-        }
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, object]) -> TaskArtifactRef:
-        return cls(
-            schema=_required_str(value, "schema"),
-            binding=_required_str(value, "binding"),
-            store_id=_required_str(value, "store_id"),
-            resource_id=_required_str(value, "resource_id"),
-            head=_required_str(value, "head"),
-            artifact_digest=_required_str(value, "artifact_digest"),
-        )
-
-
-@dataclass(frozen=True)
-class DeclaredTaskDependency:
-    """Author-time child-task selector declared by a task artifact."""
-
-    task_id: str
-    selector: str = "active"
-
-    def __post_init__(self) -> None:
-        _require_non_empty_str(self.task_id, "task_dependency.task_id")
-        _require_non_empty_str(self.selector, "task_dependency.selector")
-
-    def to_json(self) -> JsonObject:
-        return {
-            "task_id": self.task_id,
-            "selector": self.selector,
-        }
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, object]) -> DeclaredTaskDependency:
-        return cls(
-            task_id=_required_str(value, "task_id"),
-            selector=_required_str(value, "selector"),
-        )
+DeclaredTaskDependency = TaskDependencySpec
 
 
 @dataclass(frozen=True)
 class TaskArtifactLock:
-    """Exact executable task-version lock used by a run."""
+    """Exact executable task-version lock plus nonidentity retrieval reference."""
 
-    task_id: str
-    version: str
+    node: ResolvedTaskNode
     artifact_ref: TaskArtifactRef
-    artifact_digest: str
-    schema_digest: str
-    signature_schema: JsonObject = field(default_factory=dict)
+    contract: CompiledTaskContract
+    revision: TaskRevisionSpec
 
     def __post_init__(self) -> None:
-        for field_name, value in (
-            ("task_id", self.task_id),
-            ("version", self.version),
-            ("artifact_digest", self.artifact_digest),
-            ("schema_digest", self.schema_digest),
-        ):
-            _require_non_empty_str(value, f"task_lock.{field_name}")
+        if not isinstance(self.node, ResolvedTaskNode):
+            raise TypeError("task_lock.node must be ResolvedTaskNode")
         if not isinstance(self.artifact_ref, TaskArtifactRef):
             raise TypeError("task_lock.artifact_ref must be TaskArtifactRef")
-        if self.artifact_ref.artifact_digest != self.artifact_digest:
+        if self.artifact_ref.artifact_digest != self.node.artifact_digest:
             raise ValueError("task_lock artifact_digest must match artifact_ref")
+        if not isinstance(self.contract, CompiledTaskContract):
+            raise TypeError("task_lock.contract must be CompiledTaskContract")
+        if self.contract.digest != self.node.contract_digest:
+            raise ValueError("task_lock contract digest must match node")
+        if not isinstance(self.revision, TaskRevisionSpec):
+            raise TypeError("task_lock.revision must be TaskRevisionSpec")
+        if self.revision.digest != self.node.task_revision_digest:
+            raise ValueError("task_lock revision digest must match node")
+        if self.revision.contract_digest != self.node.contract_digest:
+            raise ValueError("task_lock revision must cite the node's contract digest")
+        if self.revision.artifact_digest != self.node.artifact_digest:
+            raise ValueError("task_lock revision must cite the node's artifact digest")
+
+    @property
+    def task_id(self) -> str:
+        return self.node.task_id
+
+    @property
+    def version(self) -> str:
+        return self.node.version
+
+    @property
+    def artifact_digest(self) -> str:
+        return self.node.artifact_digest
+
+    @property
+    def task_revision_digest(self) -> str:
+        return self.node.task_revision_digest
+
+    @property
+    def task_attestation_digest(self) -> str:
+        return self.node.task_attestation_digest
 
     def to_json(self) -> JsonObject:
         return {
-            "task_id": self.task_id,
-            "version": self.version,
+            "node": self.node.to_json(),
             "artifact_ref": self.artifact_ref.to_json(),
-            "artifact_digest": self.artifact_digest,
-            "schema_digest": self.schema_digest,
-            "signature_schema": dict(self.signature_schema),
+            "contract": self.contract.to_json(),
+            "revision": self.revision.to_json(),
         }
 
     @classmethod
     def from_json(cls, value: Mapping[str, object]) -> TaskArtifactLock:
+        raw_node = _required_mapping(value, "node")
+        raw_contract = _required_mapping(value, "contract")
+        raw_revision = _required_mapping(value, "revision")
         return cls(
-            task_id=_required_str(value, "task_id"),
-            version=_required_str(value, "version"),
+            node=ResolvedTaskNode.from_json(raw_node),
             artifact_ref=TaskArtifactRef.from_json(_required_mapping(value, "artifact_ref")),
-            artifact_digest=_required_str(value, "artifact_digest"),
-            schema_digest=_required_str(value, "schema_digest"),
-            signature_schema=dict(_optional_mapping(value, "signature_schema")),
+            contract=CompiledTaskContract.from_json(raw_contract),
+            revision=TaskRevisionSpec.from_json(raw_revision),
         )
 
 
@@ -242,65 +187,61 @@ class TaskDependencyLock:
     """Resolved child-task dependency edge for one run."""
 
     alias: str
-    task_id: str
     selector: str
-    version: str
-    artifact_ref: TaskArtifactRef
-    artifact_digest: str
-    schema_digest: str
-    signature_schema: JsonObject = field(default_factory=dict)
+    lock: PreparedTaskLock
 
     def __post_init__(self) -> None:
-        for field_name, value in (
-            ("alias", self.alias),
-            ("task_id", self.task_id),
-            ("selector", self.selector),
-            ("version", self.version),
-            ("artifact_digest", self.artifact_digest),
-            ("schema_digest", self.schema_digest),
-        ):
+        for field_name, value in (("alias", self.alias), ("selector", self.selector)):
             _require_non_empty_str(value, f"task_dependency_lock.{field_name}")
-        if not isinstance(self.artifact_ref, TaskArtifactRef):
-            raise TypeError("task_dependency_lock.artifact_ref must be TaskArtifactRef")
-        if self.artifact_ref.artifact_digest != self.artifact_digest:
-            raise ValueError("task_dependency_lock artifact_digest must match artifact_ref")
+        if not isinstance(self.lock, PreparedTaskLock):
+            raise TypeError("task_dependency_lock.lock must be PreparedTaskLock")
+
+    @property
+    def task_id(self) -> str:
+        return self.lock.task_id
+
+    @property
+    def version(self) -> str:
+        return self.lock.version
+
+    @property
+    def artifact_digest(self) -> str:
+        return self.lock.artifact_digest
+
+    @property
+    def contract(self) -> PreparedTaskContract:
+        return self.lock.contract
 
     def to_json(self) -> JsonObject:
         return {
             "alias": self.alias,
-            "task_id": self.task_id,
             "selector": self.selector,
-            "version": self.version,
-            "artifact_ref": self.artifact_ref.to_json(),
-            "artifact_digest": self.artifact_digest,
-            "schema_digest": self.schema_digest,
-            "signature_schema": dict(self.signature_schema),
+            "lock": self.lock.to_json(),
         }
 
     @classmethod
     def from_json(cls, value: Mapping[str, object]) -> TaskDependencyLock:
         return cls(
             alias=_required_str(value, "alias"),
-            task_id=_required_str(value, "task_id"),
             selector=_required_str(value, "selector"),
-            version=_required_str(value, "version"),
-            artifact_ref=TaskArtifactRef.from_json(_required_mapping(value, "artifact_ref")),
-            artifact_digest=_required_str(value, "artifact_digest"),
-            schema_digest=_required_str(value, "schema_digest"),
-            signature_schema=dict(_optional_mapping(value, "signature_schema")),
+            lock=PreparedTaskLock.from_json(_required_mapping(value, "lock")),
         )
 
 
 @dataclass(frozen=True)
 class ResolvedTaskGraph:
-    """Preflight root task plus child-task locks observed before execution."""
+    """Preflight exact task closure plus nonidentity retrieval locks."""
 
-    root: TaskArtifactLock
+    root: PreparedTaskLock
     dependencies: Mapping[str, TaskDependencyLock] = field(default_factory=dict)
+    schema: str = RESOLVED_TASK_GRAPH_SCHEMA
 
     def __post_init__(self) -> None:
-        if not isinstance(self.root, TaskArtifactLock):
-            raise TypeError("resolved_task_graph.root must be TaskArtifactLock")
+        if not isinstance(self.root, PreparedTaskLock):
+            raise TypeError("resolved_task_graph.root must be PreparedTaskLock")
+        if self.schema != RESOLVED_TASK_GRAPH_SCHEMA:
+            raise ValueError(f"unsupported resolved task graph schema: {self.schema!r}")
+        object.__setattr__(self, "dependencies", MappingProxyType(dict(self.dependencies)))
         for alias, lock in self.dependencies.items():
             _require_non_empty_str(alias, "resolved_task_graph.dependencies key")
             if not isinstance(lock, TaskDependencyLock):
@@ -309,13 +250,32 @@ class ResolvedTaskGraph:
                 raise ValueError("resolved_task_graph dependency keys must match lock alias")
 
     def to_json(self) -> JsonObject:
-        return {
+        payload: JsonObject = {
+            "schema": self.schema,
             "root": self.root.to_json(),
-            "dependencies": {alias: lock.to_json() for alias, lock in self.dependencies.items()},
+            "dependencies": {alias: self.dependencies[alias].to_json() for alias in sorted(self.dependencies)},
         }
+        payload["resolved_task_graph_digest"] = self.digest
+        return payload
+
+    def to_record(self) -> ResolvedTaskGraphRecord:
+        return ResolvedTaskGraphRecord(
+            root=self.root.node,
+            dependencies={alias: dependency.lock.node for alias, dependency in self.dependencies.items()},
+            selectors={
+                alias: TaskDependencySpec(task_id=dependency.task_id, selector=dependency.selector)
+                for alias, dependency in self.dependencies.items()
+            },
+        )
+
+    @property
+    def digest(self) -> str:
+        return self.to_record().digest
 
     @classmethod
     def from_json(cls, value: Mapping[str, object]) -> ResolvedTaskGraph:
+        if value.get("schema") != RESOLVED_TASK_GRAPH_SCHEMA:
+            raise ValueError(f"unsupported resolved task graph schema: {value.get('schema')!r}")
         raw_deps = _optional_mapping(value, "dependencies")
         dependencies: dict[str, TaskDependencyLock] = {}
         for alias, raw_lock in raw_deps.items():
@@ -324,10 +284,13 @@ class ResolvedTaskGraph:
             if not isinstance(raw_lock, Mapping):
                 raise TypeError("resolved_task_graph dependency locks must be objects")
             dependencies[alias] = TaskDependencyLock.from_json(raw_lock)
-        return cls(
-            root=TaskArtifactLock.from_json(_required_mapping(value, "root")),
+        graph = cls(
+            root=PreparedTaskLock.from_json(_required_mapping(value, "root")),
             dependencies=dependencies,
         )
+        if _required_str(value, "resolved_task_graph_digest") != graph.digest:
+            raise ValueError("resolved task graph digest disagrees with exact closure")
+        return graph
 
 
 @dataclass(frozen=True)
@@ -338,7 +301,7 @@ class TaskResolutionRecord:
     reason: str
     requested_ref: str
     task_ledger_head: str | None
-    task_lock: TaskArtifactLock
+    task_lock: PreparedTaskLock
     parent_run_ref: str | None = None
     requester_task_id: str | None = None
     requester_task_version: str | None = None
@@ -354,9 +317,9 @@ class TaskResolutionRecord:
             ("requested_ref", self.requested_ref),
         ):
             _require_non_empty_str(value, f"task_resolution.{field_name}")
-        if not isinstance(self.task_lock, TaskArtifactLock):
-            raise TypeError("task_resolution.task_lock must be TaskArtifactLock")
-        for field_name, value in (
+        if not isinstance(self.task_lock, PreparedTaskLock):
+            raise TypeError("task_resolution.task_lock must be PreparedTaskLock")
+        for field_name, field_value in (
             ("task_ledger_head", self.task_ledger_head),
             ("parent_run_ref", self.parent_run_ref),
             ("requester_task_id", self.requester_task_id),
@@ -364,7 +327,7 @@ class TaskResolutionRecord:
             ("declared_alias", self.declared_alias),
             ("resolved_at", self.resolved_at),
         ):
-            _require_optional_str(value, f"task_resolution.{field_name}")
+            _require_optional_str(field_value, f"task_resolution.{field_name}")
         if self.launch_surface not in _LAUNCH_SURFACES:
             raise ValueError(f"unsupported task resolution launch surface: {self.launch_surface!r}")
         if not isinstance(self.metadata, Mapping):
@@ -393,12 +356,12 @@ class TaskResolutionRecord:
             reason=_required_str(value, "reason"),
             requested_ref=_required_str(value, "requested_ref"),
             task_ledger_head=_optional_str(value, "task_ledger_head"),
-            task_lock=TaskArtifactLock.from_json(_required_mapping(value, "task_lock")),
+            task_lock=PreparedTaskLock.from_json(_required_mapping(value, "task_lock")),
             parent_run_ref=_optional_str(value, "parent_run_ref"),
             requester_task_id=_optional_str(value, "requester_task_id"),
             requester_task_version=_optional_str(value, "requester_task_version"),
             declared_alias=_optional_str(value, "declared_alias"),
-            launch_surface=_required_member(value, "launch_surface", _LAUNCH_SURFACES, default="python"),  # type: ignore[arg-type]
+            launch_surface=_required_member(value, "launch_surface", _LAUNCH_SURFACES, default="python"),
             resolved_at=_optional_str(value, "resolved_at"),
             metadata=dict(_optional_mapping(value, "metadata")),
         )
@@ -502,7 +465,7 @@ class RunOutputCitationRef:
             binding=_required_str(value, "binding"),
             store_id=_required_str(value, "store_id"),
             resource_id=_required_str(value, "resource_id"),
-            materialization_kind=_required_member(value, "materialization_kind", {"tree", "external"}),  # type: ignore[arg-type]
+            materialization_kind=_required_member(value, "materialization_kind", {"tree", "external"}),
             custody_ref=_required_str(value, "custody_ref"),
             output_world_oid=_required_str(value, "output_world_oid"),
             parent_basis_world_oid=_required_str(value, "parent_basis_world_oid"),
@@ -515,91 +478,114 @@ class TaskDefinitionVersion:
 
     task_id: str
     version: str
-    import_path: str
-    schema_digest: str
-    may_default: str
     status: TaskVersionStatus
+    contract: CompiledTaskContract
+    revision: TaskRevisionSpec
+    attestation: TaskAttestationRecord
     base_version: str | None = None
     artifact_ref: TaskArtifactRef | None = None
-    artifact_digest: str | None = None
-    source_identity: str | None = None
-    signature_schema: JsonObject = field(default_factory=dict)
-    declared_dependencies: Mapping[str, DeclaredTaskDependency] = field(default_factory=dict)
     metadata: JsonObject = field(default_factory=dict)
-    produced_by_run: str | None = None
-    derived_from: tuple[str, ...] = ()
     created_at: str | None = None
 
     def __post_init__(self) -> None:
-        for field_name, value in (
-            ("task_id", self.task_id),
-            ("version", self.version),
-            ("import_path", self.import_path),
-            ("schema_digest", self.schema_digest),
-            ("may_default", self.may_default),
-        ):
+        for field_name, value in (("task_id", self.task_id), ("version", self.version)):
             _require_non_empty_str(value, f"task.{field_name}")
         if self.status not in _TASK_STATUSES:
             raise ValueError(f"unsupported task status: {self.status!r}")
-        for field_name, value in (
-            ("base_version", self.base_version),
-            ("artifact_digest", self.artifact_digest),
-            ("source_identity", self.source_identity),
-            ("produced_by_run", self.produced_by_run),
-            ("created_at", self.created_at),
-        ):
-            _require_optional_str(value, f"task.{field_name}")
+        for field_name, field_value in (("base_version", self.base_version), ("created_at", self.created_at)):
+            _require_optional_str(field_value, f"task.{field_name}")
+        if not isinstance(self.contract, CompiledTaskContract):
+            raise TypeError("task.contract must be CompiledTaskContract")
+        if not isinstance(self.revision, TaskRevisionSpec):
+            raise TypeError("task.revision must be TaskRevisionSpec")
+        if not isinstance(self.attestation, TaskAttestationRecord):
+            raise TypeError("task.attestation must be TaskAttestationRecord")
+        if self.revision.contract_digest != self.contract.digest:
+            raise ValueError("task revision contract_digest must match contract")
+        if self.attestation.task_revision_digest != self.revision.digest:
+            raise ValueError("task attestation must cite the task revision")
         if self.artifact_ref is not None:
             if not isinstance(self.artifact_ref, TaskArtifactRef):
                 raise TypeError("task.artifact_ref must be TaskArtifactRef or None")
-            if self.artifact_digest != self.artifact_ref.artifact_digest:
+            if self.revision.artifact_digest != self.artifact_ref.artifact_digest:
                 raise ValueError("task.artifact_digest must match artifact_ref.artifact_digest")
-        for alias, dependency in self.declared_dependencies.items():
-            _require_non_empty_str(alias, "task.declared_dependencies key")
-            if not isinstance(dependency, DeclaredTaskDependency):
-                raise TypeError("task.declared_dependencies values must be DeclaredTaskDependency")
-        _require_str_tuple(self.derived_from, "task.derived_from")
+
+    @property
+    def import_path(self) -> str:
+        return f"{self.contract.module}:{self.contract.entrypoint}"
+
+    @property
+    def contract_digest(self) -> str:
+        return self.contract.digest
+
+    @property
+    def artifact_digest(self) -> str:
+        return self.revision.artifact_digest
+
+    @property
+    def task_revision_digest(self) -> str:
+        return self.revision.digest
+
+    @property
+    def task_attestation_digest(self) -> str:
+        return self.attestation.digest
+
+    @property
+    def may_default(self) -> str:
+        value = self.contract.intrinsic_policy.get("may_default")
+        if not isinstance(value, str) or not value:
+            raise ValueError("task contract intrinsic_policy requires may_default")
+        return value
+
+    @property
+    def declared_dependencies(self) -> Mapping[str, DeclaredTaskDependency]:
+        return self.revision.declared_dependencies
+
+    @property
+    def source_identity(self) -> str | None:
+        return self.attestation.source_identity
+
+    @property
+    def produced_by_run(self) -> str | None:
+        return self.attestation.produced_by_run
+
+    @property
+    def derived_from(self) -> tuple[str, ...]:
+        return self.attestation.derived_from
 
     def to_json(self) -> JsonObject:
         return {
             "task_id": self.task_id,
             "version": self.version,
             "base_version": self.base_version,
-            "import_path": self.import_path,
             "artifact_ref": None if self.artifact_ref is None else self.artifact_ref.to_json(),
-            "artifact_digest": self.artifact_digest,
-            "source_identity": self.source_identity,
-            "schema_digest": self.schema_digest,
-            "signature_schema": dict(self.signature_schema),
-            "declared_dependencies": {
-                alias: dependency.to_json() for alias, dependency in self.declared_dependencies.items()
-            },
-            "may_default": self.may_default,
+            "contract": self.contract.to_json(),
+            "revision": self.revision.to_json(),
+            "attestation": self.attestation.to_json(),
             "status": self.status,
             "metadata": dict(self.metadata),
-            "produced_by_run": self.produced_by_run,
-            "derived_from": list(self.derived_from),
             "created_at": self.created_at,
         }
 
     @classmethod
     def from_json(cls, value: Mapping[str, object]) -> TaskDefinitionVersion:
+        if "signature_schema" in value or "schema_digest" in value:
+            raise ValueError(
+                "task signature_schema/schema_digest is a Shepherd 0.3 identity; re-register the task after upgrading"
+            )
+        raw_contract = _required_mapping(value, "contract")
+        raw_revision = _required_mapping(value, "revision")
+        raw_attestation = _required_mapping(value, "attestation")
         return cls(
             task_id=_required_str(value, "task_id"),
             version=_required_str(value, "version"),
             base_version=_optional_str(value, "base_version"),
-            import_path=_required_str(value, "import_path"),
             artifact_ref=_optional_task_artifact_ref(value, "artifact_ref"),
-            artifact_digest=_optional_str(value, "artifact_digest"),
-            source_identity=_optional_str(value, "source_identity"),
-            schema_digest=_required_str(value, "schema_digest"),
-            signature_schema=dict(_optional_mapping(value, "signature_schema")),
-            declared_dependencies=_declared_dependency_map(value.get("declared_dependencies")),
-            may_default=_required_str(value, "may_default"),
-            status=_required_member(value, "status", _TASK_STATUSES),  # type: ignore[arg-type]
+            contract=CompiledTaskContract.from_json(raw_contract),
+            revision=TaskRevisionSpec.from_json(raw_revision),
+            attestation=TaskAttestationRecord.from_json(raw_attestation),
+            status=_required_member(value, "status", _TASK_STATUSES),
             metadata=dict(_optional_mapping(value, "metadata")),
-            produced_by_run=_optional_str(value, "produced_by_run"),
-            derived_from=_str_tuple(value.get("derived_from"), "derived_from"),
             created_at=_optional_str(value, "created_at"),
         )
 
@@ -609,22 +595,18 @@ class TaskDefinitionVersion:
             version=self.version,
             status=self.status,
             import_path=self.import_path,
-            schema_digest=self.schema_digest,
+            task_revision_digest=self.task_revision_digest,
         )
 
     def resolved(self) -> ResolvedTask:
         return ResolvedTask(
             task_id=self.task_id,
             version=self.version,
-            import_path=self.import_path,
-            schema_digest=self.schema_digest,
-            source_identity=self.source_identity,
-            may_default=self.may_default,
             status=self.status,
+            contract=self.contract,
+            revision=self.revision,
+            attestation=self.attestation,
             artifact_ref=self.artifact_ref,
-            artifact_digest=self.artifact_digest,
-            signature_schema=dict(self.signature_schema),
-            declared_dependencies=dict(self.declared_dependencies),
         )
 
 
@@ -636,7 +618,7 @@ class TaskSummary:
     version: str
     status: TaskVersionStatus
     import_path: str
-    schema_digest: str
+    task_revision_digest: str
 
     def to_json(self) -> JsonObject:
         return {
@@ -644,7 +626,7 @@ class TaskSummary:
             "version": self.version,
             "status": self.status,
             "import_path": self.import_path,
-            "schema_digest": self.schema_digest,
+            "task_revision_digest": self.task_revision_digest,
         }
 
 
@@ -654,40 +636,65 @@ class ResolvedTask:
 
     task_id: str
     version: str
-    import_path: str
-    schema_digest: str
-    source_identity: str | None
-    may_default: str
+    contract: CompiledTaskContract
+    revision: TaskRevisionSpec
+    attestation: TaskAttestationRecord
     status: TaskVersionStatus = "active"
     artifact_ref: TaskArtifactRef | None = None
-    artifact_digest: str | None = None
-    signature_schema: JsonObject = field(default_factory=dict)
-    declared_dependencies: Mapping[str, DeclaredTaskDependency] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.status not in _TASK_STATUSES:
             raise ValueError(f"unsupported resolved task status: {self.status!r}")
+        if self.revision.contract_digest != self.contract.digest:
+            raise ValueError("resolved task revision contract_digest must match contract")
+        if self.attestation.task_revision_digest != self.revision.digest:
+            raise ValueError("resolved task attestation must cite revision")
         if self.artifact_ref is not None:
             if not isinstance(self.artifact_ref, TaskArtifactRef):
                 raise TypeError("resolved_task.artifact_ref must be TaskArtifactRef or None")
-            if self.artifact_digest != self.artifact_ref.artifact_digest:
+            if self.revision.artifact_digest != self.artifact_ref.artifact_digest:
                 raise ValueError("resolved_task artifact_digest must match artifact_ref")
+
+    @property
+    def import_path(self) -> str:
+        return f"{self.contract.module}:{self.contract.entrypoint}"
+
+    @property
+    def task_revision_digest(self) -> str:
+        return self.revision.digest
+
+    @property
+    def task_attestation_digest(self) -> str:
+        return self.attestation.digest
+
+    @property
+    def artifact_digest(self) -> str:
+        return self.revision.artifact_digest
+
+    @property
+    def source_identity(self) -> str | None:
+        return self.attestation.source_identity
+
+    @property
+    def may_default(self) -> str:
+        value = self.contract.intrinsic_policy.get("may_default")
+        if not isinstance(value, str) or not value:
+            raise ValueError("resolved task contract intrinsic_policy requires may_default")
+        return value
+
+    @property
+    def declared_dependencies(self) -> Mapping[str, DeclaredTaskDependency]:
+        return self.revision.declared_dependencies
 
     def to_json(self) -> JsonObject:
         return {
             "task_id": self.task_id,
             "version": self.version,
-            "import_path": self.import_path,
-            "schema_digest": self.schema_digest,
-            "source_identity": self.source_identity,
-            "may_default": self.may_default,
             "status": self.status,
             "artifact_ref": None if self.artifact_ref is None else self.artifact_ref.to_json(),
-            "artifact_digest": self.artifact_digest,
-            "signature_schema": dict(self.signature_schema),
-            "declared_dependencies": {
-                alias: dependency.to_json() for alias, dependency in self.declared_dependencies.items()
-            },
+            "contract": self.contract.to_json(),
+            "revision": self.revision.to_json(),
+            "attestation": self.attestation.to_json(),
         }
 
 
@@ -779,12 +786,12 @@ class RunAuthorityContext:
             raise ValueError(f"unsupported run authority repo_authority: {self.repo_authority!r}")
         if not isinstance(self.workspace_selection_can_mutate, bool):
             raise TypeError("run.authority_context.workspace_selection_can_mutate must be a boolean")
-        for field_name, value in (
+        for field_name, field_value in (
             ("grant_clamp", self.grant_clamp),
             ("effective_grant", self.effective_grant),
             ("classifier_policy", self.classifier_policy),
         ):
-            if not isinstance(value, Mapping) or not value:
+            if not isinstance(field_value, Mapping) or not field_value:
                 raise TypeError(f"run.authority_context.{field_name} must be a non-empty object")
         grant_digest = self.effective_grant.get("digest")
         if grant_digest is not None:
@@ -902,7 +909,7 @@ class RunLaunchContext:
             parent_run_ref=_optional_str(value, "parent_run_ref"),
             launched_by=_optional_str(value, "launched_by"),
             caused_by_event_ref=_optional_str(value, "caused_by_event_ref"),
-            launch_surface=_required_member(value, "launch_surface", _LAUNCH_SURFACES, default="operator"),  # type: ignore[arg-type]
+            launch_surface=_required_member(value, "launch_surface", _LAUNCH_SURFACES, default="operator"),
             authority_ref=_optional_str(value, "authority_ref"),
             may_profile=_optional_str(value, "may_profile"),
             inherited_may=_optional_str(value, "inherited_may"),
@@ -947,111 +954,6 @@ def _validate_filesystem_authority_terminalization_policy(policy: Mapping[str, o
     )
     _required_mapping(policy, "binding_roots")
     _required_mapping(policy, "authority_context")
-
-
-def _validate_execution_enforcement_policy(value: Mapping[str, object]) -> None:
-    _reject_unknown_fields(value, _EXECUTION_ENFORCEMENT_FIELDS, "execution enforcement policy")
-    mode = value.get("mode")
-    if mode not in {"in_process", "confined_process"}:
-        raise ValueError(f"execution enforcement policy mode is unsupported: {mode!r}")
-    executor_kind = value.get("executor_kind")
-    if executor_kind not in {"in_process", "confined_process"}:
-        raise ValueError(f"execution enforcement policy executor_kind is unsupported: {executor_kind!r}")
-    _required_str(value, "provider")
-    _required_str(value, "profile")
-    _required_str(value, "authority_basis")
-    monitor_required = value.get("monitor_required")
-    if not isinstance(monitor_required, bool):
-        raise TypeError("execution enforcement policy monitor_required must be a boolean")
-    for field_name in ("requested_monitor", "established_monitor"):
-        _require_optional_str(value.get(field_name), f"execution_enforcement.{field_name}")
-    for field_name in ("monitor_refusal", "prelaunch_refusal", "body_refusal"):
-        raw = value.get(field_name)
-        if raw is not None and not isinstance(raw, Mapping):
-            raise TypeError(f"execution enforcement policy {field_name} must be an object or null")
-    if mode == "in_process":
-        if monitor_required or value.get("requested_monitor") is not None:
-            raise ValueError("in-process execution enforcement cannot require a monitor")
-    elif not monitor_required or value.get("requested_monitor") is None:
-        raise ValueError("confined execution enforcement requires a requested monitor")
-
-
-def _validate_runtime_policy(value: Mapping[str, object]) -> None:
-    _reject_unknown_fields(value, _RUNTIME_POLICY_FIELDS, "runtime policy")
-    requested = _required_mapping(value, "requested")
-    resolved = _required_mapping(value, "resolved")
-    requested_provider, requested_model = _validate_runtime_requested_policy(requested)
-    resolved_provider, resolved_model = _validate_runtime_resolved_policy(resolved)
-    if requested_provider is None:
-        if resolved_provider is not None:
-            raise ValueError("runtime policy cannot resolve a provider that was not requested")
-        if resolved_model is not None:
-            raise ValueError("runtime policy cannot resolve a model that was not requested")
-        return
-    if resolved_provider != requested_provider:
-        raise ValueError("runtime policy requested provider must match resolved provider")
-    if requested_model is None:
-        if resolved_model is not None:
-            raise ValueError("runtime policy cannot resolve a model that was not requested")
-    elif resolved_model != requested_model:
-        raise ValueError("runtime policy requested model must match resolved model")
-
-
-def _validate_runtime_requested_policy(value: Mapping[str, object]) -> tuple[str | None, str | None]:
-    reserved = sorted(set(value) & _RUNTIME_RESERVED_FIELDS)
-    if reserved:
-        raise ValueError(f"runtime policy requested field(s) reserved for future use: {', '.join(reserved)}")
-    _reject_unknown_fields(value, _RUNTIME_REQUESTED_FIELDS, "runtime policy requested")
-    trace = value.get("trace")
-    if trace is not None and not isinstance(trace, Mapping):
-        raise TypeError("runtime policy requested.trace must be an object")
-    provider_id = _runtime_provider_payload_id(value.get("provider"), label="runtime policy requested.provider")
-    model_name = _runtime_model_payload_name(value.get("model"), label="runtime policy requested.model")
-    if model_name is not None and provider_id is None:
-        raise ValueError("runtime policy requested.model requires requested.provider")
-    if provider_id is not None and provider_id not in _V011_RUNTIME_PROVIDERS:
-        raise ValueError(f"runtime policy provider is not supported in v0.1.1: {provider_id!r}")
-    return provider_id, model_name
-
-
-def _validate_runtime_resolved_policy(value: Mapping[str, object]) -> tuple[str | None, str | None]:
-    _reject_unknown_fields(value, _RUNTIME_RESOLVED_FIELDS, "runtime policy resolved")
-    provider = value.get("provider")
-    if provider is None:
-        provider_id = None
-    elif isinstance(provider, str) and provider:
-        provider_id = provider
-    else:
-        raise ValueError("runtime policy resolved.provider must be a non-empty string")
-    model = value.get("model")
-    if model is not None and (not isinstance(model, str) or not model):
-        raise ValueError("runtime policy resolved.model must be null or a non-empty string")
-    if model is not None and provider_id is None:
-        raise ValueError("runtime policy resolved.model requires resolved.provider")
-    if provider_id is not None and provider_id not in _V011_RUNTIME_PROVIDERS:
-        raise ValueError(f"runtime policy resolved provider is not supported in v0.1.1: {provider_id!r}")
-    return provider_id, model if isinstance(model, str) else None
-
-
-def _runtime_provider_payload_id(value: object, *, label: str) -> str | None:
-    if value is None:
-        return None
-    if not isinstance(value, Mapping):
-        raise TypeError(f"{label} must be an object")
-    _reject_unknown_fields(value, {"id"}, label)
-    provider_id = _required_str(value, "id").strip().lower()
-    if not provider_id:
-        raise ValueError(f"{label}.id must be a non-empty string")
-    return provider_id
-
-
-def _runtime_model_payload_name(value: object, *, label: str) -> str | None:
-    if value is None:
-        return None
-    if not isinstance(value, Mapping):
-        raise TypeError(f"{label} must be an object")
-    _reject_unknown_fields(value, {"name"}, label)
-    return _required_str(value, "name")
 
 
 def _reject_unknown_fields(value: Mapping[str, object], allowed: set[str] | frozenset[str], label: str) -> None:
@@ -1129,19 +1031,19 @@ class RunExecutionEvidence:
                 "requested_placement",
                 _RUN_REQUESTED_PLACEMENTS,
                 default="advisory",
-            ),  # type: ignore[arg-type]
+            ),
             resolved_placement=_required_member(
                 value,
                 "resolved_placement",
                 _RUN_RESOLVED_PLACEMENTS,
                 default="advisory",
-            ),  # type: ignore[arg-type]
+            ),
             enforcement_basis=_required_member(
                 value,
                 "enforcement_basis",
                 _RUN_ENFORCEMENT_BASES,
                 default="legacy_advisory",
-            ),  # type: ignore[arg-type]
+            ),
             execution_descriptor=_optional_mapping_or_none(value, "execution_descriptor"),
             effective_feature_flags=_optional_mapping_or_none(value, "effective_feature_flags"),
         )
@@ -1346,9 +1248,9 @@ class RunTerminalization:
         if raw_custody is not None and not isinstance(raw_custody, Mapping):
             raise TypeError("run terminalization retained_custody must be an object or null")
         return cls(
-            body_status=_required_member(value, "body_status", _RUN_BODY_STATUSES),  # type: ignore[arg-type]
-            world_disposition=_required_member(value, "world_disposition", _RUN_WORLD_DISPOSITIONS),  # type: ignore[arg-type]
-            output_publication_status=_required_member(  # type: ignore[arg-type]
+            body_status=_required_member(value, "body_status", _RUN_BODY_STATUSES),
+            world_disposition=_required_member(value, "world_disposition", _RUN_WORLD_DISPOSITIONS),
+            output_publication_status=_required_member(
                 value,
                 "output_publication_status",
                 _RUN_OUTPUT_PUBLICATION_STATUSES,
@@ -1369,7 +1271,7 @@ class TaskExecutionRecord:
     executor_policy: str
     call_kind: TaskExecutionCallKind
     status: TaskExecutionStatus
-    task_lock: TaskArtifactLock
+    task_lock: PreparedTaskLock
     started_at: str | None = None
     finished_at: str | None = None
     environment_ref: str | None = None
@@ -1391,15 +1293,15 @@ class TaskExecutionRecord:
             raise ValueError(f"unsupported task execution call kind: {self.call_kind!r}")
         if self.status not in _TASK_EXECUTION_STATUSES:
             raise ValueError(f"unsupported task execution status: {self.status!r}")
-        if not isinstance(self.task_lock, TaskArtifactLock):
-            raise TypeError("task_execution.task_lock must be TaskArtifactLock")
-        for field_name, value in (
+        if not isinstance(self.task_lock, PreparedTaskLock):
+            raise TypeError("task_execution.task_lock must be PreparedTaskLock")
+        for field_name, field_value in (
             ("started_at", self.started_at),
             ("finished_at", self.finished_at),
             ("environment_ref", self.environment_ref),
             ("resolution_id", self.resolution_id),
         ):
-            _require_optional_str(value, f"task_execution.{field_name}")
+            _require_optional_str(field_value, f"task_execution.{field_name}")
         if self.error is not None and not isinstance(self.error, Mapping):
             raise TypeError("task_execution.error must be an object or None")
         if not isinstance(self.metadata, Mapping):
@@ -1428,12 +1330,12 @@ class TaskExecutionRecord:
         return cls(
             execution_id=_required_str(value, "execution_id"),
             run_ref=_required_str(value, "run_ref"),
-            executor_kind=_required_member(value, "executor_kind", _TASK_EXECUTOR_KINDS),  # type: ignore[arg-type]
+            executor_kind=_required_member(value, "executor_kind", _TASK_EXECUTOR_KINDS),
             executor_id=_required_str(value, "executor_id"),
             executor_policy=_required_str(value, "executor_policy"),
-            call_kind=_required_member(value, "call_kind", _TASK_EXECUTION_CALL_KINDS),  # type: ignore[arg-type]
-            status=_required_member(value, "status", _TASK_EXECUTION_STATUSES),  # type: ignore[arg-type]
-            task_lock=TaskArtifactLock.from_json(_required_mapping(value, "task_lock")),
+            call_kind=_required_member(value, "call_kind", _TASK_EXECUTION_CALL_KINDS),
+            status=_required_member(value, "status", _TASK_EXECUTION_STATUSES),
+            task_lock=PreparedTaskLock.from_json(_required_mapping(value, "task_lock")),
             started_at=_optional_str(value, "started_at"),
             finished_at=_optional_str(value, "finished_at"),
             environment_ref=_optional_str(value, "environment_ref"),
@@ -1485,7 +1387,7 @@ class PendingEffectRef:
             effect_type=_required_str(value, "effect_type"),
             trace_ref=None if raw_trace is None else TraceRef.from_json(raw_trace),
             handler_env_ref=_optional_str(value, "handler_env_ref"),
-            state=_required_member(value, "state", _PENDING_EFFECT_STATES, default="recorded"),  # type: ignore[arg-type]
+            state=_required_member(value, "state", _PENDING_EFFECT_STATES, default="recorded"),
         )
 
 
@@ -1496,7 +1398,7 @@ class RunRecord:
     run_ref: str
     task_id: str
     task_version: str
-    task_schema_digest: str
+    task_revision_digest: str
     args_digest: str
     may_profile: str
     provider: str
@@ -1508,6 +1410,8 @@ class RunRecord:
     execution_evidence: RunExecutionEvidence = field(default_factory=RunExecutionEvidence)
     proof: ProofEnvelope = field(default_factory=runtime_only_envelope)
     task_source_identity: str | None = None
+    task_attestation_digest: str | None = None
+    resolved_task_graph_digest: str | None = None
     args_ref: str | None = None
     trace_ref: TraceRef | None = None
     input_workspace_world_oid: str | None = None
@@ -1533,7 +1437,7 @@ class RunRecord:
             ("run_ref", self.run_ref),
             ("task_id", self.task_id),
             ("task_version", self.task_version),
-            ("task_schema_digest", self.task_schema_digest),
+            ("task_revision_digest", self.task_revision_digest),
             ("args_digest", self.args_digest),
             ("may_profile", self.may_profile),
             ("provider", self.provider),
@@ -1577,10 +1481,27 @@ class RunRecord:
             raise ValueError("run.launch_context.may_profile must match run.authority_context.effective_may")
         if self.resolved_task_graph is not None and not isinstance(self.resolved_task_graph, ResolvedTaskGraph):
             raise TypeError("run.resolved_task_graph must be ResolvedTaskGraph or None")
+        for field_name, field_value in (
+            ("task_attestation_digest", self.task_attestation_digest),
+            ("resolved_task_graph_digest", self.resolved_task_graph_digest),
+        ):
+            _require_optional_str(field_value, f"run.{field_name}")
+        if self.resolved_task_graph is not None:
+            if self.resolved_task_graph_digest != self.resolved_task_graph.digest:
+                raise ValueError("run.resolved_task_graph_digest must match run.resolved_task_graph")
+            if self.task_revision_digest != self.resolved_task_graph.root.task_revision_digest:
+                raise ValueError("run.task_revision_digest must match the resolved graph root")
+            if self.task_attestation_digest != self.resolved_task_graph.root.task_attestation_digest:
+                raise ValueError("run.task_attestation_digest must match the resolved graph root")
+        if self.provider.startswith("shepherd.workspace_control."):
+            if self.task_attestation_digest is None:
+                raise ValueError("workspace-control runs require run.task_attestation_digest")
+            if self.resolved_task_graph is None or self.resolved_task_graph_digest is None:
+                raise ValueError("workspace-control runs require an exact resolved task graph citation")
         terminalization = self.terminalization
         if not isinstance(terminalization, RunTerminalization):
             raise TypeError("run.terminalization must be RunTerminalization")
-        for field_name, value in (
+        for field_name, field_value in (
             ("task_source_identity", self.task_source_identity),
             ("args_ref", self.args_ref),
             ("input_workspace_world_oid", self.input_workspace_world_oid),
@@ -1592,7 +1513,7 @@ class RunRecord:
             ("launch_context_ref", self.launch_context_ref),
             ("handler_env_ref", self.handler_env_ref),
         ):
-            _require_optional_str(value, f"run.{field_name}")
+            _require_optional_str(field_value, f"run.{field_name}")
         if self.error is not None and not isinstance(self.error, Mapping):
             raise TypeError("run.error must be an object or None")
         if self.error is not None and self.error.get("stage") == "output_publication":
@@ -1678,7 +1599,9 @@ class RunRecord:
             "run_ref": self.run_ref,
             "task_id": self.task_id,
             "task_version": self.task_version,
-            "task_schema_digest": self.task_schema_digest,
+            "task_revision_digest": self.task_revision_digest,
+            "task_attestation_digest": self.task_attestation_digest,
+            "resolved_task_graph_digest": self.resolved_task_graph_digest,
             "task_source_identity": self.task_source_identity,
             "args_digest": self.args_digest,
             "args_ref": self.args_ref,
@@ -1719,21 +1642,27 @@ class RunRecord:
             raise TypeError("run terminalization must be an object")
         if "workspace_output_world_oid" in value:
             raise ValueError("run workspace_output_world_oid is unsupported; use terminal_workspace_world_oid")
+        if "task_schema_digest" in value:
+            raise ValueError(
+                "run task_schema_digest is a Shepherd 0.3 identity; settle or export the run before upgrading"
+            )
         return cls(
             run_ref=_required_str(value, "run_ref"),
             task_id=_required_str(value, "task_id"),
             task_version=_required_str(value, "task_version"),
-            task_schema_digest=_required_str(value, "task_schema_digest"),
+            task_revision_digest=_required_str(value, "task_revision_digest"),
             task_source_identity=_optional_str(value, "task_source_identity"),
+            task_attestation_digest=_optional_str(value, "task_attestation_digest"),
+            resolved_task_graph_digest=_optional_str(value, "resolved_task_graph_digest"),
             args_digest=_required_str(value, "args_digest"),
             args_ref=_optional_str(value, "args_ref"),
             may_profile=_required_str(value, "may_profile"),
             authority_context=_optional_run_authority_context(value, "authority_context"),
             provider=_required_str(value, "provider"),
-            enforcement=_required_member(value, "enforcement", _RUN_ENFORCEMENTS, default="advisory"),  # type: ignore[arg-type]
+            enforcement=_required_member(value, "enforcement", _RUN_ENFORCEMENTS, default="advisory"),
             execution_evidence=RunExecutionEvidence.from_json(_optional_mapping_or_none(value, "execution_evidence")),
             proof=_optional_proof_envelope(value, "proof"),
-            status=_required_member(value, "status", _RUN_STATUSES),  # type: ignore[arg-type]
+            status=_required_member(value, "status", _RUN_STATUSES),
             trace_ref=None if raw_trace is None else TraceRef.from_json(raw_trace),
             operation_refs=RunOperationRefs.from_json(_optional_mapping_or_none(value, "operation_refs")),
             input_workspace_world_oid=_optional_str(value, "input_workspace_world_oid"),

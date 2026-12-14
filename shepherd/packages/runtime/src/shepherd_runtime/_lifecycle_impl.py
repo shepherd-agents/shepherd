@@ -791,7 +791,7 @@ class ExecutionLifecycle:
             # Cleanup container but PRESERVE overlay directories for workspace layering.
             # Overlays are cleaned up when the scope exits/discards, not after each task.
             # This enables Task B to see Task A's changes via stacked overlays.
-            # See: PLAN-workspace-patch-layering.md
+            # Historical layering rationale lives in PLAN-workspace-patch-layering.md.
             await device.cleanup(sandbox, preserve_overlays=True)  # type: ignore[call-arg]
 
     def _build_programmatic_spec(self, executor: Any) -> Callable[[dict[str, Any]], ExecutionSpec]:

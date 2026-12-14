@@ -187,10 +187,7 @@ def workspace_authority_operation_journal_recovery_targets(owner: VcsCore) -> tu
         return ()
     return tuple(
         _operation_journal_target_for_item(item)
-        # Consumer audit: recovery commands mutate AND need the open set for targeting, so they must
-        # read the BOUNDED index-backed source — not keep a probe_operation_journals(family="open")
-        # scan that would defeat the admission count-contract (260622-admission-tier-open-ops-index.md,
-        # Part B). The corrupt-index fact this source can emit is filtered by _operation_journal_needs_recovery.
+        # Recovery targeting uses the same complete, read-only open-authority observation as admission.
         for item in admission_operation_journal_items(manager)
         if _operation_journal_needs_recovery(item)
         and (

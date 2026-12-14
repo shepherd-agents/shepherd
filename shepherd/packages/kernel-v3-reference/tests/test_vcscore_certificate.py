@@ -21,7 +21,7 @@ def _merged_record() -> dict[str, object]:
         "run_ref": "run-1",
         "task_id": "tasks.fix_bug",
         "task_version": "v1",
-        "task_schema_digest": "sha256:task",
+        "task_revision_digest": "sha256:task",
         "args_digest": "sha256:args",
         "may_profile": "ReadWrite",
         "provider": "shepherd.nucleus.v1",

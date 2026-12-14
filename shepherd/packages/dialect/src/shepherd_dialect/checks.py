@@ -163,8 +163,8 @@ def extract_checks(fn: Any) -> tuple[dict[str, tuple[Check, ...]], tuple[Check, 
 def run_checks(
     task_name: str,
     fn: Any,
-    args: tuple,
-    kwargs: dict,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
     input_checks: dict[str, tuple[Check, ...]],
 ) -> None:
     """Run preconditions over the bound call; raise on the FIRST failing check."""

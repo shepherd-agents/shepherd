@@ -13,10 +13,9 @@ from shepherd_runtime.identities import RunRef
 WORKSPACE_REF_SCHEMA = "shepherd.workspace_control.workspace_ref.v1"
 TASK_REF_SCHEMA = "shepherd.workspace_control.task_ref.v1"
 
-# A task defined in a run-as-script module (__main__) is registered under a synthetic
-# module derived from its qualname (its artifact is the definition, not the script).
-# The same default convention is used by callable lookup. Explicit `task_id=`
-# registration is intentionally not an alias for this derived id.
+# Callable lookup retains the synthetic default identity for a function defined
+# in a run-as-script module (__main__). Registration itself requires an import
+# path or explicit source; an explicit `task_id=` is not an alias for this id.
 GENERATED_MODULE_PREFIX = "shepherd_generated_"
 
 

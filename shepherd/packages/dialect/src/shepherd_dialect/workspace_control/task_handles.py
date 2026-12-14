@@ -12,8 +12,8 @@ if TYPE_CHECKING:
 
     from shepherd_runtime.nucleus import GitRepo
 
+    from shepherd_dialect.workspace_control.prepared_task_records import PreparedTaskVersion
     from shepherd_dialect.workspace_control.run_handles import WorkspaceRun
-    from shepherd_dialect.workspace_control.schemas import TaskDefinitionVersion
     from shepherd_dialect.workspace_control.workspace import ShepherdWorkspace
 
 
@@ -53,7 +53,7 @@ class WorkspaceTask:
         return TaskRef(self._task_ref)
 
     @property
-    def definition(self) -> TaskDefinitionVersion | None:
+    def definition(self) -> PreparedTaskVersion | None:
         """Return the current task definition, if this ref resolves."""
         return self._workspace.tasks.get(self.ref)
 

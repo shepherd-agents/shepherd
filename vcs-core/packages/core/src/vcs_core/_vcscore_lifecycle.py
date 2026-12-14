@@ -28,6 +28,7 @@ from vcs_core._authority import (
 from vcs_core._authority_inventory import (
     read_valid_authority_settlement_pending_records,
 )
+from vcs_core._authority_scope import _pending_parent_scope, _pending_scope
 from vcs_core._authority_transactions import (
     begin_pending_authority_settlement,
     clear_pending_authority_transaction,
@@ -39,7 +40,6 @@ from vcs_core._dirty_flag import check_dirty_flag
 from vcs_core._errors import (
     InterruptedLifecycleError,
     InvalidRepositoryStateError,
-    ParentWorkingTreeDivergedError,
     ScopeAdmissionError,
     StaleScopeError,
 )
@@ -50,7 +50,6 @@ from vcs_core._lifecycle_recovery import LifecycleRecovery, LifecycleRecoveryDep
 from vcs_core._lifecycle_run import LifecycleRun, LifecycleScopeState
 from vcs_core._lifecycle_state import LifecycleRunState
 from vcs_core._lock import acquire_session_lock, release_session_lock
-from vcs_core._parent_tree_manifest import capture_parent_tree_manifest, diff_parent_tree_manifest
 from vcs_core._permission_plan_evidence import PermissionPlanEvidenceError, validate_permission_plan_evidence
 from vcs_core._projection_store import ScopeRegistryEntry, ScopeRegistryStatus
 from vcs_core._readiness_admission import (
@@ -60,6 +59,10 @@ from vcs_core._readiness_admission import (
     recovery_targets_for_scope_refs,
     require_recovery_targets_allowed,
     workspace_authority_recovery_targets,
+)
+from vcs_core._scope_parent_snapshot import (
+    _assert_parent_tree_manifest_clean,
+    _capture_parent_tree_manifest_for_fork,
 )
 from vcs_core._sibling_group_blockers import (
     list_sibling_group_blockers as _list_sibling_group_blockers,
@@ -867,7 +870,9 @@ def _snapshot_discard_effects_locked(owner: VcsCore, scope: ScopeInfo, parent: S
         _mark_prepared_substrate(owner, substrate_name)
 
 
-def _snapshot_seal_effects_locked(owner: VcsCore, scope: ScopeInfo, parent: ScopeInfo) -> None:
+def _snapshot_seal_effects_locked(
+    owner: VcsCore, scope: ScopeInfo, parent: ScopeInfo, seal_origin: tuple[str, str] | None = None,
+) -> None:
     for substrate in owner._lifecycle_substrates:
         if not isinstance(substrate, ContainmentSubstrate):
             continue
@@ -881,7 +886,13 @@ def _snapshot_seal_effects_locked(owner: VcsCore, scope: ScopeInfo, parent: Scop
                 scope=scope,
                 operation_kind=f"{substrate.name}.seal_snapshot",
                 operation_label=f"{substrate.name}-seal-snapshot",
+                operation_metadata=(
+                    {"seal_owner": seal_origin[0], "execution_id": seal_origin[1], "seal_parent": parent.ref,
+                     "seal_creation": scope.creation_oid}
+                    if seal_origin is not None and substrate.name == "filesystem" else None
+                ),
                 workspace_driver_command="overlay-merge" if substrate.name == "filesystem" else None,
+                workspace_effect_overlay=substrate.name == "filesystem",
             )
 
 
@@ -1120,68 +1131,6 @@ def _assert_can_fork_from_registry(
                 f"Cannot create scope {child_name!r} from {parent.name!r}: parent already has live child "
                 f"scope {entry.name!r}. Merge or discard {entry.name!r} before creating another child."
             )
-
-
-def _capture_parent_tree_manifest_for_fork(
-    owner: VcsCore,
-    *,
-    scope: ScopeInfo,
-    parent: ScopeInfo,
-    isolated: bool,
-) -> tuple[str, str] | None:
-    from vcs_core._vcscore_runtime import _nested_operations_enabled
-
-    if not isolated or not _nested_operations_enabled():
-        return None
-    filesystem = owner._filesystem_overlay_substrate()
-    if filesystem is None:
-        return None
-    parent_layer = owner._overlay_base_scope_name(parent)
-    parent_root = filesystem.overlay_mount_path(parent_layer)
-    if parent_root is None:
-        return None
-    if not parent_root.is_dir():
-        return None
-    manifest = capture_parent_tree_manifest(parent_root, layer_name=parent_layer)
-    if _is_root_only_unverifiable_manifest(manifest):
-        return None
-    key = (scope.ref, scope.instance_id)
-    owner._parent_tree_manifests[key] = manifest
-    return key
-
-
-def _is_root_only_unverifiable_manifest(manifest: Any) -> bool:
-    if len(manifest.entries) != 1:
-        return False
-    entry = next(iter(manifest.entries.values()))
-    return entry.kind == "unverifiable" and entry.path in {"", "."}
-
-
-def _assert_parent_tree_manifest_clean(owner: VcsCore, scope: ScopeInfo) -> None:
-    from vcs_core._vcscore_runtime import _nested_operations_enabled
-
-    if not _nested_operations_enabled():
-        return
-    manifest = owner._parent_tree_manifests.get((scope.ref, scope.instance_id))
-    if manifest is None:
-        return
-    filesystem = owner._filesystem_overlay_substrate()
-    if filesystem is None:
-        return
-    parent_root = filesystem.overlay_mount_path(manifest.layer_name)
-    if parent_root is None:
-        return
-    divergences = diff_parent_tree_manifest(manifest, parent_root)
-    if not divergences:
-        return
-    sample = ", ".join(f"{divergence.path or '.'} ({divergence.reason})" for divergence in divergences[:5])
-    remainder = len(divergences) - min(len(divergences), 5)
-    suffix = f", and {remainder} more" if remainder > 0 else ""
-    raise ParentWorkingTreeDivergedError(
-        f"Parent working tree changed after scope {scope.name!r} was forked: {sample}{suffix}. "
-        f"Record the parent's changes through vcs-core and fork fresh, or discard child scope {scope.name!r}; "
-        "discard archives the child scope, it does not delete recorded parent history."
-    )
 
 
 def fork(
@@ -1666,6 +1615,7 @@ def _select_authority_workspace_state_for_allowed_merge(
         driver_command="overlay-merge",
         message=f"skeleton authority workspace overlay merge: {authority_operation_id}",
         effects=effects,
+        workspace_effect_overlay=True,
     )
 
 
@@ -1850,11 +1800,22 @@ def recover_authority_settlements(owner: VcsCore) -> tuple[str, ...]:
             workspace_pending.operation_id
             for workspace_pending in _owned_workspace_publication_pending_records(owner, pending_records)
         }
+        from vcs_core._retained_output_selection import retained_selection_authority_recovery_targets
+
+        retained_selection_journal_targets = tuple(
+            target
+            for pending in pending_records
+            if pending.transaction_kind == "retained_output_selection"
+            for target in retained_selection_authority_recovery_targets(
+                owner, pending, parent=_pending_parent_scope(owner, pending)
+            )
+        )
         require_recovery_targets_allowed(
             owner,
             attempted="recover authority settlements",
             targets=(
                 *authority_settlement_recovery_targets(owner),
+                *retained_selection_journal_targets,
                 *workspace_authority_recovery_targets(
                     owner,
                     operation_ids=owned_workspace_publication_operation_ids,
@@ -2046,6 +2007,10 @@ def _recover_one_retained_output_authority_settlement(
     owner: VcsCore,
     pending: PendingAuthoritySettlement,
 ) -> PendingAuthoritySettlement:
+    if pending.transaction_kind == "retained_output_selection":
+        from vcs_core._retained_output_selection import recover_retained_selection_authority
+
+        return recover_retained_selection_authority(owner, pending, parent=_pending_parent_scope(owner, pending))
     positive, negative, adopted_reason, discarded_reason = _RETAINED_AUTHORITY_RECOVERY_VOCAB[pending.transaction_kind]
     if pending.phase in {"adopted", "discarded"}:
         return pending
@@ -2080,42 +2045,6 @@ def _recover_one_retained_output_authority_settlement(
             reason_code=discarded_reason,
         )
     return recovered
-
-
-def _pending_scope(owner: VcsCore, pending: PendingAuthoritySettlement) -> ScopeInfo:
-    return _scope_from_pending(
-        owner,
-        name=pending.scope_name,
-        ref=pending.scope_ref,
-        instance_id=pending.scope_instance_id,
-        world_id=pending.scope_world_id,
-    )
-
-
-def _pending_parent_scope(owner: VcsCore, pending: PendingAuthoritySettlement) -> ScopeInfo:
-    return _scope_from_pending(
-        owner,
-        name=pending.parent_scope_name,
-        ref=pending.parent_scope_ref,
-        instance_id=pending.parent_scope_instance_id,
-        world_id=pending.parent_scope_world_id,
-    )
-
-
-def _scope_from_pending(
-    owner: VcsCore,
-    *,
-    name: str,
-    ref: str,
-    instance_id: str,
-    world_id: str | None,
-) -> ScopeInfo:
-    if owner._ground is not None and name == owner._ground.name and ref == owner._ground.ref:
-        return owner._ground
-    active = owner._active_scopes.get(name)
-    if active is not None and active.ref == ref and active.instance_id == instance_id:
-        return active
-    return ScopeInfo(name=name, ref=ref, instance_id=instance_id, creation_oid="", world_id=world_id)
 
 
 def _authority_safe_discard_locked(owner: VcsCore, scope: ScopeInfo, parent: ScopeInfo) -> str:
@@ -2181,7 +2110,9 @@ def discard(owner: VcsCore, scope: ScopeInfo) -> str:
     return scope_name
 
 
-def seal(owner: VcsCore, scope: ScopeInfo, *, output_binding: str | None = None) -> SealResult:
+def seal(
+    owner: VcsCore, scope: ScopeInfo, *, output_binding: str | None = None, seal_origin: tuple[str, str] | None = None,
+) -> SealResult:
     with owner._lock:
         _admission(owner).require_lifecycle_mutation_allowed("seal")
         owner._validate_scope(scope)
@@ -2189,7 +2120,7 @@ def seal(owner: VcsCore, scope: ScopeInfo, *, output_binding: str | None = None)
         parent = owner._scope_parents[scope.name]
         if owner._scope_registry_mismatches:
             raise InvalidRepositoryStateError("Cannot seal scope while scope-registry mismatches are present.")
-        _snapshot_seal_effects_locked(owner, scope, parent)
+        _snapshot_seal_effects_locked(owner, scope, parent, seal_origin)
         prepared = owner._seal.prepare_seal_handoff(scope=scope, parent=parent, output_binding=output_binding)
         _begin_lifecycle_run(owner, operation="seal", phase="seal_handoff", scope=scope, parent=parent)
         return _complete_seal_locked(owner, scope, parent, prepared=prepared, output_binding=output_binding)
@@ -2231,6 +2162,7 @@ def archive_orphaned_scopes(owner: VcsCore, *, exclude_refs: Collection[str] = (
         remaining_refs: list[str] = []
         for ref in owner._orphaned_refs:
             if ref in excluded:
+                remaining_refs.append(ref)
                 continue
             scope_operations = [operation for operation in owner._orphaned_operations if operation.scope_ref == ref]
             if scope_operations:

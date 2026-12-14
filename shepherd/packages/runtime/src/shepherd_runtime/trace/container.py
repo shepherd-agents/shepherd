@@ -75,6 +75,7 @@ class Trace:
         Raises:
             LookupError: if no record matches.
         """
+        record: KernelRecord | SurfaceRecord
         for record in self.kernel:
             if getattr(record, "ref", None) == ref:
                 return record

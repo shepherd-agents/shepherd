@@ -642,8 +642,9 @@ class TestValidateSessionResumable:
         result = _validate_session_resumable(None, "/some/path")
         assert result is None
 
-    def test_existing_transcript_returns_session_id(self, temp_dir):
+    def test_existing_transcript_returns_session_id(self, temp_dir, monkeypatch):
         """Returns session_id if transcript exists."""
+        monkeypatch.setattr(Path, "home", lambda: temp_dir / "home")
         # Create the transcript file at expected location
         # Note: Must use resolve() because compute_transcript_path does the same
         # (on macOS, /var resolves to /private/var)

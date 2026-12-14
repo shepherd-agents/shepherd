@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import pygit2
@@ -11,6 +11,7 @@ import pygit2
 from vcs_core._errors import InvalidRepositoryStateError
 from vcs_core._payload_authority import validate_payload_descriptor_claim
 from vcs_core._pygit2_helpers import require_blob, require_commit
+from vcs_core._revision_content import _RevisionContentBuild, _RevisionContentSnapshot
 from vcs_core._substrate_driver import (
     ActiveSurface,
     CapabilitySet,
@@ -28,7 +29,7 @@ from vcs_core._substrate_driver import (
     validate_driver_ingress,
     validate_driver_ingress_result,
 )
-from vcs_core._transition_kernel import PreparedCandidateDraft
+from vcs_core._transition_kernel import PreparedCandidateDraft, _json_driver_ingress_result
 from vcs_core._transition_kernel_records import (
     CandidateCommitRecord,
     CandidateOutcomeRecord,
@@ -59,7 +60,9 @@ from vcs_core._world_types import (
     CandidateRevision,
     SubstrateHead,
     WorldRefPayload,
+    canonical_bytes,
     canonical_digest,
+    load_canonical_json,
 )
 
 if TYPE_CHECKING:
@@ -419,7 +422,11 @@ class WorldTransitionCoordinator:
             raise InvalidRepositoryStateError("driver retention hints are not supported by Phase 1 lowering")
         if result.selection_requirements:
             raise InvalidRepositoryStateError("driver selection requirements are not supported by Phase 1 lowering")
-        transition_draft = result.transitions[0]
+        # Detach driver-owned dictionaries before the first content-tree write.
+        # The snapshot is data only: downstream validation still runs in full.
+        transition_draft = replace(
+            result.transitions[0], payload=load_canonical_json(canonical_bytes(result.transitions[0].payload))
+        )
         parent_heads = tuple(str(parent) for parent in parents)
         if transition_draft.base_heads != parent_heads:
             raise InvalidRepositoryStateError("driver transition base_heads disagree with requested parents")
@@ -429,8 +436,15 @@ class WorldTransitionCoordinator:
             raise InvalidRepositoryStateError("driver Phase 1 transition requires at least one observation")
         observations_by_id = {observation.observation_id: observation for observation in result.observations}
         payload_digest = canonical_digest(transition_draft.payload)
+        content = (
+            store._construct_revision_content(
+                _RevisionContentSnapshot.capture(transition_draft.content), parents=parents
+            )
+            if transition_draft.content is not None
+            else None
+        )
         content_digest, plan_entries = store.plan_revision_content(
-            transition_draft.content,
+            content,
             payload_digest=payload_digest,
             parents=parents,
         )
@@ -492,9 +506,9 @@ class WorldTransitionCoordinator:
             payload=transition_draft.payload,
             parents=parents,
             cited_evidence_refs=cited_evidence_refs,
-            content=transition_draft.content,
+            content=content,
         )
-        self._validate_prepared_candidate_draft(
+        return self._admit_prepared_candidate_draft(
             prepared,
             store=store,
             operation_id=operation_id,
@@ -503,7 +517,6 @@ class WorldTransitionCoordinator:
             semantic_op=transition_draft.semantic_op,
             relationship_requirements=relationship_requirements,
         )
-        return prepared
 
     def _resolve_transition_citations(
         self,
@@ -1279,7 +1292,17 @@ class WorldTransitionCoordinator:
             semantic_op=semantic_op,
             relationship_requirements=relationship_requirements,
         )
-        self._validate_prepared_candidate_draft(
+        content = (
+            prepared.content.draft()
+            if isinstance(prepared.content, (_RevisionContentSnapshot, _RevisionContentBuild))
+            else prepared.content
+        )
+        prepared = replace(
+            prepared,
+            payload=load_canonical_json(canonical_bytes(prepared.payload)),
+            content=_RevisionContentSnapshot.capture(content) if content is not None else None,
+        )
+        return self._admit_prepared_candidate_draft(
             prepared,
             store=store,
             operation_id=operation_id,
@@ -1288,7 +1311,6 @@ class WorldTransitionCoordinator:
             semantic_op=semantic_op,
             relationship_requirements=relationship_requirements,
         )
-        return prepared
 
     def _persist_preparation(
         self,
@@ -1315,7 +1337,7 @@ class WorldTransitionCoordinator:
             relationship_requirements=relationship_requirements,
         )
 
-    def _validate_prepared_candidate_draft(
+    def _admit_prepared_candidate_draft(
         self,
         prepared: PreparedCandidateDraft,
         *,
@@ -1325,7 +1347,7 @@ class WorldTransitionCoordinator:
         ingress_kind: str,
         semantic_op: str,
         relationship_requirements: tuple[RelationshipRequirement, ...],
-    ) -> None:
+    ) -> PreparedCandidateDraft:
         transition = prepared.transition
         plan = prepared.plan
         payload_digest = canonical_digest(prepared.payload)
@@ -1340,6 +1362,10 @@ class WorldTransitionCoordinator:
             raise InvalidRepositoryStateError("prepared candidate draft substrate kind disagrees with store identity")
         if transition.ingress_kind != ingress_kind or transition.semantic_op != semantic_op:
             raise InvalidRepositoryStateError("prepared candidate draft ingress disagrees with request")
+        if isinstance(prepared.content, _RevisionContentSnapshot):
+            prepared = replace(
+                prepared, content=store._construct_revision_content(prepared.content, parents=prepared.parents)
+            )
         expected_content_digest, _entries = store.plan_revision_content(
             prepared.content,
             payload_digest=payload_digest,
@@ -1401,6 +1427,7 @@ class WorldTransitionCoordinator:
                 raise InvalidRepositoryStateError(
                     "prepared candidate draft cited evidence substrate kind disagrees with store"
                 )
+        return prepared
 
     def _validated_payload_descriptor(self, prepared: PreparedCandidateDraft) -> ValidatedPayloadDescriptor:
         return validate_payload_descriptor_claim(prepared.payload_descriptor_claim, payload=prepared.payload)
@@ -1656,45 +1683,6 @@ def _check_active_surface_post_dispatch(
                 reason="transition semantic_op denied by active surface",
                 offending=op,
             )
-
-
-def _json_driver_ingress_result(
-    *,
-    store: SubstrateStore,
-    binding: str,
-    payload: dict[str, Any],
-    parents: tuple[str | pygit2.Oid, ...],
-    ingress_kind: str,
-    semantic_op: str,
-    driver_id: str,
-    relationship_requirements: tuple[RelationshipRequirement, ...],
-) -> DriverIngressResult:
-    parent_heads = tuple(str(parent) for parent in parents)
-    payload_digest = canonical_digest(payload)
-    observation = ObservationDraft(
-        observation_id="payload",
-        evidence_kind=f"{ingress_kind}:{semantic_op}",
-        stable_observation={
-            "binding": binding,
-            "store_id": store.identity.store_id,
-            "resource_id": store.identity.resource_id,
-            "substrate_kind": store.identity.kind,
-            "semantic_op": semantic_op,
-            "parent_heads": list(parent_heads),
-            "payload_digest": payload_digest,
-        },
-        mechanism=driver_id,
-    )
-    transition = TransitionDraft(
-        transition_id="primary",
-        semantic_op=semantic_op,
-        payload=payload,
-        observation_ids=(observation.observation_id,),
-        base_heads=parent_heads,
-        payload_descriptor_claim=PayloadDescriptorClaim.for_json_payload(payload),
-        relationship_requirements=relationship_requirements,
-    )
-    return DriverIngressResult(observations=(observation,), transitions=(transition,))
 
 
 def _evidence_record_from_observation(

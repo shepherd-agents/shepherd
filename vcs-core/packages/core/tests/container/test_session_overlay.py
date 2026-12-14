@@ -144,7 +144,8 @@ class TestOverlaySession:
 
             assert experiment_path != ground_path
             assert "experiment" in experiment_path
-            assert "ground" in ground_path
+            assert resp["result"]["current_scope"] == "ground"
+            assert Path(ground_path).resolve() == session_workspace.resolve()
 
             resp = send_request(info.socket_path, "switch", {"name": "experiment"})
             assert resp["ok"], resp.get("error")

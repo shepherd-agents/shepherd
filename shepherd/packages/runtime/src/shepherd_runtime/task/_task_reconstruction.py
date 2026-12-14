@@ -12,6 +12,7 @@ from shepherd_runtime.task.source_validation import SourceValidationError, valid
 from ._source_state import reconstruction_source
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
     from types import ModuleType
 
 try:
@@ -125,7 +126,9 @@ def secure_reconstruct_task_class(
     class PydanticSafeNodeTransformer(RestrictingNodeTransformer):  # type: ignore[misc]
         """Extended transformer that supports Pydantic's annotated assignments."""
 
-        def check_name(self, node, name, allow_magic_methods=False):  # type: ignore[no-untyped-def]  # noqa: ANN202
+        def check_name(  # type: ignore[no-untyped-def]  # noqa: ANN202
+            self, node: ast.AST, name: str | None, allow_magic_methods: bool = False
+        ):
             if name is None:
                 return
             if name in SECURE_FORBIDDEN_NAMES:
@@ -137,7 +140,7 @@ def secure_reconstruct_task_class(
             if name.startswith("__") and name.endswith("__") and name not in SECURE_ALLOWED_DUNDERS:
                 self.error(node, f'"{name}" is not in the allowed dunder methods.')
 
-        def visit_Attribute(self, node):  # type: ignore[no-untyped-def]  # noqa: ANN202
+        def visit_Attribute(self, node: ast.Attribute):  # type: ignore[no-untyped-def]  # noqa: ANN202
             if node.attr.endswith("__roles__"):
                 self.error(node, f'"{node.attr}" is invalid (ends with __roles__).')
 
@@ -166,31 +169,31 @@ def secure_reconstruct_task_class(
 
             raise NotImplementedError(f"Unknown ctx type: {type(node.ctx)}")
 
-        def visit_AnnAssign(self, node):  # type: ignore[no-untyped-def]  # noqa: ANN202
+        def visit_AnnAssign(self, node: ast.AnnAssign):  # type: ignore[no-untyped-def]  # noqa: ANN202
             return self.node_contents_visit(node)
 
-        def visit_TypeAlias(self, node):  # type: ignore[no-untyped-def]  # noqa: ANN202
+        def visit_TypeAlias(self, node: ast.AST):  # type: ignore[no-untyped-def]  # noqa: ANN202
             return self.node_contents_visit(node)
 
-        def visit_TypeVar(self, node):  # type: ignore[no-untyped-def]  # noqa: ANN202
+        def visit_TypeVar(self, node: ast.AST):  # type: ignore[no-untyped-def]  # noqa: ANN202
             return self.node_contents_visit(node)
 
-        def visit_TypeVarTuple(self, node):  # type: ignore[no-untyped-def]  # noqa: ANN202
+        def visit_TypeVarTuple(self, node: ast.AST):  # type: ignore[no-untyped-def]  # noqa: ANN202
             return self.node_contents_visit(node)
 
-        def visit_ParamSpec(self, node):  # type: ignore[no-untyped-def]  # noqa: ANN202
+        def visit_ParamSpec(self, node: ast.AST):  # type: ignore[no-untyped-def]  # noqa: ANN202
             return self.node_contents_visit(node)
 
-        def visit_AsyncFunctionDef(self, node):  # type: ignore[no-untyped-def]  # noqa: ANN202
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef):  # type: ignore[no-untyped-def]  # noqa: ANN202
             return self.node_contents_visit(node)
 
-        def visit_AsyncFor(self, node):  # type: ignore[no-untyped-def]  # noqa: ANN202
+        def visit_AsyncFor(self, node: ast.AsyncFor):  # type: ignore[no-untyped-def]  # noqa: ANN202
             return self.node_contents_visit(node)
 
-        def visit_AsyncWith(self, node):  # type: ignore[no-untyped-def]  # noqa: ANN202
+        def visit_AsyncWith(self, node: ast.AsyncWith):  # type: ignore[no-untyped-def]  # noqa: ANN202
             return self.node_contents_visit(node)
 
-        def visit_Await(self, node):  # type: ignore[no-untyped-def]  # noqa: ANN202
+        def visit_Await(self, node: ast.Await):  # type: ignore[no-untyped-def]  # noqa: ANN202
             return self.node_contents_visit(node)
 
     byte_code = compile_restricted_exec(
@@ -205,7 +208,7 @@ def secure_reconstruct_task_class(
 
     from shepherd_runtime.task.authoring import Artifact, Context, Input, Output, task
 
-    safe_builtins = {
+    safe_builtins: dict[str, object] = {
         "True": True,
         "False": False,
         "None": None,
@@ -254,8 +257,14 @@ def secure_reconstruct_task_class(
 
     effective_allowed_modules = SECURE_ALLOWED_MODULES | allowed_imports
 
-    def restricted_import(name, globals=None, locals=None, fromlist=(), level=0) -> ModuleType:  # type: ignore[no-untyped-def]
-        root_module = name.split(".")[0]
+    def restricted_import(
+        name: str,
+        globals: dict[str, Any] | None = None,
+        locals: Mapping[str, Any] | None = None,
+        fromlist: Sequence[str] = (),
+        level: int = 0,
+    ) -> ModuleType:
+        root_module = name.split(".", 1)[0]
         if root_module in effective_allowed_modules or name in effective_allowed_modules:
             return __import__(name, globals, locals, fromlist, level)
         raise ImportError(f"Import of '{name}' is not allowed in restricted mode")

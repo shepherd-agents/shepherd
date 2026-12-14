@@ -192,7 +192,7 @@ class WorkspaceRef(BaseModel, Bindable):
 
     @field_validator("path", mode="before")
     @classmethod
-    def _coerce_path(cls, v: Any) -> str:
+    def _coerce_path(cls, v: Any) -> object:
         """Coerce Path objects to str for ergonomic API.
 
         This allows users to write:
@@ -223,7 +223,7 @@ class WorkspaceRef(BaseModel, Bindable):
 
     # --- Computed Fields ---
 
-    @computed_field
+    @computed_field  # type: ignore[prop-decorator]
     @property
     def content_hash(self) -> str:
         """Content-addressable identity for caching.
@@ -251,7 +251,7 @@ class WorkspaceRef(BaseModel, Bindable):
                 patch_hashes.append(hashlib.sha256(patch.patch.encode("utf-8")).hexdigest())
             # Skip empty patches
 
-        # Combine: base_commit | patch1_hash | patch2_hash | ...
+        # Hash the base commit and each nonempty patch hash in order, separated by '|'.
         # base_commit is guaranteed to be a 40-char SHA (validated above)
         components = [self.base_commit, *patch_hashes]
 

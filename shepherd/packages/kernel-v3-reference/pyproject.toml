@@ -20,6 +20,14 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/shepherd_kernel_v3_reference"]
 
+[tool.mypy]
+# Configuration for `make typecheck`, which checks only the modules that the selected closure imports
+# (the Makefile's TYPING_SURFACE), not the wider reference interpreter.
+strict = true
+# `src/` is the only package base, the source mapping the other package configurations use.
+explicit_package_bases = true
+mypy_path = "$MYPY_CONFIG_FILE_DIR/src"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]

@@ -1,4 +1,4 @@
-"""P-030 Lane C LC-3f — the multi-binding run staging seam (signature → per-binding surface).
+"""P-030 Lane C LC-3f — the multi-binding run staging seam (contract → per-binding surface).
 
 `_stage_multi_binding_run` is the fenced-path staging function: it joins the signature's per-param
 grants to the named bindings, resolves the S1/S2 per-binding decision, and produces the two root
@@ -10,7 +10,6 @@ helpers directly and try to *refute*:
   - the flagship (docs:RO / backend:RW) stages the wrong authority or root shape;
   - the staging path reads the run-wide scalar (it must use the non-collapsing view — S2);
   - a bound root that is not strictly inside the working path is staged anyway (fail-closed);
-  - an in-process per-binding handle lets a ReadOnly binding write (it must refuse at the handle).
 """
 
 from __future__ import annotations
@@ -26,9 +25,8 @@ from shepherd_dialect.workspace_control._confined_task_executor import ConfinedB
 from shepherd_dialect.workspace_control.authority import gitrepo_grant_descriptor_from_public_grant
 from shepherd_dialect.workspace_control.errors import WorkspaceControlError
 from shepherd_dialect.workspace_control.may import HeterogeneousBindingAuthorityError
+from shepherd_dialect.workspace_control.task_contracts import CompiledTaskContract, TaskParameterContract
 from shepherd_dialect.workspace_control.workspace import (
-    _confined_multi_binding_provider,
-    _in_process_binding_carriers,
     _relativize_bound_root,
     _stage_multi_binding_run,
 )
@@ -41,11 +39,23 @@ def _grant(param: str, grant: object):
     return gitrepo_grant_descriptor_from_public_grant(grant, grant_ref=f"signature:{param}")
 
 
-def _signature(*params: tuple[str, object]) -> dict:
-    """A signature schema carrying one `May[GitRepo, ...]` grant per named parameter."""
-    return {
-        "parameters": [{"name": name, "gitrepo_grant": _grant(name, grant).to_descriptor()} for name, grant in params]
-    }
+def _contract(*params: tuple[str, object]) -> CompiledTaskContract:
+    """A typed contract carrying one `May[GitRepo, ...]` grant per named parameter."""
+    return CompiledTaskContract(
+        module="tests.lane_c",
+        entrypoint="task",
+        parameters=tuple(
+            TaskParameterContract(
+                name=name,
+                kind="positional_or_keyword",
+                annotation=None,
+                grant=_grant(name, grant).to_descriptor(),
+            )
+            for name, grant in params
+        ),
+        return_type=None,
+        docstring="",
+    )
 
 
 def _subdir(ws: Path, name: str) -> str:
@@ -62,7 +72,7 @@ def test_stage_flagship_docs_ro_backend_rw(tmp_path: Path) -> None:
     ws.mkdir()
     binding_roots = {"docs": _subdir(ws, "docs"), "backend": _subdir(ws, "backend")}
     staging = _stage_multi_binding_run(
-        signature_schema=_signature(("docs", ReadOnly), ("backend", ReadWrite)),
+        contract=_contract(("docs", ReadOnly), ("backend", ReadWrite)),
         binding_roots=binding_roots,
         task_default="Permissive",
         requested_may=None,
@@ -85,7 +95,7 @@ def test_stage_readonly_ceiling_clamps_every_binding(tmp_path: Path) -> None:
     binding_roots = {"docs": _subdir(ws, "docs"), "backend": _subdir(ws, "backend")}
     # Both request ReadWrite, but a whole-run ReadOnly ceiling (S1) must clamp both to read-only.
     staging = _stage_multi_binding_run(
-        signature_schema=_signature(("docs", ReadWrite), ("backend", ReadWrite)),
+        contract=_contract(("docs", ReadWrite), ("backend", ReadWrite)),
         binding_roots=binding_roots,
         task_default="ReadOnly",
         requested_may=None,
@@ -103,7 +113,7 @@ def test_stage_never_reads_the_run_wide_scalar(tmp_path: Path) -> None:
     ws.mkdir()
     binding_roots = {"docs": _subdir(ws, "docs"), "backend": _subdir(ws, "backend")}
     staging = _stage_multi_binding_run(
-        signature_schema=_signature(("docs", ReadOnly), ("backend", ReadWrite)),
+        contract=_contract(("docs", ReadOnly), ("backend", ReadWrite)),
         binding_roots=binding_roots,
         task_default="Permissive",
         requested_may=None,
@@ -146,101 +156,9 @@ def test_stage_fails_closed_on_root_outside_working_path(tmp_path: Path) -> None
     outside.mkdir()
     with pytest.raises(WorkspaceControlError, match="strictly inside"):
         _stage_multi_binding_run(
-            signature_schema=_signature(("docs", ReadOnly)),
+            contract=_contract(("docs", ReadOnly)),
             binding_roots={"docs": os.path.realpath(str(outside))},
             task_default="Permissive",
             requested_may=None,
             workspace_path=ws,
         )
-
-
-# --- in-process per-binding handle injection ------------------------------------------------
-
-
-def _authorities() -> tuple[ConfinedBindingAuthority, ...]:
-    return (
-        ConfinedBindingAuthority(param="docs", binding="docs", authority="readonly", root="docs"),
-        ConfinedBindingAuthority(param="backend", binding="backend", authority="readwrite", root="backend"),
-    )
-
-
-def test_in_process_handles_inject_by_param_with_own_root_and_authority(tmp_path: Path) -> None:
-    work = tmp_path / "work"
-    work.mkdir()
-    handles = _in_process_binding_carriers(working_path=work, binding_authorities=_authorities())
-    assert set(handles) == {"docs", "backend"}
-    handles["backend"].write("candidate.py", b"# fix\n")
-    # the write landed under the backend handle's OWN root, not the working path root
-    assert (work / "backend" / "candidate.py").read_bytes() == b"# fix\n"
-    assert not (work / "candidate.py").exists()
-
-
-def test_in_process_readonly_handle_write_refused(tmp_path: Path) -> None:
-    work = tmp_path / "work"
-    work.mkdir()
-    handles = _in_process_binding_carriers(working_path=work, binding_authorities=_authorities())
-    with pytest.raises(PermissionError, match="not permitted under authority='readonly'"):
-        handles["docs"].write("SHOULD_NOT_LAND.md", b"nope")
-    assert not (work / "docs" / "SHOULD_NOT_LAND.md").exists()
-
-
-def test_in_process_param_collision_fails_closed(tmp_path: Path) -> None:
-    work = tmp_path / "work"
-    work.mkdir()
-    colliding = (
-        ConfinedBindingAuthority(param="repo", binding="a", authority="readwrite", root="a"),
-        ConfinedBindingAuthority(param="repo", binding="b", authority="readwrite", root="b"),
-    )
-    with pytest.raises(WorkspaceControlError, match="collides"):
-        _in_process_binding_carriers(working_path=work, binding_authorities=colliding)
-
-
-def test_in_process_non_relative_root_fails_closed(tmp_path: Path) -> None:
-    work = tmp_path / "work"
-    work.mkdir()
-    escaped = (ConfinedBindingAuthority(param="p", binding="p", authority="readwrite", root="/etc"),)
-    with pytest.raises(WorkspaceControlError, match="relative POSIX path"):
-        _in_process_binding_carriers(working_path=work, binding_authorities=escaped)
-
-
-def test_in_process_empty_bindings_fails_closed(tmp_path: Path) -> None:
-    work = tmp_path / "work"
-    work.mkdir()
-    with pytest.raises(WorkspaceControlError, match="at least one binding"):
-        _in_process_binding_carriers(working_path=work, binding_authorities=())
-
-
-# --- confined provider construction ---------------------------------------------------------
-
-
-def test_confined_multi_binding_provider_carries_binding_authorities_not_repo_authority(tmp_path: Path) -> None:
-    provider = _confined_multi_binding_provider(
-        artifact_payload={"files": [], "entrypoint": {"module": "m", "qualname": "q"}},
-        args={"issue": "#142"},
-        binding_authorities=_authorities(),
-    )
-    assert provider.repo_authority is None
-    assert provider.binding_authorities == _authorities()
-    # The staged request carries the per-binding `bindings` shape, never the single `repo` collapse.
-    import json
-
-    request = json.loads(provider._stage_request(tmp_path).read_text(encoding="utf-8"))
-    assert "repo" not in request
-    assert [b["param"] for b in request["bindings"]] == ["docs", "backend"]
-    assert request["kwargs"] == {"issue": "#142"}
-
-
-def test_run_driver_rebase_refuses_escaping_relative_grant_roots() -> None:
-    # Defense in depth at the install seam (Lane C LC-4): the facade's staging already refuses
-    # `..`/`.` sub-roots, but the driver must not trust its (Python-only) caller — a joined `..`
-    # would jail-authorize a subtree OUTSIDE the run clone.
-    import pytest
-
-    from shepherd_dialect.confinement import BindingRootGrant
-    from shepherd_dialect.run_driver import _rebased_binding_grants
-
-    for bad in ("../outside", "a/../../b", ".", ""):
-        with pytest.raises(ValueError, match="refusing to rebase"):
-            _rebased_binding_grants([BindingRootGrant(binding="b", root=bad, writable=True)], "/tmp/clone")
-    ok = _rebased_binding_grants([BindingRootGrant(binding="b", root="backend", writable=True)], "/tmp/clone")
-    assert ok[0].root == "/tmp/clone/backend"

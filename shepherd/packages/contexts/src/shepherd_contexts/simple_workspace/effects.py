@@ -8,9 +8,9 @@ This module defines effects specific to SimpleWorkspace:
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
-from pydantic import computed_field
+from pydantic import ConfigDict, computed_field
 from shepherd_core.effects import Effect
 
 if TYPE_CHECKING:
@@ -26,7 +26,7 @@ class SimpleWorkspaceChangesetCaptured(Effect):
     Analogous to WorkspacePatchCaptured but for non-git workspaces.
     """
 
-    model_config: ClassVar[dict[str, bool]] = {"arbitrary_types_allowed": True}
+    model_config: ClassVar[ConfigDict] = {"arbitrary_types_allowed": True}
 
     effect_type: Literal["simple_workspace_changeset_captured"] = "simple_workspace_changeset_captured"
 
@@ -37,7 +37,7 @@ class SimpleWorkspaceChangesetCaptured(Effect):
     def files_changed(self) -> tuple[str, ...]:
         """Files affected by this changeset."""
         if self.changeset:
-            return self.changeset.files_changed
+            return cast("tuple[str, ...]", self.changeset.files_changed)
         return ()
 
     @computed_field  # type: ignore[prop-decorator]
@@ -45,7 +45,7 @@ class SimpleWorkspaceChangesetCaptured(Effect):
     def total_size_bytes(self) -> int:
         """Total encoded size of changeset."""
         if self.changeset:
-            return self.changeset.total_size_bytes
+            return cast("int", self.changeset.total_size_bytes)
         return 0
 
     @computed_field  # type: ignore[prop-decorator]
@@ -62,7 +62,7 @@ class SimpleWorkspaceInitialized(Effect):
     Contains the initial state for reconstruction.
     """
 
-    model_config: ClassVar[dict[str, bool]] = {"arbitrary_types_allowed": True}
+    model_config: ClassVar[ConfigDict] = {"arbitrary_types_allowed": True}
 
     effect_type: Literal["simple_workspace_initialized"] = "simple_workspace_initialized"
 

@@ -1582,8 +1582,11 @@ def test_session_exec_managed_disconnect_after_child_exit_records_child_outcome(
             mount_path=tmp_path,
         )
 
+        drained: list[bool] = []
+
         def fake_drain_remaining_streams(*args: object, **kwargs: object) -> object:
             del args, kwargs
+            drained.append(True)
             if False:
                 yield None
             return False
@@ -1600,7 +1603,17 @@ def test_session_exec_managed_disconnect_after_child_exit_records_child_outcome(
                 daemon._handle_managed_exec_connection(
                     server,
                     {
-                        "argv": [sys.executable, "-c", "import time; time.sleep(0.05); raise SystemExit(7)"],
+                        # A grandchild in the same process group holds stdout and stderr open, so
+                        # the streams outlive the child until the daemon terminates the group. Without
+                        # it, Linux can deliver both EOFs before waitpid reports the exit, and the
+                        # daemon then sees fully drained streams and never reaches the disconnect.
+                        "argv": [
+                            sys.executable,
+                            "-c",
+                            "import subprocess, sys, time; "
+                            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+                            "time.sleep(0.05); raise SystemExit(7)",
+                        ],
                         "scope": task.name,
                         "cwd_subpath": None,
                         "capture_requested": False,
@@ -1617,6 +1630,7 @@ def test_session_exec_managed_disconnect_after_child_exit_records_child_outcome(
         thread.join(timeout=5.0)
 
         assert frames[0]["type"] == "started"
+        assert drained == [True]
         assert all(frame.get("type") != "exit" for frame in frames)
         operation_id = str(frames[0]["operation_id"])
         history = mg.resolve_operation_history(operation_id, scope=task)

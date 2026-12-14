@@ -24,7 +24,7 @@ from vcs_core._query_inventory import InventorySnapshot
 from vcs_core._workspace_authority import WorkspaceAuthorityPending, write_pending_workspace_authority
 from vcs_core.materialization import build_materializers, plan_materialization
 from vcs_core.store import GROUND_REF
-from vcs_core.testing import write_dirty_flag
+from vcs_core.testing import MaterializationRun, write_dirty_flag, write_materialization_run
 from vcs_core.types import DiffSummary, ScopeInfo, Status
 from vcs_core.vcscore import VcsCore
 
@@ -258,6 +258,7 @@ def test_vcscore_materialization_apis_block_pending_workspace_authority(mg: VcsC
 def test_materialization_coordinator_repair_recovery_advances_and_clears_flag(tmp_path: Path) -> None:
     store = _FakeMaterializationStore()
     write_dirty_flag(str(tmp_path), "crashed-session")
+    write_materialization_run(str(tmp_path), MaterializationRun("crashed-session", "empty-run", 1.0, ()))
     coordinator = MaterializationCoordinator(_coordinator_deps(tmp_path, store))
 
     coordinator.recover_dirty_push(mode="repair")
@@ -272,6 +273,7 @@ def test_recover_dirty_push_wrapper_holds_owner_lock(tmp_path: Path) -> None:
     store = _FakeMaterializationStore()
     owner = _RecoverOwner(tmp_path, store)
     write_dirty_flag(str(tmp_path), "crashed-session")
+    write_materialization_run(str(tmp_path), MaterializationRun("crashed-session", "empty-run", 1.0, ()))
 
     _vcscore_materialization.MaterializationController(owner).recover_dirty_push()  # type: ignore[arg-type]
 
@@ -313,6 +315,7 @@ def test_recover_dirty_push_wrapper_is_safe_when_lock_already_held(tmp_path: Pat
     store = _FakeMaterializationStore()
     owner = _RecoverOwner(tmp_path, store)
     write_dirty_flag(str(tmp_path), "crashed-session")
+    write_materialization_run(str(tmp_path), MaterializationRun("crashed-session", "empty-run", 1.0, ()))
 
     with owner._lock:
         _vcscore_materialization.MaterializationController(owner).recover_dirty_push()  # type: ignore[arg-type]
@@ -487,7 +490,7 @@ def test_push_refuses_physical_file_that_differs_from_materialized_baseline(work
         with vcscore._patch_manager.guard():
             (workspace / "conflict.txt").write_text("external")
 
-        with pytest.raises(RuntimeError, match=r"conflict.txt.*worktree-not-adopted"):
+        with pytest.raises(RuntimeError, match=r"conflict.txt.*differs from materialized baseline"):
             vcscore.push()
     finally:
         vcscore.deactivate()
@@ -591,7 +594,7 @@ def test_push_refuses_git_index_drift_before_side_effects(workspace: Path) -> No
         filesystem.record_changes([("pending.txt", b"pending")])
         vcscore.merge(task, vcscore.ground)
 
-        with pytest.raises(RuntimeError, match=r"tracked.txt.*git-index-dirty"):
+        with pytest.raises(RuntimeError, match=r"dirty Git index.*tracked.txt"):
             vcscore.push()
 
         assert not (workspace / "pending.txt").exists()

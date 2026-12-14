@@ -18,7 +18,7 @@ Pinned by `docs/design/proposed/260505-plans/CONTRACTS.md` D6.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 if TYPE_CHECKING:
     from shepherd_runtime.provider_boundary.payloads import ModelRequest
@@ -76,7 +76,7 @@ class InterpositionRecorder(Protocol):
     def select_provider_handler(self, declaration_ref: Ref, handler_id: str) -> Ref:
         """Mint ``HandlerSelection`` for the model.call; return its ref."""
 
-    def open_tool_call(self, parent_decl_ref: Ref, tool_name: str, payload: dict) -> Ref:
+    def open_tool_call(self, parent_decl_ref: Ref, tool_name: str, payload: dict[Any, Any]) -> Ref:
         """Mint nested ``EffectDeclaration("tool.<name>")``; return its ref."""
 
     def select_tool_handler(self, decl_ref: Ref, handler_id: str) -> Ref:
@@ -117,7 +117,7 @@ class StubRecorder:
     """
 
     def __init__(self) -> None:
-        self.calls: list[tuple] = []
+        self.calls: list[tuple[Any, ...]] = []
         self._counter = 0
         self._declarations: set[Ref] = set()
         self._selections: dict[Ref, Ref] = {}
@@ -144,7 +144,7 @@ class StubRecorder:
         self.calls.append(("select_provider_handler", declaration_ref, handler_id, ref))
         return ref
 
-    def open_tool_call(self, parent_decl_ref: Ref, tool_name: str, payload: dict) -> Ref:
+    def open_tool_call(self, parent_decl_ref: Ref, tool_name: str, payload: dict[Any, Any]) -> Ref:
         self._require_declaration(parent_decl_ref)
         ref = self._next_ref("decl")
         self._declarations.add(ref)

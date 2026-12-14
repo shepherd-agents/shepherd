@@ -11,9 +11,17 @@ from typing import TYPE_CHECKING, Any
 
 import pygit2
 
+from vcs_core._content_verdicts import check_plan_entries, record_written_plan
 from vcs_core._errors import InvalidRepositoryStateError
 from vcs_core._evidence_validation import EvidenceCitationScope, validate_preparation_evidence_refs
 from vcs_core._pygit2_helpers import require_blob, require_commit, require_tree
+from vcs_core._raw_file_content import file_path, raw_plan_digest, validate_raw_files
+from vcs_core._revision_content import (
+    _CoreRevisionContent,
+    _RevisionContentBuild,
+    _RevisionContentSnapshot,
+    _structured_content_root_changes,
+)
 from vcs_core._substrate_driver import KeyedJsonTreeDraft, RevisionContentDraft
 from vcs_core._world_refs import candidate_archive_ref, candidate_ref, world_pin_ref
 from vcs_core._world_types import (
@@ -235,7 +243,7 @@ class SubstrateStore:
         preparation: RevisionPreparationRecord,
         payload_descriptor: ValidatedPayloadDescriptor,
         payload: dict[str, Any],
-        content: RevisionContentDraft | None = None,
+        content: _CoreRevisionContent | None = None,
         candidate_id: str = "primary",
         parents: tuple[str | pygit2.Oid, ...] = (),
         message: str | None = None,
@@ -278,9 +286,18 @@ class SubstrateStore:
                 ref=ref,
             )
 
+    def _construct_revision_content(
+        self, snapshot: _RevisionContentSnapshot, *, parents: tuple[str | pygit2.Oid, ...]
+    ) -> _RevisionContentBuild:
+        parent_oids = [_coerce_oid(parent) for parent in parents]
+        descriptor = self._structured_content_descriptor(snapshot, parent_oids=parent_oids)
+        heads = tuple(str(parent) for parent in parent_oids)
+        encoded = canonical_bytes(descriptor)
+        return _RevisionContentBuild(snapshot, self, self._repo, self.identity, heads, encoded)
+
     def plan_revision_content(
         self,
-        content: RevisionContentDraft | None,
+        content: _CoreRevisionContent | None,
         *,
         payload_digest: str,
         parents: tuple[str | pygit2.Oid, ...],
@@ -289,9 +306,12 @@ class SubstrateStore:
         entries: list[dict[str, object]] = [{"path": "revision.json", "payload_digest": payload_digest}]
         if content is None:
             return payload_digest, tuple(entries)
-        if isinstance(content, KeyedJsonTreeDraft):
+        if isinstance(content, (KeyedJsonTreeDraft, _RevisionContentSnapshot, _RevisionContentBuild)):
             parent_oids = [_coerce_oid(parent) for parent in parents]
             descriptor = self._structured_content_descriptor(content, parent_oids=parent_oids)
+            content = (
+                content.draft() if isinstance(content, (_RevisionContentSnapshot, _RevisionContentBuild)) else content
+            )
             entries.append(
                 {
                     "path": STRUCTURED_CONTENT_DESCRIPTOR_PATH,
@@ -304,6 +324,15 @@ class SubstrateStore:
                         "path": f"{content.content_root}/{item.path}",
                         "payload_digest": canonical_digest(item.payload),
                         "key": item.key,
+                    }
+                )
+            for raw_item in content.raw_puts:
+                entries.append(
+                    {
+                        "path": f"{content.content_root}/{raw_item.path}",
+                        "payload_digest": raw_item.digest,
+                        "encoding": "raw",
+                        "size": len(raw_item.data),
                     }
                 )
             for path in content.deletes:
@@ -320,7 +349,7 @@ class SubstrateStore:
         preparation: RevisionPreparationRecord,
         payload_descriptor: ValidatedPayloadDescriptor,
         payload: dict[str, Any],
-        content: RevisionContentDraft | None = None,
+        content: _CoreRevisionContent | None = None,
         parents: tuple[str | pygit2.Oid, ...] = (),
         message: str | None = None,
         evidence_resolver: EvidenceResolver | None = None,
@@ -597,7 +626,7 @@ class SubstrateStore:
         expected_byte_authority = _byte_authority_for_plan(plan)
         if metadata.byte_authority != expected_byte_authority:
             raise InvalidRepositoryStateError("prepared revision metadata byte_authority disagrees with sidecar plan")
-        _validate_plan_entries(self._repo, tree, plan, payload=payload)
+        check_plan_entries(self, tree, plan, lambda: _validate_plan_entries(self._repo, tree, plan, payload=payload))
         commit_tree = require_tree(self._repo, commit.tree.id, context="prepared revision commit tree")
         has_workspace_entry = False
         for entry in commit_tree:
@@ -653,6 +682,15 @@ class SubstrateStore:
         evidence_resolver: EvidenceResolver | None = None,
     ) -> CandidateCommitRecord:
         """Build typed evidence for a prepared candidate protected by a candidate ref."""
+        return self.prepared_candidate_records(candidate, evidence_resolver=evidence_resolver)[1]
+
+    def prepared_candidate_records(
+        self,
+        candidate: CandidateRevision,
+        *,
+        evidence_resolver: EvidenceResolver | None = None,
+    ) -> tuple[PreparedCandidateProvenance, CandidateCommitRecord]:
+        """Validate bytes once and derive both provenance and exact-ref commit evidence."""
         from vcs_core._transition_kernel_records import CandidateCommitRecord
 
         provenance = self.validate_prepared_candidate(candidate.head, evidence_resolver=evidence_resolver)
@@ -665,7 +703,7 @@ class SubstrateStore:
             candidate_id=candidate.candidate_id,
             expected_head=candidate.head,
         )
-        return CandidateCommitRecord(
+        return provenance, CandidateCommitRecord(
             operation_id=candidate.operation_id,
             binding=candidate.binding,
             store_id=candidate.store_id,
@@ -700,7 +738,7 @@ class SubstrateStore:
         self,
         payload: dict[str, Any],
         *,
-        content: RevisionContentDraft | None = None,
+        content: _CoreRevisionContent | None = None,
         parents: tuple[str | pygit2.Oid, ...],
         message: str | None,
         produced_by_operation_id: str | None = None,
@@ -813,7 +851,7 @@ class SubstrateStore:
         self,
         payload: dict[str, Any],
         *,
-        content: RevisionContentDraft,
+        content: _CoreRevisionContent,
         parents: tuple[str | pygit2.Oid, ...],
         message: str | None,
         produced_by_operation_id: str | None = None,
@@ -828,14 +866,15 @@ class SubstrateStore:
             raise InvalidRepositoryStateError("structured commits must not use workspace git_tree_oid")
         parent_oids = [_coerce_oid(parent) for parent in parents]
         payload_digest = canonical_digest(payload)
-        expected_content_digest, _entries = self.plan_revision_content(
+        expected_content_digest, written_entries = self.plan_revision_content(
             content,
             payload_digest=payload_digest,
             parents=parents,
         )
         if plan.content_digest != expected_content_digest:
             raise InvalidRepositoryStateError("structured revision plan content_digest disagrees with content tree")
-        parent_tree_oid = self._structured_parent_tree(parent_oids, content)
+        draft = content.draft() if isinstance(content, (_RevisionContentSnapshot, _RevisionContentBuild)) else content
+        parent_tree_oid = self._structured_parent_tree(parent_oids, draft)
         metadata = SubstrateRevisionMetadata(
             kind=self.identity.kind,
             resource_id=self.identity.resource_id,
@@ -862,17 +901,22 @@ class SubstrateStore:
             ("meta/prepared-revision-plan.json", canonical_bytes(plan.to_json())),
             ("meta/revision-preparation.json", canonical_bytes(preparation.to_json())),
         ]
-        if isinstance(content, KeyedJsonTreeDraft):
-            descriptor = self._structured_content_descriptor(content, parent_oids=parent_oids)
-            changes.append((STRUCTURED_CONTENT_DESCRIPTOR_PATH, canonical_bytes(descriptor)))
-        changes.extend(_structured_content_changes(content))
+        descriptor = self._structured_content_descriptor(content, parent_oids=parent_oids)
+        changes.append((STRUCTURED_CONTENT_DESCRIPTOR_PATH, canonical_bytes(descriptor)))
         tree = build_tree(self._repo, parent_tree_oid, changes)
+        # Install the descriptor's exact content tree, even an empty root that reapplied changes could prune.
+        builder = self._repo.TreeBuilder(require_tree(self._repo, tree, context="structured revision metadata"))
+        content_oid = descriptor["content_tree_oid"]
+        assert isinstance(content_oid, str)
+        builder.insert(draft.content_root, pygit2.Oid(hex=content_oid), pygit2.GIT_FILEMODE_TREE)
+        tree = builder.write()
         commit_tree = require_tree(self._repo, tree, context="structured revision commit tree")
         self._validate_structured_revision_content(
             commit_tree,
             expected_content_digest=plan.content_digest,
             payload=payload,
         )
+        record_written_plan(self, commit_tree, plan, written_entries, changes, draft)  # D7: hashed, not read back
         signature = pygit2.Signature("vcs-core substrate store", "vcs-core@example.invalid")
         return create_commit_with_recovery(
             self._repo,
@@ -912,7 +956,7 @@ class SubstrateStore:
         preparation: RevisionPreparationRecord,
         payload_descriptor: ValidatedPayloadDescriptor,
         payload: dict[str, Any],
-        content: RevisionContentDraft | None = None,
+        content: _CoreRevisionContent | None = None,
         parents: tuple[str | pygit2.Oid, ...],
         evidence_resolver: EvidenceResolver | None = None,
     ) -> None:
@@ -991,10 +1035,27 @@ class SubstrateStore:
 
     def _structured_content_descriptor(
         self,
-        content: KeyedJsonTreeDraft,
+        content: _CoreRevisionContent,
         *,
         parent_oids: list[pygit2.Oid],
     ) -> dict[str, object]:
+        if isinstance(content, _RevisionContentBuild):
+            descriptor = content.descriptor(
+                self, self._repo, self.identity, tuple(str(parent) for parent in parent_oids)
+            )
+            # Reuse construction, not availability or parent validation. Readback
+            # still checks retained bytes through the unchanged validators.
+            self._structured_parent_content_tree(parent_oids, content.draft())
+            try:
+                require_tree(
+                    self._repo, pygit2.Oid(hex=str(descriptor["content_tree_oid"])), context="computed content tree"
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                raise InvalidRepositoryStateError("computed content tree is missing or invalid") from exc
+            return descriptor
+        if isinstance(content, _RevisionContentSnapshot):
+            content = content.draft()
+        validate_raw_files(content.raw_puts, tuple(item.path for item in content.puts), content.deletes)
         content_tree_oid = self._structured_content_tree_oid(parent_oids, content)
         return {
             "schema": STRUCTURED_CONTENT_DESCRIPTOR_SCHEMA,
@@ -1343,30 +1404,6 @@ def _validate_read_path(path: str) -> None:
         raise ValueError("revision entry path must not contain empty, '.', or '..' segments")
 
 
-def _structured_content_changes(
-    content: RevisionContentDraft,
-) -> list[tuple[str, bytes | None] | tuple[str, bytes | None, int]]:
-    if isinstance(content, KeyedJsonTreeDraft):
-        changes: list[tuple[str, bytes | None] | tuple[str, bytes | None, int]] = []
-        for item in content.puts:
-            changes.append((f"{content.content_root}/{item.path}", compact_json_bytes(item.payload)))
-        for path in content.deletes:
-            changes.append((f"{content.content_root}/{path}", None))
-        return changes
-    raise InvalidRepositoryStateError(f"unsupported structured content draft: {type(content).__name__}")
-
-
-def _structured_content_root_changes(
-    content: KeyedJsonTreeDraft,
-) -> list[tuple[str, bytes | None] | tuple[str, bytes | None, int]]:
-    changes: list[tuple[str, bytes | None] | tuple[str, bytes | None, int]] = []
-    for item in content.puts:
-        changes.append((item.path, compact_json_bytes(item.payload)))
-    for path in content.deletes:
-        changes.append((path, None))
-    return changes
-
-
 def _plan_has_structured_entries(plan: PreparedRevisionPlan) -> bool:
     return any(isinstance(entry.get("path"), str) and entry["path"] != "revision.json" for entry in plan.entries)
 
@@ -1386,6 +1423,10 @@ def _validate_plan_entries(
     *,
     payload: dict[str, Any],
 ) -> None:
+    # Keep only the current raw parent for this exact tree and this validation.
+    # Re-resolving a large parent for every blob defeats libgit2's small-tree cache.
+    raw_parent_path = ""
+    raw_parent = tree
     for index, entry in enumerate(plan.entries):
         path = entry.get("path")
         if not isinstance(path, str) or not path:
@@ -1402,10 +1443,31 @@ def _validate_plan_entries(
             raise InvalidRepositoryStateError(f"prepared revision plan entry {path!r} is missing payload_digest")
         if path == "revision.json":
             observed_digest = canonical_digest(payload)
+        elif entry.get("encoding") == "raw":
+            # Splitting must not turn an invalid absolute path into a valid leaf.
+            try:
+                file_path(path)
+            except ValueError as exc:
+                raise InvalidRepositoryStateError("raw plan entry has invalid path") from exc
+            parent_path, _, leaf = path.rpartition("/")
+            if parent_path != raw_parent_path:
+                try:
+                    raw_parent = tree
+                    if parent_path:
+                        parent_entry = tree[parent_path]
+                        if parent_entry.filemode != pygit2.GIT_FILEMODE_TREE:
+                            raise InvalidRepositoryStateError("raw plan parent is not a directory")
+                        raw_parent = require_tree(repo, parent_entry.id, context="raw plan parent")
+                except KeyError as exc:
+                    raise InvalidRepositoryStateError("raw plan entry is absent") from exc
+                raw_parent_path = parent_path
+            observed_digest = raw_plan_digest(repo, raw_parent, {**entry, "path": leaf})
         else:
             raw = _read_optional_blob_bytes(repo, tree, path)
             if raw is None:
                 raise InvalidRepositoryStateError(f"prepared revision plan entry is missing from tree: {path!r}")
+            if "encoding" in entry:
+                raise InvalidRepositoryStateError("unsupported plan entry encoding")
             value = _load_plan_entry_json(raw)
             if not isinstance(value, dict):
                 raise InvalidRepositoryStateError(f"prepared revision plan JSON entry is not an object: {path!r}")

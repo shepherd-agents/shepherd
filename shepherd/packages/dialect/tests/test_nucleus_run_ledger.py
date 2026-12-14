@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from shepherd2.trace_store import SQLiteTraceStore
+from support.prepared_records import task_lock
 
 import shepherd_dialect.trace as trace_module
 from shepherd_dialect import CHILD_LAUNCH_REFUSED, CHILD_RUN_COMPLETED, CHILD_VALUE_COMPLETED, nucleus, task, workspace
@@ -30,8 +31,6 @@ from shepherd_dialect.workspace_control.schemas import (
     RunRecord,
     RunRetainedCustody,
     RunTerminalization,
-    TaskArtifactLock,
-    TaskArtifactRef,
     TaskExecutionRecord,
     TaskResolutionRecord,
 )
@@ -552,12 +551,12 @@ def test_readonly_parent_refuses_defaulted_permissive_child_before_body(tmp_path
 
 def test_terminal_publish_preserves_append_streams(tmp_path) -> None:
     ws = workspace(model=object(), root=str(tmp_path))
-    lock = _task_lock()
+    lock = task_lock("tests.child")
     running = RunRecord(
         run_ref="run-append-streams",
         task_id="tests.parent",
         task_version="v1",
-        task_schema_digest="sha256:task",
+        task_revision_digest="sha256:task",
         args_digest="sha256:args",
         may_profile="Permissive",
         provider="shepherd.test",
@@ -604,7 +603,7 @@ def test_terminal_publish_preserves_append_streams(tmp_path) -> None:
             run_ref=running.run_ref,
             task_id=running.task_id,
             task_version=running.task_version,
-            task_schema_digest=running.task_schema_digest,
+            task_revision_digest=running.task_revision_digest,
             args_digest=running.args_digest,
             may_profile=running.may_profile,
             provider=running.provider,
@@ -635,20 +634,3 @@ def test_terminal_publish_preserves_append_streams(tmp_path) -> None:
         "execution-root",
     ]
     assert [resolution.resolution_id for resolution in terminal.task_resolutions] == ["resolution-child"]
-
-
-def _task_lock() -> TaskArtifactLock:
-    artifact_ref = TaskArtifactRef(
-        binding="shepherd.tasks.artifacts",
-        store_id="shepherd.workspace_control.task_artifacts",
-        resource_id="task_artifacts",
-        head="artifact-head",
-        artifact_digest="sha256:artifact",
-    )
-    return TaskArtifactLock(
-        task_id="tests.child",
-        version="v1",
-        artifact_ref=artifact_ref,
-        artifact_digest=artifact_ref.artifact_digest,
-        schema_digest="sha256:schema",
-    )

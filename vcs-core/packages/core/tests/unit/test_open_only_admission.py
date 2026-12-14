@@ -25,7 +25,6 @@ from vcs_core._world_operation_journal import OPERATION_JOURNAL_PATH
 from vcs_core._world_refs import (
     encode_ref_component,
     operation_journal_family_prefix,
-    world_open_operation_journal_index_ref,
 )
 from vcs_core._world_storage_installation import open_or_init_default_world_storage
 from vcs_core.git_store import create_commit_with_recovery, insert_tree_entry
@@ -200,27 +199,6 @@ def test_fsck_operation_journals_runs_targeted_fsck_on_valid_journals(tmp_path, 
     assert ("op-valid", "open") in called  # valid -> deeper targeted fsck
     assert report.scanned == 1
     assert report.ok
-
-
-def test_fsck_operation_journals_surfaces_open_index_stale_drift(tmp_path):
-    """The store-global journal fsck detects out-of-model open-journal index drift: an open ref a
-    manual/private-ref writer created bypassing the co-write, which the index misses (the stale
-    under-report direction). Atomic co-write precludes phantoms, so this stale case is the residual
-    hazard fsck must catch, with the rebuild recovery hint."""
-    manager = _manager(tmp_path)
-    _open_valid_journal(manager, "op-valid")  # co-written into the index (verify fresh so far)
-    valid_tip = manager.read_operation_journal("op-valid", family="open").tip.oid
-    manager.world_store.repo.references.create(
-        operation_journal_ref("open", "op-out-of-model"), pygit2.Oid(hex=valid_tip)
-    )
-
-    report = manager.fsck_operation_journals()
-
-    assert not report.ok
-    index_issues = [issue for issue in report.issue_details if issue.code == "open_operation_journal_index_stale"]
-    assert len(index_issues) == 1
-    assert index_issues[0].ref == world_open_operation_journal_index_ref(manager.world_store.world_store_id)
-    assert "rebuild_open_operation_journal_index" in (index_issues[0].recovery_hint or "")
 
 
 # --- hot-surface guards (the real readiness / recovery surfaces) ---

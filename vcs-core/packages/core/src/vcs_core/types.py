@@ -193,6 +193,7 @@ class SealCandidateHandoff:
     parent_ref: str
     parent_basis_world_oid: str
     output_world_oid: str
+    producer_world_oid: str
     binding: str
     store_id: str
     resource_id: str

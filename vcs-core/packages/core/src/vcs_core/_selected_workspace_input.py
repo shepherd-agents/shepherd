@@ -1,0 +1,88 @@
+"""Resolve ground workspace sources before activation and materialization."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from vcs_core._errors import InvalidRepositoryStateError
+
+if TYPE_CHECKING:
+    from vcs_core._workspace_snapshot import SelectedWorkspaceTree
+    from vcs_core._world_storage_manager import WorldStorageManager
+    from vcs_core._world_types import SubstrateRevisionMetadata
+    from vcs_core.vcscore import VcsCore
+
+
+def selected_workspace_tree(owner: VcsCore) -> SelectedWorkspaceTree | None:
+    """Resolve the ground authority's exact workspace input before carrier activation.
+
+    Preserve initial scalar state and explicitly digest-only revisions. Once
+    a selected tree exists, missing metadata or objects are refusal, never a
+    reason to reconstruct stale scalar ground.
+    """
+    from vcs_core._workspace_snapshot import resolve_selected_workspace_tree
+    from vcs_core._world_storage_installation import default_world_storage_exists, default_world_storage_root
+    from vcs_core._world_storage_records import DEFAULT_GROUND_REF
+
+    if owner._world_storage_manager is None and not default_world_storage_exists(owner._repo_path):
+        if default_world_storage_root(owner._repo_path).exists():
+            raise InvalidRepositoryStateError("Selected world installation is missing its store registry.")
+        return None
+    manager = owner._world_storage()
+    world_oid = owner._current_v2_world_oid(manager, DEFAULT_GROUND_REF)
+    if world_oid is None:
+        return None
+    try:
+        world = manager.read_world(world_oid)
+        try:
+            selected = world.snapshot.head_for("workspace")
+        except KeyError:
+            return None
+        substrate = manager.store(selected.store_id)
+        if selected.kind != substrate.identity.kind or selected.object_format != substrate.identity.object_format:
+            raise InvalidRepositoryStateError(
+                "Selected workspace binding disagrees with its store kind or object format."
+            )
+        return resolve_selected_workspace_tree(
+            substrate,
+            world_oid=world_oid,
+            binding=selected.binding,
+            store_id=selected.store_id,
+            resource_id=selected.resource_id,
+            head=selected.head,
+        )
+    except (KeyError, ValueError, TypeError) as exc:
+        raise InvalidRepositoryStateError(
+            f"Cannot resolve selected workspace input at world {world_oid!r}: {exc}"
+        ) from exc
+
+
+def ground_workspace_head_and_metadata(
+    owner: VcsCore,
+) -> tuple[WorldStorageManager, str, SubstrateRevisionMetadata] | None:
+    """Return ``(manager, head, metadata)`` for the ground world's workspace head.
+
+    Shared lookup for ``_read_v2_workspace_file_for_materialization`` and
+    ``_ground_workspace_is_tree_backed``. Returns ``None`` when no default
+    world storage exists, the ground authority ref is unset, the world has
+    no workspace binding, or metadata cannot be read.
+    """
+    from vcs_core._world_storage_installation import default_world_storage_exists
+    from vcs_core._world_storage_records import DEFAULT_GROUND_REF
+
+    if owner._world_storage_manager is None and not default_world_storage_exists(owner._repo_path):
+        return None
+    try:
+        manager = owner._world_storage()
+    except InvalidRepositoryStateError:
+        return None
+    heads = owner._current_v2_workspace_heads(manager, DEFAULT_GROUND_REF)
+    if not heads:
+        return None
+    head = heads[0]
+    substrate = manager.store("store_workspace")
+    try:
+        metadata = substrate.read_revision_metadata(head)
+    except (KeyError, ValueError, InvalidRepositoryStateError):
+        return None
+    return manager, head, metadata

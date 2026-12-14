@@ -1,9 +1,8 @@
 <div align="center">
-<img src="https://shepherd-agents.ai/assets/logo-shepherd.png" alt="Shepherd" width="140">
+<img src="https://shepherd-agents.ai/assets/logo-shepherd.svg" alt="Shepherd" width="140">
 <h1>Shepherd: Programmable Meta-Agents via Reversible Execution Traces</h1>
 
 ![Status: Alpha](https://img.shields.io/badge/status-alpha-orange?style=for-the-badge) [![PyPI](https://img.shields.io/pypi/v/shepherd-ai?style=for-the-badge&logo=pypi&logoColor=white)](https://pypi.org/project/shepherd-ai/) [![Python](https://img.shields.io/pypi/pyversions/shepherd-ai?style=for-the-badge&logo=python&logoColor=white&label=)](https://pypi.org/project/shepherd-ai/) [![Homepage](https://img.shields.io/badge/Homepage-4d8cd8?style=for-the-badge&logo=google-chrome&logoColor=white)](https://shepherd-agents.ai/) [![Docs](https://img.shields.io/badge/Docs-4d8cd8?style=for-the-badge&logo=materialformkdocs&logoColor=white)](https://docs.shepherd-agents.ai/) [![Paper](https://img.shields.io/badge/Paper-2605.10913-red?style=for-the-badge)](https://arxiv.org/abs/2605.10913) [![Blog](https://img.shields.io/badge/Blog-4d8cd8?style=for-the-badge)](https://shepherd-agents.ai/blog)
-
 </div>
 
 ---
@@ -50,7 +49,7 @@ agent.
 
 > Needs the `claude` CLI — signed in (a Claude subscription works) or with an
 > `ANTHROPIC_API_KEY`. Neither? Jump to the
-> [Offline Quickstart](#offline-quickstart) — it runs anywhere, keyless.
+> [Offline Quickstart](#offline-quickstart) — it runs keyless.
 >
 > On a subscription, a sandboxed run is most reliable with a long-lived token:
 > `export CLAUDE_CODE_OAUTH_TOKEN=$(claude setup-token)`. A short-lived signed-in
@@ -96,6 +95,10 @@ shepherd demo write agent-task > agent_task.py
 python agent_task.py
 ```
 
+The generated driver submits that plain declaration as explicit source, registers it before any
+provider call, and runs by its stable task ID. Importing the driver does not probe auth or open a
+workspace.
+
 The agent writes `donut.py` — but not into your directory. It lands as a
 **retained output**: a proposal held safely to one side, which you can run
 without applying anything:
@@ -121,7 +124,10 @@ contract stays the same. For an agent that edits existing files, see
 ## Offline Quickstart
 
 No API key required. This runs the same retained-output machinery through
-Shepherd's deterministic provider — the agent lane above, minus the agent:
+Shepherd's deterministic provider — the agent lane above, minus the agent.
+
+Task registration requires a supported native preparation environment, even when
+the task's execution uses advisory placement:
 
 ```bash
 mkdir /tmp/shepherd-quickstart && cd /tmp/shepherd-quickstart
@@ -182,11 +188,6 @@ path-disjoint).
 
 ## Examples
 
-Audit a paper's bibliography with the [Shepherd citation-checker package](shepherd/extras/citation-checker/README.md):
-`shepherd-check-citations paper /path/to/paper.pdf --output citation-report`.
-It uses pdfplumber and Claude Code subscription login with headless Opus.
-See the package for installation, reports, evaluation results and extraction limitations.
-
 The demo scripts above are the Python surface in miniature — checked-in copies
 live in [`examples/quickstart/`](https://github.com/shepherd-agents/shepherd/tree/main/examples/quickstart).
 The visual-artifact notebooks live in
@@ -213,11 +214,6 @@ Full documentation lives at **[docs.shepherd-agents.ai](https://docs.shepherd-ag
 
 The full experiment code — the meta-agent applications and the framework-performance microbenchmarks — lives in a companion repository: **[shepherd-agents/shepherd-experiments](https://github.com/shepherd-agents/shepherd-experiments)**. It bundles the frozen substrate snapshot used for the paper, so the numbers stay reproducible against the exact version that produced them.
 
-## Acknowledgments
-
-We thank [E2B](https://e2b.dev/), [Tinker](https://thinkingmachines.ai/tinker/), and [Modal](https://modal.com/) for their generous compute support during this project.
-
-[![SPONSORED BY E2B FOR RESEARCH](https://img.shields.io/badge/SPONSORED%20BY-E2B%20FOR%20RESEARCH-ff8800?style=for-the-badge)](https://e2b.dev/research)
 ## Citation
 
 ```bibtex

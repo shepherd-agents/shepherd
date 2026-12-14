@@ -19,10 +19,8 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     import threading
-    from collections.abc import Callable
 
     from vcs_core._patch_manager import PatchManager
-    from vcs_core._world_storage_manager import WorldStorageManager
     from vcs_core.recording import RecordingPipeline
     from vcs_core.store import Store
     from vcs_core.types import ScopeInfo
@@ -33,9 +31,9 @@ class SessionState:
     """Reference-stable session members, constructed once by ``VcsCore.__init__``.
 
     ``active_scopes`` is a live dict mutated in place by the owner; the binding is
-    stable so holding the reference is correct. ``world_storage`` is the lazy
-    accessor (the manager itself is built on first use, so it is a callable, not a
-    field) per the D-C state-vs-method finding.
+    stable so holding the reference is correct. The lazy world-storage accessor is
+    not a member: its only reader, ``SelectedBindingReader``, receives it directly
+    (the manager is built on first use, per the D-C state-vs-method finding).
     """
 
     store: Store
@@ -45,4 +43,3 @@ class SessionState:
     patch_manager: PatchManager
     repo_path: str
     session_id: str
-    world_storage: Callable[[], WorldStorageManager]

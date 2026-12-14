@@ -7,10 +7,10 @@
 * the **substrate-handle surface** (``GitRepo``, ``May``, ``RunOutput``,
   ``Changeset``, settlement, ``Flow``, …).
 
-The handle surface lives in ``shepherd_dialect.workspace_control``, which pulls
-the ``vcs_core`` substrate engine. To keep the offline ``@task`` path light and
-cross-platform, those symbols are **lazily** loaded on first attribute access
-(PEP 562): ``import shepherd`` alone does not import ``vcs_core``.
+The handle surface lives in ``shepherd_dialect.workspace_control``. Its symbols
+are **lazily** loaded on first attribute access (PEP 562). Declaration nouns such
+as ``GitRepo``, ``May`` and ``ReadOnly`` are engine-free; workspace operations
+load the ``vcs_core`` substrate engine when requested.
 
 Advanced runtime, provider, context, domain, export, and device APIs remain
 available from their owner packages.
@@ -18,7 +18,7 @@ available from their owner packages.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from shepherd_runtime.effects import (
     EffectNotPermitted,
@@ -56,10 +56,7 @@ from shepherd._effect_facade import ask, tell
 if TYPE_CHECKING:
     from pathlib import Path
 
-    # shepherd_dialect ships no py.typed marker yet, so it reads as untyped to
-    # consumers; the sp.* handle symbols are typed as Any until pass-2 typing
-    # hardening adds the marker (which will make these re-exports precise).
-    from shepherd_dialect.workspace_control import (  # type: ignore[import-untyped]
+    from shepherd_dialect.workspace_control import (
         Changeset,
         ChangesetStat,
         Flow,
@@ -74,13 +71,12 @@ if TYPE_CHECKING:
         WorkspaceTask,
     )
 
-__version__ = "0.3.1"
+__version__ = "0.3.0"
 
 # The handle surface, resolved lazily (PEP 562). Every name here lives in
-# ``shepherd_dialect.workspace_control``; importing that module pulls ``vcs_core``
-# and ``pygit2``, so we defer it until a handle symbol is actually touched. This
-# is what lets the offline first-run ``@task`` path stay import-light and run on
-# platforms where the substrate engine is unavailable.
+# ``shepherd_dialect.workspace_control``. Its own lazy exports keep declaration
+# grants engine-free while workspace operations load their execution owners.
+# The offline first-run and declaration paths can import without the engine.
 _LAZY_MODULE = "shepherd_dialect.workspace_control"
 _LAZY: frozenset[str] = frozenset(
     {
@@ -104,7 +100,7 @@ def open(  # noqa: A001
     cwd: str | Path = ".",
     *,
     activate: bool = True,
-    backend: str | None = None,
+    backend: Literal["clonefile", "fuse", "kernel", "copy"] | None = None,
 ) -> ShepherdWorkspace:
     """Open the vcs-core-backed workspace and its handle surface.
 

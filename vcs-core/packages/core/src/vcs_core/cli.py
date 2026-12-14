@@ -220,7 +220,7 @@ def activate(path: str, recover: str | None, recover_lifecycle: str | None) -> N
     type=click.Choice(["repair", "verify", "force"]),
     default="repair",
     show_default=True,
-    help="Materialization recovery mode.",
+    help="Filesystem runs: repair resumes the original target; verify checks without file writes; force refuses incomplete work.",
 )
 @click.argument("path", default=".", type=click.Path(exists=True))
 def recover_materialization(path: str, mode: str) -> None:
@@ -699,11 +699,11 @@ def _resolve_checkout_ref(store: Store, user_ref: str) -> str | None:
 @click.option("--dry-run", is_flag=True, help="Preview without executing")
 @click.option("--up-to", default=None, help="Stop before phase (auto, compensable, none)")
 def push(dry_run: bool, up_to: str | None) -> None:
-    """Materialize pending operations to substrate remotes.
+    """Materialize accepted workspace state and pending substrate operations.
 
-    In Store-only mode (R1a), push advances the materialized ref.
-    In overlay mode (R1b+), push syncs workspace changes to filesystem
-    materialization targets.
+    Workspace selection and physical materialization are separate. Stop the
+    active session before push. Physical drift refuses before destructive writes;
+    completion records the exact verified target, including after recovery.
     """
     _reject_if_session_running(
         "vcs-core push",

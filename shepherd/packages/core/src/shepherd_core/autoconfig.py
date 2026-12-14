@@ -20,9 +20,8 @@ from typing import Any, get_args, get_type_hints
 
 from pydantic import BaseModel, Field, create_model
 from pydantic.fields import PydanticUndefined  # type: ignore[attr-defined]
-from shepherd_runtime.task.markers import InputMarker
 
-from ._infer import _InferMarker
+from ._infer import InputMarker, _InferMarker
 
 
 def extract_infer_fields(cls: type[BaseModel]) -> dict[str, dict[str, Any]]:

@@ -14,7 +14,7 @@ from __future__ import annotations
 import hashlib
 import os
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 
 
@@ -84,11 +84,7 @@ class FileManifest:
     """
 
     entries: tuple[FileEntry, ...]
-    created_at: datetime = field(
-        default_factory=lambda: datetime.now(tz=UTC),
-        compare=False,
-        hash=False,
-    )
+    created_at: datetime = field(default_factory=datetime.now)
 
     # Lookup cache (built lazily, not part of equality)
     _path_index: dict[str, FileEntry] | None = field(default=None, compare=False, hash=False)
@@ -154,7 +150,7 @@ class FileManifest:
         """All paths in manifest."""
         return frozenset(e.path for e in self.entries)
 
-    def detect_changes(self, other: FileManifest) -> tuple[set[str], set[str], set[str]]:
+    def detect_changes(self, other: FileManifest) -> tuple[frozenset[str], set[str], frozenset[str]]:
         """Detect added, modified, and removed files.
 
         Compares self (before) to other (after).

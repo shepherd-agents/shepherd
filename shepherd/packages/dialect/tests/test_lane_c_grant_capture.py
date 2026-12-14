@@ -72,9 +72,10 @@ from shepherd_dialect.workspace_control.authority import (
     gitrepo_grant_descriptor_from_public_grant,
 )
 from shepherd_dialect.workspace_control.errors import WorkspaceControlError
-from shepherd_dialect.workspace_control.workspace import (
+from shepherd_dialect.workspace_control.task_contracts import compile_task_contract_from_source
+from shepherd_dialect.workspace_control.task_sources import (
     _join_bindings_to_grants,
-    _workspace_gitrepo_grants_by_param,
+    _workspace_gitrepo_grants_by_param_contract,
 )
 
 
@@ -83,14 +84,16 @@ def _grant(param: str, grant: object):
 
 
 def test_grants_by_param_reads_every_granted_parameter() -> None:
-    schema = {
-        "parameters": [
-            {"name": "docs", "gitrepo_grant": _grant("docs", ReadOnly).to_descriptor()},
-            {"name": "backend", "gitrepo_grant": _grant("backend", ReadWrite).to_descriptor()},
-            {"name": "issue"},  # ordinary param, no grant
-        ]
-    }
-    by_param = _workspace_gitrepo_grants_by_param(schema)
+    contract = compile_task_contract_from_source(
+        module_name="tests.lane_c",
+        qualname="task",
+        source_text=(
+            "import shepherd as sp\n\n"
+            "def task(docs: sp.May[sp.GitRepo, sp.ReadOnly], "
+            "backend: sp.May[sp.GitRepo, sp.ReadWrite], issue: str):\n    pass\n"
+        ),
+    )
+    by_param = _workspace_gitrepo_grants_by_param_contract(contract)
     assert set(by_param) == {"docs", "backend"}
 
 

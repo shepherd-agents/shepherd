@@ -23,6 +23,7 @@ from .types import DisjointMerge, MergeStrategy, Task, _set_combinator_name, ens
 
 if TYPE_CHECKING:
     from shepherd_runtime.scope import Scope
+    from shepherd_runtime.scope_types import EffectStreamLike
 
 # =============================================================================
 # Type Variables
@@ -308,7 +309,7 @@ def parallel_all(
             )
 
             # Check for conflicts
-            streams = [child.effects for child in children]
+            streams: list[EffectStreamLike] = [child.effects for child in children]
             can_merge, conflict_reason = strategy.can_merge(streams)
 
             if not can_merge:

@@ -8,7 +8,7 @@ version = "0.3.0"
 description = "Public trajectory export and import surfaces for the Shepherd framework"
 license = { text = "MIT" }
 readme = "README.md"
-requires-python = ">=3.10.0,<4.0.0"
+requires-python = ">=3.11,<4.0.0"
 dependencies = [
     "shepherd-core",
 ]
@@ -36,5 +36,14 @@ testpaths = ["tests"]
 
 [tool.mypy]
 strict = true
+# `src/` is the only package base, the source mapping the other package configurations use.
+explicit_package_bases = true
+mypy_path = "$MYPY_CONFIG_FILE_DIR/src"
+
+[[tool.mypy.overrides]]
+# ATIF import/export uses Harbor when it is importable; the package does not declare it and
+# `atif.py` guards its absence at runtime (`_require_harbor`).
+module = ["harbor", "harbor.*"]
+ignore_missing_imports = true
 
 # Ruff: see ruff.toml at workspace root.

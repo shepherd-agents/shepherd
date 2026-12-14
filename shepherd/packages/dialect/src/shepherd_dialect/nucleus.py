@@ -39,11 +39,16 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 from shepherd_kernel_v3_reference.proof_envelope import ProofEnvelope, runtime_only_envelope
 
 from shepherd_dialect.checks import CheckFailed, extract_checks, run_checks
+
+if TYPE_CHECKING:
+    from vcs_core.types import SealedExecutionOutcome
+
+    from shepherd_dialect.workspace_control.schemas import RunBodyStatus, RunStatus
 
 T = TypeVar("T")
 
@@ -211,11 +216,7 @@ class Workspace:
         self.root = root
         self.trace_store_path = root / ".vcscore" / "shepherd" / "trace.sqlite"
         store = Store(str(root / ".vcscore"))
-        # No pinned backend: auto-detection applies the platform pairing (native
-        # kernel/FUSE overlay on Linux, APFS clonefile on macOS, copy floor
-        # everywhere else). The previous hard "clonefile" pin made every
-        # Workspace-backed run raise on Linux even with a working overlay.
-        ctx = build_builtin_substrate_context(store, workspace=root)
+        ctx = build_builtin_substrate_context(store, workspace=root, config={})
         self._mg = VcsCore(
             str(root),
             substrates=[
@@ -409,7 +410,9 @@ def _may_dominates(parent_profile: str, child_profile: str) -> bool:
     return child_profile in _MAY_DOMINANCE.get(parent_profile, frozenset())
 
 
-def _caller_supplied_parameter(signature: inspect.Signature, args: tuple, kwargs: dict, name: str) -> bool:
+def _caller_supplied_parameter(
+    signature: inspect.Signature, args: tuple[Any, ...], kwargs: dict[str, Any], name: str
+) -> bool:
     if name in kwargs:
         return True
     positional_index = 0
@@ -430,8 +433,8 @@ def _caller_supplied_parameter(signature: inspect.Signature, args: tuple, kwargs
 
 def _execute(
     fn: Any,
-    args: tuple,
-    kwargs: dict,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
     *,
     may: str | None,
     success_disposition: str = "merge",
@@ -467,7 +470,7 @@ def _execute(
     setup_failure = False
     launch_refused = False
     run_record_published = False
-    sealed_execution: Any | None = None
+    sealed_execution: SealedExecutionOutcome | None = None
     run_scope = ws.scope
 
     fn_signature = inspect.signature(fn)
@@ -523,7 +526,7 @@ def _execute(
                 setup_failure = True
                 outcome = Failed(error_type=type(exc).__name__, message=str(exc))
             else:
-                driver_result = recorded.value
+                driver_result: Any = recorded.value
                 if success_disposition == "seal":
                     from vcs_core.types import SealedExecutionOutcome
 
@@ -570,7 +573,13 @@ def _execute(
 
     retained = isinstance(outcome, Finished) and sealed_execution is not None
     merged = isinstance(outcome, Finished) and sealed_execution is None
-    output_world = sealed_execution.handoff.output_world_oid if retained else ws._mg.world_oid() if merged else None
+    output_world = (
+        sealed_execution.handoff.output_world_oid
+        if isinstance(outcome, Finished) and sealed_execution is not None
+        else ws._mg.world_oid()
+        if merged
+        else None
+    )
     trace_payload: dict[str, Any] | None = None
     if setup_failure:
         run_ctx.safe_point = "setup_failed"
@@ -625,7 +634,7 @@ def _execute(
     output_citations = {}
     publication_error: dict[str, object] | None = None
     trace_ref = _trace_ref_for_nucleus_run(task_id=task_id, run_ref=ref.id) if head is not None else None
-    if retained and trace_ref is not None:
+    if retained and sealed_execution is not None and trace_ref is not None:
         try:
             output_citations = _publish_nucleus_run_output_descriptors(
                 ws,
@@ -706,7 +715,7 @@ def _publish_nucleus_run_output_descriptors(
     ws: Workspace,
     *,
     trace_ref: Any,
-    sealed_execution: Any,
+    sealed_execution: SealedExecutionOutcome,
 ) -> dict[str, Any]:
     from shepherd_dialect.workspace_control.output_publication import publish_run_output_descriptor
     from shepherd_dialect.workspace_control.outputs import run_output_publication_from_seal_handoff
@@ -729,7 +738,7 @@ def _run_record_error(outcome: Finished[Any] | Exhausted | Stopped | Failed) -> 
     return {"type": outcome.error_type, "message": outcome.message}
 
 
-def _output_publication_error(outcome: Failed, *, sealed_execution: Any) -> dict[str, object]:
+def _output_publication_error(outcome: Failed, *, sealed_execution: SealedExecutionOutcome) -> dict[str, object]:
     handoff = sealed_execution.handoff
     return {
         "type": outcome.error_type,
@@ -748,7 +757,7 @@ def _nucleus_run_terminalization(
     setup_failure: bool,
     retained: bool,
     merged: bool,
-    sealed_execution: Any | None,
+    sealed_execution: SealedExecutionOutcome | None,
     output_citations: dict[str, Any],
     publication_error: dict[str, object] | None,
 ) -> Any:
@@ -792,6 +801,7 @@ def _nucleus_run_terminalization(
             world_disposition="none",
             output_publication_status="not_applicable",
         )
+    body_status: RunBodyStatus
     if isinstance(outcome, Exhausted):
         body_status = "exhausted"
     elif isinstance(outcome, Stopped):
@@ -888,7 +898,7 @@ def _publish_nucleus_run_record(
     task_id: str,
     call_args: dict[str, Any],
     may_profile: str,
-    status: str,
+    status: RunStatus,
     input_world_oid: str | None,
     output_world_oid: str | None,
     trace_head: str | None,
@@ -911,7 +921,7 @@ def _publish_nucleus_run_record(
         run_ref=run_ctx.ref.id,
         task_id=task_id,
         task_version="nucleus",
-        task_schema_digest=canonical_digest({"task_id": task_id, "task_version": "nucleus"}),
+        task_revision_digest=canonical_digest({"task_id": task_id, "task_version": "nucleus"}),
         args_digest=canonical_digest({"args": call_args}),
         may_profile=may_profile,
         provider="shepherd.nucleus.v1",

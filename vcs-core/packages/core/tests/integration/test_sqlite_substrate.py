@@ -1458,10 +1458,11 @@ def test_sqlite_verify_recovery_succeeds_without_runtime_db_files(
         mg.exec("sqlite", "execute", scope=task, sql="INSERT INTO items (name) VALUES ('verified')")
         mg.merge(task, mg.ground)
 
-        def _crash_after_apply() -> None:
+        def _crash_after_apply(_target_oid: str, *, expected_baseline_oid: str) -> None:
+            del expected_baseline_oid
             raise RuntimeError("simulated crash after materialization")
 
-        monkeypatch.setattr(mg.store, "advance_materialized", _crash_after_apply)
+        monkeypatch.setattr(mg.store, "_advance_materialized_to", _crash_after_apply)
 
         with pytest.raises(RuntimeError, match="simulated crash after materialization"):
             mg.push()
@@ -1500,10 +1501,11 @@ def test_sqlite_verify_recovery_fails_closed_on_divergence(workspace: Path, monk
         mg.exec("sqlite", "execute", scope=task, sql="INSERT INTO items (name) VALUES ('expected')")
         mg.merge(task, mg.ground)
 
-        def _crash_after_apply() -> None:
+        def _crash_after_apply(_target_oid: str, *, expected_baseline_oid: str) -> None:
+            del expected_baseline_oid
             raise RuntimeError("simulated crash after materialization")
 
-        monkeypatch.setattr(mg.store, "advance_materialized", _crash_after_apply)
+        monkeypatch.setattr(mg.store, "_advance_materialized_to", _crash_after_apply)
 
         with pytest.raises(RuntimeError, match="simulated crash after materialization"):
             mg.push()

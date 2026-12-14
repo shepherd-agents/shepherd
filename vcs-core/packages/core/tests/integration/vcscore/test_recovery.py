@@ -186,7 +186,7 @@ def _abandon_session_with_open_ground_operation(
     release_session_lock(vcscore._repo_path, vcscore._session_id)
 
 
-def test_recover_dirty_push(workspace: Path) -> None:
+def test_recover_dirty_push_refuses_missing_original_run(workspace: Path) -> None:
     from vcs_core.store import Store
     from vcs_core.testing import write_dirty_flag
 
@@ -199,8 +199,10 @@ def test_recover_dirty_push(workspace: Path) -> None:
     m.merge(task, m.ground)
     write_dirty_flag(repo_path, "crashed-session")
 
-    m.recover_dirty_push(mode="repair")
-    assert m.status().commits_ahead == 0
+    with pytest.raises(InvalidRepositoryStateError, match="original versioned run ledger"):
+        m.recover_dirty_push(mode="repair")
+    assert m.status().commits_ahead > 0
+    assert (workspace / ".vcscore/dirty").exists()
 
 
 def test_recover_dirty_push_verify_raises(workspace: Path) -> None:
@@ -214,11 +216,11 @@ def test_recover_dirty_push_verify_raises(workspace: Path) -> None:
     m.merge(task, m.ground)
     write_dirty_flag(repo_path, "crashed-session")
 
-    with pytest.raises(InvalidRepositoryStateError, match="ledger is missing"):
+    with pytest.raises(InvalidRepositoryStateError, match="original versioned run ledger"):
         m.recover_dirty_push(mode="verify")
 
 
-def test_recover_dirty_push_force(workspace: Path) -> None:
+def test_recover_dirty_push_force_refuses_missing_original_run(workspace: Path) -> None:
     from vcs_core.store import Store
     from vcs_core.testing import write_dirty_flag
 
@@ -231,8 +233,10 @@ def test_recover_dirty_push_force(workspace: Path) -> None:
     m.merge(task, m.ground)
     write_dirty_flag(repo_path, "crashed-session")
 
-    m.recover_dirty_push(mode="force")
-    assert m.status().commits_ahead == 0
+    with pytest.raises(InvalidRepositoryStateError, match="original versioned run ledger"):
+        m.recover_dirty_push(mode="force")
+    assert m.status().commits_ahead > 0
+    assert (workspace / ".vcscore/dirty").exists()
 
 
 def test_recover_dirty_push_noop_without_flag(workspace: Path) -> None:
@@ -243,7 +247,7 @@ def test_recover_dirty_push_noop_without_flag(workspace: Path) -> None:
     m.recover_dirty_push(mode="force")
 
 
-def test_recover_materialization_clears_corrupt_dirty_and_run(workspace: Path) -> None:
+def test_recover_materialization_preserves_corrupt_dirty_and_run(workspace: Path) -> None:
     repo_path = workspace / ".vcscore"
     m = VcsCore(str(workspace))
     m.activate()
@@ -253,18 +257,11 @@ def test_recover_materialization_clears_corrupt_dirty_and_run(workspace: Path) -
     (repo_path / "dirty").write_text("{not json")
     (repo_path / "materialization-run.json").write_text("{not json")
 
-    report = m.recover_materialization(mode="repair")
-
-    assert report.dirty_present is True
-    assert report.run_present is True
-    assert report.dirty_validity == "corrupt"
-    assert report.run_validity == "corrupt"
-    assert report.advanced_materialized is True
-    assert report.cleared_dirty is True
-    assert report.cleared_run is True
-    assert m.status().commits_ahead == 0
-    assert not (repo_path / "dirty").exists()
-    assert not (repo_path / "materialization-run.json").exists()
+    with pytest.raises(InvalidRepositoryStateError, match="original versioned run ledger"):
+        m.recover_materialization(mode="repair")
+    assert m.status().commits_ahead > 0
+    assert (repo_path / "dirty").read_text() == "{not json"
+    assert (repo_path / "materialization-run.json").read_text() == "{not json"
 
 
 def test_recover_materialization_clears_run_only_without_ref_mutation(workspace: Path) -> None:
@@ -332,7 +329,7 @@ def test_recover_materialization_verify_rejects_corrupt_run_and_preserves_state(
     write_dirty_flag(str(repo_path), "crashed")
     (repo_path / "materialization-run.json").write_text("{not json")
 
-    with pytest.raises(InvalidRepositoryStateError, match="ledger is unreadable"):
+    with pytest.raises(InvalidRepositoryStateError, match="original versioned run ledger"):
         m.recover_materialization(mode="verify")
 
     assert (repo_path / "dirty").exists()
@@ -408,7 +405,7 @@ def test_resumable_activation_rehydrates_pending(workspace: Path) -> None:
     m2.deactivate()
 
 
-def test_activate_recover_repair(workspace: Path) -> None:
+def test_activate_recover_repair_refuses_missing_original_run(workspace: Path) -> None:
     from vcs_core import DirtyPushError
     from vcs_core.testing import write_dirty_flag
 
@@ -426,12 +423,13 @@ def test_activate_recover_repair(workspace: Path) -> None:
         m2.activate()
 
     m3 = VcsCore(str(workspace))
-    m3.activate(recover="repair")
-    assert m3.status().commits_ahead == 0
-    m3.deactivate()
+    with pytest.raises(InvalidRepositoryStateError, match="original versioned run ledger"):
+        m3.activate(recover="repair")
+    assert m3.status().commits_ahead > 0
+    assert (workspace / ".vcscore/dirty").exists()
 
 
-def test_activate_recover_force(workspace: Path) -> None:
+def test_activate_recover_force_refuses_missing_original_run(workspace: Path) -> None:
     from vcs_core.testing import write_dirty_flag
 
     m1 = VcsCore(str(workspace))
@@ -444,9 +442,10 @@ def test_activate_recover_force(workspace: Path) -> None:
     write_dirty_flag(repo_path, "crashed")
 
     m2 = VcsCore(str(workspace))
-    m2.activate(recover="force")
-    assert m2.status().commits_ahead == 0
-    m2.deactivate()
+    with pytest.raises(InvalidRepositoryStateError, match="original versioned run ledger"):
+        m2.activate(recover="force")
+    assert m2.status().commits_ahead > 0
+    assert (workspace / ".vcscore/dirty").exists()
 
 
 def test_discard_emits_snapshot_effect(mg: VcsCore) -> None:
@@ -1722,7 +1721,7 @@ def test_recover_verify_raises_not_implemented(workspace: Path) -> None:
     repo_path = str(workspace / ".vcscore")
     write_dirty_flag(repo_path, "crashed")
 
-    with pytest.raises(InvalidRepositoryStateError, match="ledger is missing"):
+    with pytest.raises(InvalidRepositoryStateError, match="original versioned run ledger"):
         m.recover_dirty_push(mode="verify")
 
 

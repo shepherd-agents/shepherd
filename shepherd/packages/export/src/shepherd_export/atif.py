@@ -15,16 +15,16 @@ from typing import Any
 from shepherd_core.scope.stream import Stream
 
 try:
-    from harbor.models.trajectories import (  # type: ignore[import]
+    from harbor.models.trajectories import (
         Agent as ATIFAgent,
     )
-    from harbor.models.trajectories import (  # type: ignore[import]
+    from harbor.models.trajectories import (
         Observation,
         ObservationResult,
         Step,
         Trajectory,
     )
-    from harbor.models.trajectories import (  # type: ignore[import]
+    from harbor.models.trajectories import (
         ToolCall as ATIFToolCall,
     )
 
@@ -347,7 +347,7 @@ def from_claude_code_session(session_path: str | Path) -> Stream:
     import shutil
     import tempfile
 
-    from harbor.agents.installed.claude_code import ClaudeCode  # type: ignore[import]
+    from harbor.agents.installed.claude_code import ClaudeCode
 
     session_path = Path(session_path)
 

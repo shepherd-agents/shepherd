@@ -46,13 +46,42 @@ from vcs_core._authority import (
     AuthzMatchView,
     GitRepoAuthorityRequest,
 )
+from vcs_core._binding_publication import (
+    BindingPublicationPolicy,
+    BindingPublicationReceipt,
+    PreparedBindingsCapability,
+    StagedBindingRevision,
+)
+from vcs_core._binding_snapshot import BindingSnapshot, BindingSnapshotCleanupError
 
 # Boot-time workspace adoption — the Python twin of `vcs-core init --adopt`:
 # record pre-existing workspace files as ordinary effects on ground so that
 # later materialization (`push`) owns them. Promoted at B3c-3 alongside
 # `VcsCore.world_oid()`; the CLI was previously the only caller.
 from vcs_core._command_envelope import AuthorityMergeControl, CommandExecutionOptions
+from vcs_core._host_cache import host_cache_home
 from vcs_core._identity import initialize_ground_world_id
+from vcs_core._image_request import PreparationImageCleanup, PreparationImageRequest, StoredFileImage
+from vcs_core._patch_manager import trusted_host_file_io
+from vcs_core._preparation import PreparationCapability
+from vcs_core._preparation_bootstrap import PreparationBootstrapPolicy, validate_preparation_images
+from vcs_core._preparation_image import PreparationImageLease
+from vcs_core._preparation_records import (
+    PREPARATION_CAPABILITY_VERSION,
+    PreparationCancellation,
+    PreparationCleanup,
+    PreparationLimits,
+    PreparationPolicy,
+    PreparationResult,
+)
+from vcs_core._preparation_request import (
+    PreparationRequest,
+    validate_preparation_environment,
+    validate_preparation_launch,
+)
+from vcs_core._runtime_primer import run_confined_runtime_probe
+from vcs_core._seal_recovery import resolve_interrupted_seal
+from vcs_core._shared_runtime_cache import SharedRuntimeLease
 from vcs_core._workspace_adoption import adopt_workspace_baseline
 
 # --- Group B: the run / command seam (shared with the SPI; consumer send-side) ---
@@ -77,24 +106,51 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CALL_API_VERSION",
+    "PREPARATION_CAPABILITY_VERSION",
     "AuthorityDecision",
     "AuthorityExecutionOutcome",
     "AuthorityMergeControl",
     "AuthorityMergeResult",
     "AuthorityOutcome",
     "AuthzMatchView",
+    "BindingPublicationPolicy",
+    "BindingPublicationReceipt",
+    "BindingSnapshot",
+    "BindingSnapshotCleanupError",
     "CommandExecutionOptions",
     "CommandRequest",
     "DriverContext",
     "DriverIngressResult",
     "GitRepoAuthorityRequest",
+    "PreparationBootstrapPolicy",
+    "PreparationCancellation",
+    "PreparationCapability",
+    "PreparationCleanup",
+    "PreparationImageCleanup",
+    "PreparationImageLease",
+    "PreparationImageRequest",
+    "PreparationLimits",
+    "PreparationPolicy",
+    "PreparationRequest",
+    "PreparationResult",
+    "PreparedBindingsCapability",
+    "SharedRuntimeLease",
+    "StagedBindingRevision",
     "Store",
+    "StoredFileImage",
     "VcsCore",
     "adopt_workspace_baseline",
     "build_builtin_substrate_context",
+    "host_cache_home",
     "initialize_ground_world_id",
     "native_jail_available",
+    "resolve_interrupted_seal",
+    "run_confined_runtime_probe",
     "substrate_client",
+    "trusted_host_file_io",
+    "validate_preparation_environment",
+    "validate_preparation_images",
+    "validate_preparation_launch",
     "version_surfaces",
 ]
 
@@ -116,6 +172,7 @@ def version_surfaces() -> dict[str, object]:
         "call_api": CALL_API_VERSION,
         "ingestion_spi": SPI_VERSION,
         "execution_capability": EXECUTION_CAPABILITY_VERSION,
+        "preparation_capability": PREPARATION_CAPABILITY_VERSION,
     }
 
 

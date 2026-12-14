@@ -29,13 +29,13 @@ from shepherd_dialect.workspace_control import (
     RunOutputSettlementEvidence,
     RunOutputSettlementPolicy,
     RunRef,
-    RunStartError,
     ShepherdRunLedgerDriver,
     ShepherdTaskArtifactDriver,
     ShepherdTaskLedgerDriver,
     ShepherdWorkspace,
     TaskNotFoundError,
     TaskRef,
+    TaskRegistrationError,
     WorkspaceControlError,
     WorkspaceRef,
     WorkspaceRun,
@@ -47,7 +47,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-pytestmark = pytest.mark.workspace_scenario
+pytestmark = [pytest.mark.prepared_native, pytest.mark.workspace_scenario]
 
 
 def _make_workspace(root: Path) -> ShepherdWorkspace:
@@ -82,8 +82,8 @@ def _write_task_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
 from shepherd_runtime.nucleus import GitRepo
 
 
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
+def fix_bug(repo: GitRepo, issue: str) -> None:
+    repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
 """,
         encoding="utf-8",
     )
@@ -156,7 +156,7 @@ def test_public_workspace_run_keeps_run_ledger_keyed_and_bounded(
                 "sample_tasks.fix_bug",
                 repo=_copy_git_repo(repo),
                 args={"issue": issue},
-                placement="advisory",
+                placement="jail",
             )
             for issue in ("parser", "renderer", "docs")
         )
@@ -201,7 +201,7 @@ def test_public_handle_surface_select_reacquire_run_loop(
         assert same_ref_task != task
         assert task.definition == workspace.tasks.get(task_ref)
         assert task.to_json()["task_ref"] == task_ref.id
-        run1 = task.run(repo=_copy_git_repo(repo1), args={"issue": "first"}, placement="advisory")
+        run1 = task.run(repo=_copy_git_repo(repo1), args={"issue": "first"}, placement="jail")
 
         assert isinstance(run1, WorkspaceRun)
         assert run1.ref == RunRef(id=run1.run_ref)
@@ -282,9 +282,9 @@ def test_public_handle_surface_select_reacquire_run_loop(
         assert repo2.basis.world_oid != retained_repo1.basis.world_oid
         assert not same_git_binding_state(repo1.basis, repo2.basis)
         with pytest.raises(WorkspaceControlError, match="current selected workspace binding state"):
-            task.run(repo=repo1, args={"issue": "stale"}, placement="advisory")
+            task.run(repo=repo1, args={"issue": "stale"}, placement="jail")
 
-        run2 = task.run(repo=_copy_git_repo(repo2), args={"issue": "second"}, placement="advisory")
+        run2 = task.run(repo=_copy_git_repo(repo2), args={"issue": "second"}, placement="jail")
         output2 = run2.output()
         retained_repo2 = _assert_readonly_git_repo(output2)
         assert output2.read_file("candidate.txt") == (b"selected candidate: second\n", 0o100644)
@@ -305,7 +305,7 @@ def test_public_handle_surface_select_reacquire_run_loop(
         reopened.close()
 
 
-def test_public_workspace_task_missing_and_draft_fail_closed(
+def test_public_workspace_task_missing_and_unresolved_dependency_fail_closed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -320,16 +320,14 @@ def test_public_workspace_task_missing_and_draft_fail_closed(
         with pytest.raises(TaskNotFoundError, match="no active task"):
             missing.run(repo=repo)
 
-        draft = workspace.tasks.register(
-            source,
-            may_default="ReadWrite",
-            declared_dependencies={"repair": {"task_id": "sample_tasks.repair", "selector": "active"}},
-        )
-        assert draft.status == "draft"
-        draft_task = workspace.tasks.task(f"sample_tasks.fix_bug@{draft.version}")
-        assert draft_task.definition == draft
-        with pytest.raises(RunStartError, match="is draft"):
-            draft_task.run(repo=repo, args={"issue": "draft"}, placement="advisory")
+        with pytest.raises(TaskRegistrationError) as refusal:
+            workspace.tasks.register(
+                source,
+                may_default="ReadWrite",
+                declared_dependencies={"repair": {"task_id": "sample_tasks.repair", "selector": "active"}},
+            )
+        assert "declared task dependency does not resolve" in str(refusal.value.__cause__)
+        assert workspace.tasks.get("sample_tasks.fix_bug") is None
     finally:
         workspace.close()
 
@@ -349,19 +347,19 @@ def test_public_cli_settlement_verbs_are_exact_and_stateful(
             "sample_tasks.fix_bug",
             repo=selected_before,
             args={"issue": "release"},
-            placement="advisory",
+            placement="jail",
         )
         discarded = workspace.run(
             "sample_tasks.fix_bug",
             repo=selected_before,
             args={"issue": "discard"},
-            placement="advisory",
+            placement="jail",
         )
         selected = workspace.run(
             "sample_tasks.fix_bug",
             repo=selected_before,
             args={"issue": "select"},
-            placement="advisory",
+            placement="jail",
         )
         selected_output_repo = _assert_readonly_git_repo(selected.output())
         ledger_before_settlement = _run_ledger_revision(workspace)
@@ -421,7 +419,7 @@ def test_public_best_of_n_is_plain_user_code_over_handles(
         task = workspace.tasks.task("sample_tasks.fix_bug")
 
         candidates = [
-            task.run(repo=_copy_git_repo(repo), args={"issue": issue}, placement="advisory")
+            task.run(repo=_copy_git_repo(repo), args={"issue": issue}, placement="jail")
             for issue in ("alpha", "winner", "omega")
         ]
         outputs = [candidate.output() for candidate in candidates]
@@ -458,7 +456,7 @@ def test_public_settlement_rejects_bare_forged_and_stale_outputs(
     try:
         workspace.tasks.register(source, may_default="ReadWrite")
         repo = _seed_selected_workspace(workspace)
-        run = workspace.run("sample_tasks.fix_bug", repo=repo, args={"issue": "guard"}, placement="advisory")
+        run = workspace.run("sample_tasks.fix_bug", repo=repo, args={"issue": "guard"}, placement="jail")
         output = run.output()
 
         with pytest.raises(WorkspaceControlError, match="RunOutput from this workspace"):
@@ -472,7 +470,7 @@ def test_public_settlement_rejects_bare_forged_and_stale_outputs(
                 "sample_tasks.fix_bug",
                 repo=foreign_repo,
                 args={"issue": "foreign"},
-                placement="advisory",
+                placement="jail",
             )
             with pytest.raises(WorkspaceControlError, match="this workspace"):
                 workspace.release(foreign_run.output())

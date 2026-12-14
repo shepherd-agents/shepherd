@@ -88,15 +88,6 @@ def world_publication_lease_index_ref(world_store_id: str) -> str:
     return f"refs/vcscore/publishing/lease-index/{encode_ref_component(world_store_id)}"
 
 
-def world_open_operation_journal_index_ref(world_store_id: str) -> str:
-    """Ref for the open-operation-journal accelerator index (one per world store).
-
-    Lives under ``publishing/`` — deliberately NOT under ``ops/open/*`` — so the index's own ref is
-    never counted by its ``rebuild_source`` scan of the open-journal family.
-    """
-    return f"refs/vcscore/publishing/open-journal-index/{encode_ref_component(world_store_id)}"
-
-
 def world_retention_receipt_ref(authority_ref: str, world_oid: str) -> str:
     return f"refs/vcscore/retention/receipts/{encode_ref_component(authority_ref)}/{encode_ref_component(world_oid)}"
 

@@ -79,6 +79,7 @@ class CommandExecutionOptions:
     success_disposition: ExecutionSuccessDisposition = "merge"
     seal_output_binding: str = "workspace"
     authority_merge: AuthorityMergeControl | None = None
+    seal_owner: str | None = None
 
 
 def command_execution_options_from_mapping(options: Mapping[str, object] | None) -> CommandExecutionOptions:
@@ -114,6 +115,10 @@ def validate_command_execution_options(options: CommandExecutionOptions) -> None
         )
     if type(options.seal_output_binding) is not str or not options.seal_output_binding:
         raise CommandEnvelopeError("Command execution option 'seal_output_binding' must be a non-empty string.")
+    if options.seal_owner is not None and (
+        options.success_disposition != "seal" or not isinstance(options.seal_owner, str) or not options.seal_owner
+    ):
+        raise CommandEnvelopeError("Only a seal may carry a nonempty execution owner.")
     if options.authority_merge is not None and not isinstance(options.authority_merge, AuthorityMergeControl):
         raise CommandEnvelopeError("Command execution option 'authority_merge' must be AuthorityMergeControl or None.")
     if options.success_disposition == "authority_merge":

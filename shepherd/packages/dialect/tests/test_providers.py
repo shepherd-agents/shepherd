@@ -552,6 +552,7 @@ def test_read_host_login_records_source_trail_without_secrets(tmp_path, monkeypa
     """The real reader returns a `(source_class, status)` trail — no paths, no bytes —
     and continues past a missing configured source to the default file."""
     _clear_claude_auth_env(monkeypatch)
+    monkeypatch.setattr(providers_module.sys, "platform", "linux")
     cfg = tmp_path / "cfgdir"
     cfg.mkdir()
     home = tmp_path / "home"
@@ -570,6 +571,65 @@ def test_read_host_login_records_source_trail_without_secrets(tmp_path, monkeypa
     assert str(cfg) not in flat
     assert str(home) not in flat
     assert "expiresAt" not in flat
+
+
+@pytest.mark.parametrize("keychain", ["fresh", "expired", "missing", "denied", "timeout"])
+def test_expired_default_login_uses_fresh_keychain_or_preserves_expiry(tmp_path, monkeypatch, keychain) -> None:
+    """A real browser-login refresh must survive a stale default file without hiding lookup failures."""
+    _clear_claude_auth_env(monkeypatch)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(providers_module.sys, "platform", "darwin")
+    monkeypatch.setattr(providers_module.time, "time", lambda: 10)
+    monkeypatch.setattr(providers_module.Path, "home", classmethod(lambda cls: tmp_path))
+    (tmp_path / ".claude").mkdir()
+    stale = b'{"claudeAiOauth":{"expiresAt":1}}'
+    fresh = b'{"claudeAiOauth":{"expiresAt":20000}}'
+    (tmp_path / ".claude/.credentials.json").write_bytes(stale)
+
+    def lookup(command, **kwargs):
+        assert command == ["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"]
+        assert kwargs["timeout"] == 10
+        if keychain == "timeout":
+            raise subprocess.TimeoutExpired(command, 10)
+        code = {"fresh": 0, "expired": 0, "missing": 44, "denied": 1}[keychain]
+        return subprocess.CompletedProcess(command, code, stdout=fresh if keychain == "fresh" else stale)
+
+    monkeypatch.setattr(providers_module.subprocess, "run", lookup)
+    resolution = providers_module._resolve_claude_auth_diagnostic()
+    assert resolution.blob == (fresh if keychain == "fresh" else stale)
+    assert resolution.source == ("macos_keychain" if keychain == "fresh" else "default_config")
+    assert providers_module.claude_auth_status().ok is (keychain == "fresh")
+    assert resolution.attempts[0] == ("default_config", "default_config_expired")
+    assert str(tmp_path) not in repr(resolution.attempts)
+    assert "expiresAt" not in repr(resolution.attempts)
+
+
+@pytest.mark.parametrize("source", ["configured_config", "default_config"])
+def test_explicit_or_current_login_never_queries_keychain(tmp_path, monkeypatch, source) -> None:
+    _clear_claude_auth_env(monkeypatch)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(providers_module.sys, "platform", "darwin")
+    monkeypatch.setattr(providers_module.time, "time", lambda: 10)
+    monkeypatch.setattr(providers_module.Path, "home", classmethod(lambda cls: tmp_path))
+    config = tmp_path / ".claude"
+    config.mkdir()
+    blob = b'{"claudeAiOauth":{"expiresAt":20000}}'
+    if source == "configured_config":
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config))
+        blob = b'{"claudeAiOauth":{"expiresAt":1}}'
+    (config / ".credentials.json").write_bytes(blob)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("unexpected keychain lookup")
+
+    monkeypatch.setattr(providers_module.subprocess, "run", forbidden)
+    resolution = providers_module._resolve_claude_auth_diagnostic()
+    assert resolution.source == source
+    assert resolution.blob == blob
+
+
+def test_keychain_not_found_is_not_a_credential_source() -> None:
+    assert _HostLoginLookup(None, (("macos_keychain", "keychain_not_found"),)).source is None
 
 
 def test_probe_claude_auth_reports_not_logged_in(monkeypatch) -> None:

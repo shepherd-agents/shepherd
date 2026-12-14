@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal, cast
 
 from shepherd_dialect.provider_runtime import (
     PROVIDER_INVOCATION_COMPLETED,
@@ -24,9 +24,6 @@ from shepherd_dialect.provider_runtime import (
 )
 from shepherd_dialect.providers import ClaudeHeadlessProvider
 from shepherd_dialect.runtime_options import RuntimeOptions, RuntimeOptionsError, parse_runtime_options
-
-if TYPE_CHECKING:
-    from shepherd_dialect.workspace_control.schemas import TaskArtifactLock
 
 JsonObject = dict[str, object]
 WorkspaceRuntimeProviderKind = Literal["static", "claude"]
@@ -57,6 +54,14 @@ class RuntimeProviderTaskExecutorDescriptor:
 
 
 @dataclass(frozen=True)
+class WorkspaceProviderTaskIdentity:
+    """Narrow verified identity supplied by the selected prepared lock."""
+
+    task_id: str
+    version: str
+
+
+@dataclass(frozen=True)
 class WorkspaceRunRuntimePlan:
     """Validated public runtime envelope for a workspace-control run."""
 
@@ -69,6 +74,12 @@ class WorkspaceRunRuntimePlan:
     @property
     def uses_execution_provider(self) -> bool:
         return self.provider_kind is not None
+
+    @property
+    def minimum_executor_kind(self) -> Literal["in_process", "confined_process"]:
+        # The prepared Body provider and Claude both launch through the syscall jail.
+        # Static has a separate supported advisory route.
+        return "in_process" if self.provider_kind == "static" else "confined_process"
 
     def policy_payload(self) -> JsonObject | None:
         if not self.supplied:
@@ -122,7 +133,7 @@ class _WorkspaceClaudeInvocation:
     provider_id: str
     prompt: str
     model_name: str | None
-    task_lock: TaskArtifactLock
+    task_identity: WorkspaceProviderTaskIdentity
     kwargs: Mapping[str, Any]
     input_artifacts: tuple[WorkspaceRuntimeInputArtifact, ...]
 
@@ -161,7 +172,7 @@ class StaticWorkspaceRuntimeProvider:
     directly only for advisory placement.
     """
 
-    task_lock: TaskArtifactLock
+    task_identity: WorkspaceProviderTaskIdentity
     kwargs: Mapping[str, Any]
     model_name: str | None
     enforce_with_launch_confined: bool
@@ -183,7 +194,7 @@ class StaticWorkspaceRuntimeProvider:
             from vcs_core.spi import ExecutionAuthorityRequired
 
             raise ExecutionAuthorityRequired("static workspace runtime provider requires execution authority")
-        path, content = _static_runtime_artifact(self.task_lock, self.kwargs)
+        path, content = _static_runtime_artifact(self.task_identity, self.kwargs)
         invocation_id = _static_runtime_invocation_id(self.provider_id, execution)
         started = ProviderEvent(
             kind=PROVIDER_INVOCATION_STARTED,
@@ -193,8 +204,8 @@ class StaticWorkspaceRuntimeProvider:
             event_id=f"{invocation_id}:started",
             model=self.model_name,
             payload={
-                "task_id": self.task_lock.task_id,
-                "task_version": self.task_lock.version,
+                "task_id": self.task_identity.task_id,
+                "task_version": self.task_identity.version,
                 "artifact_path": path,
                 "args_digest": digest_jsonable(dict(self.kwargs)),
             },
@@ -290,8 +301,9 @@ class ClaudeWorkspaceRuntimeProvider:
     local CLI invocation/parsing to the existing headless Claude provider.
     """
 
-    task_lock: TaskArtifactLock
-    artifact_payload: Mapping[str, Any]
+    task_identity: WorkspaceProviderTaskIdentity
+    entrypoint: Mapping[str, str]
+    source_files: tuple[tuple[str, str], ...]
     kwargs: Mapping[str, Any]
     model_name: str | None
     input_artifacts: tuple[WorkspaceRuntimeInputArtifact, ...] = ()
@@ -315,8 +327,9 @@ class ClaudeWorkspaceRuntimeProvider:
             raise ExecutionAuthorityRequired("Claude workspace runtime provider requires execution authority")
         root = Path(execution.working_path)
         prompt = _claude_runtime_prompt(
-            task_lock=self.task_lock,
-            artifact_payload=self.artifact_payload,
+            task_identity=self.task_identity,
+            entrypoint=self.entrypoint,
+            source_files=self.source_files,
             kwargs=self.kwargs,
             input_artifacts=self.input_artifacts,
         )
@@ -325,7 +338,7 @@ class ClaudeWorkspaceRuntimeProvider:
             provider_id=self.provider_id,
             prompt=prompt,
             model_name=self.model_name,
-            task_lock=self.task_lock,
+            task_identity=self.task_identity,
             kwargs=self.kwargs,
             input_artifacts=self.input_artifacts,
         )
@@ -365,7 +378,7 @@ class ClaudeWorkspaceRuntimeProvider:
 
         provider_events = tuple(getattr(result, "provider_events", ()))
         _record_provider_events(self.launch_metadata, provider_events)
-        return result
+        return cast("ExecutionProviderResult", result)
 
 
 def resolve_workspace_run_runtime_plan(value: Mapping[str, object] | RuntimeOptions | None) -> WorkspaceRunRuntimePlan:
@@ -406,7 +419,7 @@ def resolve_workspace_run_runtime_plan(value: Mapping[str, object] | RuntimeOpti
 
 
 def _static_runtime_artifact(
-    task_lock: TaskArtifactLock,
+    task_identity: WorkspaceProviderTaskIdentity,
     kwargs: Mapping[str, Any],
 ) -> tuple[str, bytes]:
     raw_path = kwargs.get("output_path", kwargs.get("artifact_path", "index.html"))
@@ -420,7 +433,7 @@ def _static_runtime_artifact(
     elif "output_content" in kwargs:
         raw_content = kwargs["output_content"]
     else:
-        raw_content = _default_static_runtime_artifact_text(task_lock, kwargs)
+        raw_content = _default_static_runtime_artifact_text(task_identity, kwargs)
     return path, _static_runtime_content_bytes(raw_content)
 
 
@@ -439,10 +452,12 @@ def _static_runtime_content_bytes(value: object) -> bytes:
     return json.dumps(value, indent=2, sort_keys=True, default=str).encode("utf-8")
 
 
-def _default_static_runtime_artifact_text(task_lock: TaskArtifactLock, kwargs: Mapping[str, Any]) -> str:
+def _default_static_runtime_artifact_text(
+    task_identity: WorkspaceProviderTaskIdentity, kwargs: Mapping[str, Any]
+) -> str:
     payload = {
-        "task_id": task_lock.task_id,
-        "task_version": task_lock.version,
+        "task_id": task_identity.task_id,
+        "task_version": task_identity.version,
         "args": dict(kwargs),
     }
     body = json.dumps(payload, indent=2, sort_keys=True, default=str)
@@ -518,26 +533,25 @@ class _LaunchMetadataExecutionProxy:
 
 def _claude_runtime_prompt(
     *,
-    task_lock: TaskArtifactLock,
-    artifact_payload: Mapping[str, Any],
+    task_identity: WorkspaceProviderTaskIdentity,
+    entrypoint: Mapping[str, str],
+    source_files: tuple[tuple[str, str], ...],
     kwargs: Mapping[str, Any],
     input_artifacts: tuple[WorkspaceRuntimeInputArtifact, ...],
 ) -> str:
-    entrypoint = artifact_payload.get("entrypoint")
-    source_files = _claude_prompt_source_files(artifact_payload)
+    if not source_files:
+        raise ValueError("Claude runtime requires admitted task source")
     args_json = json.dumps(_prompt_jsonable(dict(kwargs)), indent=2, sort_keys=True, default=str)
     manifest = [artifact.manifest_entry() for artifact in input_artifacts]
     manifest_json = json.dumps(manifest, indent=2, sort_keys=True)
     source_block = "\n\n".join(f"### {path}\n```python\n{content}\n```" for path, content in source_files)
-    if not source_block:
-        source_block = "(no source text available)"
     return (
         "You are executing one Shepherd workspace-control task as a local Claude agent.\n"
         "Work only in the current working directory. Create or update only the artifacts requested by the task.\n"
         "Do not persist credentials, provider config, prompts, transcripts, or scratch files.\n"
         "The framework will retain files you write in the working directory after you exit.\n\n"
-        f"Task id: {task_lock.task_id}\n"
-        f"Task version: {task_lock.version}\n"
+        f"Task id: {task_identity.task_id}\n"
+        f"Task version: {task_identity.version}\n"
         f"Entrypoint: {json.dumps(entrypoint, sort_keys=True, default=str)}\n\n"
         "Task contract source:\n"
         f"{source_block}\n\n"
@@ -550,21 +564,6 @@ def _claude_runtime_prompt(
         "If the task asks for HTML, write a complete self-contained HTML document to the requested output path. "
         "Return a short textual summary only after writing the requested file artifacts."
     )
-
-
-def _claude_prompt_source_files(artifact_payload: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
-    files = artifact_payload.get("files")
-    if not isinstance(files, list | tuple):
-        return ()
-    out: list[tuple[str, str]] = []
-    for raw in files:
-        if not isinstance(raw, Mapping):
-            continue
-        path = raw.get("path")
-        content = raw.get("content")
-        if isinstance(path, str) and isinstance(content, str):
-            out.append((path, content))
-    return tuple(out)
 
 
 def _prompt_jsonable(value: object) -> object:
@@ -673,6 +672,7 @@ __all__ = [
     "ClaudeWorkspaceRuntimeProvider",
     "RuntimeProviderTaskExecutorDescriptor",
     "StaticWorkspaceRuntimeProvider",
+    "WorkspaceProviderTaskIdentity",
     "WorkspaceRunRuntimePlan",
     "WorkspaceRuntimeInputArtifact",
     "WorkspaceRuntimePlanError",

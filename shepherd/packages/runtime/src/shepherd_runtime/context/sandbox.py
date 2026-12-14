@@ -117,7 +117,7 @@ class GitWorktreeSandbox:
                 self._source_repo_obj = Repo(str(self.source_repo))
             except (InvalidGitRepositoryError, NoSuchPathError) as e:
                 raise RuntimeError(f"Not a valid git repository: {self.source_repo}") from e
-        return self._source_repo_obj  # type: ignore[no-any-return]
+        return self._source_repo_obj
 
     def setup(self, context: ExecutionContext | None = None) -> None:
         start = time.perf_counter()

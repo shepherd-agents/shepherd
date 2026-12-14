@@ -32,7 +32,6 @@ from vcs_core._incremental._git_record import (
     with_self_digest,
     write_record,
 )
-from vcs_core._ref_txn import RefMove
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -75,28 +74,13 @@ class IndexSegment:
 
 @dataclass(frozen=True)
 class PreparedSegmentWrite:
-    """A delta-index advance prepared but not yet committed (record written, ref not moved).
-
-    The customer folds :meth:`ref_move` into its own atomic ``git update-ref --stdin``
-    transaction (alongside the authority ref-moves); ``segment`` becomes live iff that transaction
-    commits. On a CAS loss (the ref moved underneath) the customer re-prepares. When
-    ``idempotent_noop`` is true the delta did not change the materialized set, so there is **no**
-    ref-move to batch — skip ``ref_move``; ``segment`` is the unchanged current segment.
-    """
+    """Internal result of preparing one standalone index CAS."""
 
     ref: str
     new_commit: str
     expected_oid: str | None
     segment: IndexSegment
     idempotent_noop: bool
-
-    def ref_move(self) -> RefMove:
-        """The :class:`RefMove` that commits this advance (do not call for an idempotent no-op).
-
-        The customer batches it into a ``git update-ref --stdin`` transaction with the authority
-        ref-moves, so index and authority advance atomically.
-        """
-        return RefMove(ref=self.ref, new_oid=self.new_commit, expected_oid=self.expected_oid)
 
 
 class DeltaIndex(Protocol):
@@ -157,9 +141,7 @@ class SingleSegmentDeltaIndex:
     def extend(self, delta: Mapping[str, Any]) -> IndexSegment:
         """Apply ``delta`` and CAS a new segment via a standalone ``git update-ref`` (the per-publish path).
 
-        Idempotent: a delta that does not change the materialized set is a no-op. For a hot per-op
-        path that needs the ref-move batched atomically into another transaction, use
-        :meth:`prepare_extend` instead of paying a standalone CAS subprocess.
+        Idempotent: a delta that does not change the materialized set is a no-op.
         """
         added, removed = self._split_delta(delta)
         last_error: InvalidRepositoryStateError | None = None
@@ -172,20 +154,6 @@ class SingleSegmentDeltaIndex:
             last_error = InvalidRepositoryStateError("CAS lost during extend")
         raise last_error or InvalidRepositoryStateError(f"delta index CAS contention exceeded retries at {self._ref}")
 
-    def prepare_extend(self, delta: Mapping[str, Any]) -> PreparedSegmentWrite:
-        """Prepare a delta advance WITHOUT moving the ref, for an atomic co-write.
-
-        Reads the current segment, folds ``delta`` (missing → rebuild from authority, exactly as
-        :meth:`extend`), writes the new record commit, and returns a :class:`PreparedSegmentWrite`
-        whose ref-move the customer batches into its own ``git update-ref --stdin`` transaction
-        (with the authority ref-moves) so index and authority advance together. The returned
-        ``segment`` is live iff that transaction commits; on a CAS loss the customer re-prepares
-        (the base moved). The CAS is the customer's, so this does **not** retry — the retry loop
-        wraps the whole co-write.
-        """
-        added, removed = self._split_delta(delta)
-        return self._prepare_once(added, removed)
-
     def compact(self) -> IndexSegment:
         current = self.read()
         return current if current is not None else self.rebuild_from_durable_history()
@@ -195,8 +163,9 @@ class SingleSegmentDeltaIndex:
     def rebuild_from_durable_history(self) -> IndexSegment:
         """Recompute the index from the authoritative source and persist it.
 
-        Tolerates a corrupt prior record (overwrites it). The only place the
-        authority's full scan runs.
+        Tolerates a corrupt prior record (overwrites it). The caller must exclude
+        participating authority/index writers across this entire method. CAS alone
+        does not establish a coherent observation or preserve pending reservations.
         """
         authoritative = dict(self._rebuild_source())
         last_error: InvalidRepositoryStateError | None = None
@@ -243,7 +212,7 @@ class SingleSegmentDeltaIndex:
     def _prepare_once(self, added: Mapping[str, Any], removed: tuple[str, ...]) -> PreparedSegmentWrite:
         """One fold+prepare pass: read base, apply delta, write the record (no ref-move).
 
-        Shared by :meth:`extend` (standalone CAS) and :meth:`prepare_extend` (batched co-write).
+        Used by :meth:`extend` for a standalone CAS.
         """
         expected_commit = current_ref_target(self._repo, self._ref)
         current = self.read()

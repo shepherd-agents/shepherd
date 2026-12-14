@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import importlib
 import sys
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from test_prepared_public_lifecycle import SYNTHETIC_PLATFORM
+from test_prepared_public_lifecycle import _workspace as _prepared_workspace
 from vcs_core import FilesystemSubstrate, MarkerSubstrate, Store, VcsCore, build_builtin_substrate_context
 from vcs_core.runtime_api import native_jail_available
 from vcs_core.runtime_substrate import TaskTraceSubstrateDriver
+from vcs_core.spi import ExecutionCapability
 
 import shepherd_dialect.workspace_control.runtime_provider as runtime_provider_module
 from shepherd_dialect.provider_runtime import ExecutionProviderResult, ProviderEvent, ProviderInvocationError
@@ -24,11 +28,12 @@ from shepherd_dialect.workspace_control import (
     WorkspaceControlError,
     get_run_args,
 )
+from shepherd_dialect.workspace_control.declaration_worker import normalize_declaration
 from shepherd_dialect.workspace_control.runtime_provider import (
     ClaudeWorkspaceRuntimeProvider,
+    WorkspaceProviderTaskIdentity,
     WorkspaceRuntimeInputArtifact,
 )
-from shepherd_dialect.workspace_control.schemas import TaskArtifactLock, TaskArtifactRef
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -68,7 +73,7 @@ def _write_static_probe_task(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
 from shepherd_runtime.nucleus import GitRepo
 
 
-def generate(repo: GitRepo, **kwargs):
+def generate(repo: GitRepo, **kwargs: str | dict[str, str | bool | None]) -> None:
     raise AssertionError("static runtime provider should own execution")
 """,
         encoding="utf-8",
@@ -83,21 +88,26 @@ def _seed_selected_workspace(workspace: ShepherdWorkspace) -> GitRepo:
     return workspace.git_repo()
 
 
-def _test_task_lock() -> TaskArtifactLock:
-    digest = "sha256:" + ("1" * 64)
-    return TaskArtifactLock(
-        task_id="runtime_provider_tasks.generate",
-        version="v1",
-        artifact_ref=TaskArtifactRef(
-            binding="task",
-            store_id="store",
-            resource_id="resource",
-            head="head",
-            artifact_digest=digest,
-        ),
-        artifact_digest=digest,
-        schema_digest="sha256:" + ("2" * 64),
+def _make_refusal_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str) -> ShepherdWorkspace:
+    # Control preparation/runtime inputs; real publication, stores and later validation run.
+    # Native success capstones retain the executable primer, real declaration and execution.
+    module_name, entrypoint = source.split(":")
+    function = getattr(importlib.import_module(module_name), entrypoint)
+    contract = normalize_declaration(function, intrinsic_policy={"may_default": "ReadWrite"})
+    workspace = _prepared_workspace(tmp_path / "refusal", monkeypatch, contract.to_json(), baseline=False)
+    monkeypatch.setattr(
+        "shepherd_dialect.workspace_control.prepared_execution.runtime_platform", lambda: SYNTHETIC_PLATFORM
     )
+
+    def refuse_launch(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("a prelaunch refusal reached confined execution")
+
+    monkeypatch.setattr(ExecutionCapability, "launch_confined", refuse_launch)
+    return workspace
+
+
+def _test_task_identity() -> WorkspaceProviderTaskIdentity:
+    return WorkspaceProviderTaskIdentity(task_id="runtime_provider_tasks.generate", version="v1")
 
 
 def test_workspace_discover_forwards_explicit_backend(
@@ -171,7 +181,7 @@ def test_claude_workspace_runtime_provider_records_events_and_scrubs_inputs(
             captured["provider_id"] = invocation.provider_id
             captured["prompt"] = invocation.prompt
             captured["model"] = invocation.model_name
-            captured["task_id"] = invocation.task_lock.task_id
+            captured["task_id"] = invocation.task_identity.task_id
             captured["input_count"] = len(invocation.input_artifacts)
             self.provider_id = invocation.provider_id
             self.model = invocation.model_name
@@ -220,18 +230,15 @@ def test_claude_workspace_runtime_provider_records_events_and_scrubs_inputs(
     )
     metadata: dict[str, object] = {"launch_confined_attempted": False}
     provider = ClaudeWorkspaceRuntimeProvider(
-        task_lock=_test_task_lock(),
-        artifact_payload={
-            "entrypoint": {"module": "runtime_provider_tasks", "qualname": "generate"},
-            "files": [
-                {
-                    "path": "runtime_provider_tasks.py",
-                    "content_encoding": "utf-8",
-                    "content": "from shepherd_runtime.nucleus import GitRepo\n\n"
-                    "def generate(repo: GitRepo, *, output_path):\n    '''Write an HTML artifact.'''\n",
-                }
-            ],
-        },
+        task_identity=_test_task_identity(),
+        entrypoint={"module": "runtime_provider_tasks", "qualname": "generate"},
+        source_files=(
+            (
+                "task/runtime_provider_tasks.py",
+                "from shepherd_runtime.nucleus import GitRepo\n\n"
+                "def generate(repo: GitRepo, *, output_path):\n    '''Write an HTML artifact.'''\n",
+            ),
+        ),
         kwargs={"output_path": "index.html", "source": {"kind": "skeleton.run_artifact_input.v1"}},
         model_name="sonnet",
         input_artifacts=(
@@ -337,18 +344,15 @@ def test_claude_workspace_runtime_provider_fails_closed_when_private_cleanup_lea
     monkeypatch.setattr(runtime_provider_module.shutil, "rmtree", lambda path: None)
     metadata: dict[str, object] = {"launch_confined_attempted": False}
     provider = ClaudeWorkspaceRuntimeProvider(
-        task_lock=_test_task_lock(),
-        artifact_payload={
-            "entrypoint": {"module": "runtime_provider_tasks", "qualname": "generate"},
-            "files": [
-                {
-                    "path": "runtime_provider_tasks.py",
-                    "content_encoding": "utf-8",
-                    "content": "from shepherd_runtime.nucleus import GitRepo\n\n"
-                    "def generate(repo: GitRepo, *, output_path):\n    '''Write an HTML artifact.'''\n",
-                }
-            ],
-        },
+        task_identity=_test_task_identity(),
+        entrypoint={"module": "runtime_provider_tasks", "qualname": "generate"},
+        source_files=(
+            (
+                "task/runtime_provider_tasks.py",
+                "from shepherd_runtime.nucleus import GitRepo\n\n"
+                "def generate(repo: GitRepo, *, output_path):\n    '''Write an HTML artifact.'''\n",
+            ),
+        ),
         kwargs={"output_path": "index.html"},
         model_name="sonnet",
         launch_metadata=metadata,
@@ -367,6 +371,7 @@ def test_claude_workspace_runtime_provider_fails_closed_when_private_cleanup_lea
     assert failed["payload"]["error_type"] == "_ClaudePrivateRuntimeCleanupError"
 
 
+@pytest.mark.prepared_native
 def test_workspace_task_run_static_runtime_provider_publishes_retained_output(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -420,6 +425,7 @@ def test_workspace_task_run_static_runtime_provider_publishes_retained_output(
         workspace.close()
 
 
+@pytest.mark.prepared_native
 def test_workspace_run_static_runtime_persists_args_and_artifact_input_refs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -489,6 +495,7 @@ def test_workspace_run_static_runtime_persists_args_and_artifact_input_refs(
         workspace.close()
 
 
+@pytest.mark.prepared_native
 def test_workspace_run_rejects_stale_artifact_input_ref_before_launch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -520,6 +527,7 @@ def test_workspace_run_rejects_stale_artifact_input_ref_before_launch(
         workspace.close()
 
 
+@pytest.mark.prepared_native
 def test_workspace_flow_fork_records_reopenable_trace_projection(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -604,7 +612,7 @@ def test_workspace_flow_fork_prelaunch_rejection_does_not_attach_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     source = _write_static_probe_task(tmp_path, monkeypatch)
-    workspace = _make_workspace(tmp_path / "ws")
+    workspace = _make_refusal_workspace(tmp_path, monkeypatch, source)
     try:
         workspace.tasks.register(source, may_default="ReadWrite")
         repo = _seed_selected_workspace(workspace)
@@ -627,6 +635,7 @@ def test_workspace_flow_fork_prelaunch_rejection_does_not_attach_run(
         workspace.close()
 
 
+@pytest.mark.prepared_native
 def test_workspace_flow_fork_attaches_failed_started_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -664,6 +673,7 @@ def test_workspace_flow_fork_attaches_failed_started_run(
         workspace.close()
 
 
+@pytest.mark.prepared_native
 def test_workspace_flow_trace_reconstructs_uc3_logical_retry_after_reopen(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -747,6 +757,7 @@ def test_workspace_flow_trace_reconstructs_uc3_logical_retry_after_reopen(
         workspace.close()
 
 
+@pytest.mark.prepared_native
 @pytest.mark.workspace_native_jail
 def test_workspace_run_static_runtime_provider_uses_launch_confined_when_jail_resolves(
     tmp_path: Path,
@@ -806,7 +817,7 @@ def test_workspace_run_runtime_provider_rejections_fail_before_launch(
     message: str,
 ) -> None:
     source = _write_static_probe_task(tmp_path, monkeypatch)
-    workspace = _make_workspace(tmp_path / "ws")
+    workspace = _make_refusal_workspace(tmp_path, monkeypatch, source)
     try:
         workspace.tasks.register(source, may_default="ReadWrite")
         repo = _seed_selected_workspace(workspace)
@@ -824,7 +835,7 @@ def test_workspace_run_claude_runtime_rejects_advisory_before_launch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     source = _write_static_probe_task(tmp_path, monkeypatch)
-    workspace = _make_workspace(tmp_path / "ws")
+    workspace = _make_refusal_workspace(tmp_path, monkeypatch, source)
     try:
         workspace.tasks.register(source, may_default="ReadWrite")
         repo = _seed_selected_workspace(workspace)
@@ -850,7 +861,7 @@ def test_workspace_run_claude_runtime_auto_rejects_without_native_jail(
 
     monkeypatch.setattr(workspace_module, "native_jail_available", lambda: False)
     source = _write_static_probe_task(tmp_path, monkeypatch)
-    workspace = _make_workspace(tmp_path / "ws")
+    workspace = _make_refusal_workspace(tmp_path, monkeypatch, source)
     try:
         workspace.tasks.register(source, may_default="ReadWrite")
         repo = _seed_selected_workspace(workspace)
@@ -868,6 +879,7 @@ def test_workspace_run_claude_runtime_auto_rejects_without_native_jail(
         workspace.close()
 
 
+@pytest.mark.prepared_native
 @pytest.mark.workspace_native_jail
 @pytest.mark.skipif(not native_jail_available(), reason="native jail backend is not available on this host")
 def test_workspace_run_claude_runtime_fake_transport_publishes_retained_outputs(
@@ -876,6 +888,8 @@ def test_workspace_run_claude_runtime_fake_transport_publishes_retained_outputs(
 ) -> None:
     class _FakeWorkspaceClaudeTransport:
         def __init__(self, invocation: object) -> None:
+            assert "def generate(repo: GitRepo" in invocation.prompt
+            assert "(no source text available)" not in invocation.prompt
             self.invocation = invocation
             self.provider_id = invocation.provider_id
             self.model = invocation.model_name or "fake-claude"

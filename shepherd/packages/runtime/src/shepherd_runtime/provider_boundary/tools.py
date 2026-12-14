@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import inspect
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -86,7 +86,8 @@ class StubToolHandler:
             result = fn(payload)
             if inspect.iscoroutine(result):
                 result = await result
-            return result
+            # Installed stub handlers contractually return the ToolHandlerEntry JSON-object response.
+            return cast("dict[str, Any]", result)
 
         # Effect kind is "namespace.name"; derive the bare name for the id.
         bare = effect_kind.split(".", 1)[1] if "." in effect_kind else effect_kind

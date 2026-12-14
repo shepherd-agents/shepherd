@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import struct
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -404,6 +405,13 @@ def test_daemon_connection_renders_app_errors_for_ipc(workspace: Path) -> None:
 
         def sendall(self, data: bytes) -> None:
             self.sent += data
+
+        def getsockopt(self, level: int, option: int, length: int) -> bytes:
+            # Present same-user peer credentials on Linux, like the real IPC socket.
+            del level, option
+            credentials = struct.pack("3i", os.getpid(), os.getuid(), os.getgid())
+            assert length == len(credentials)
+            return credentials
 
     daemon = SessionDaemon(str(workspace))
 

@@ -12,17 +12,26 @@ auto-recovery, the stealer would then archive that still-live run's operations. 
 identity check makes the age timeout unnecessary: every dead-holder case (crash, kill,
 power-loss, PID reuse) is reclaimed at once, and the one case that must not be reclaimed
 — a live long run — is exactly the one the identity check protects.
+
+A permanent guard inode serializes checking, claiming, reclaiming and releasing
+the ownership record. Never unlink the guard: replacing its inode would permit
+two independent flock holders. The guard is held only during ownership updates,
+not for the session lifetime, and is released by the OS on process loss.
 """
 
 from __future__ import annotations
 
 import contextlib
 import os
+import tempfile
 import time
 from pathlib import Path
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 from vcs_core._errors import ActivationError
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 try:  # psutil is not a declared dependency; the lock degrades safely without it.
     import psutil
@@ -39,35 +48,63 @@ class _LockHolder(NamedTuple):
 def acquire_session_lock(repo_path: str, session_id: str) -> None:
     """Acquire the cross-process lock on the ``.vcscore/`` repository.
 
-    Uses ``O_CREAT|O_EXCL`` for atomic creation. The lock records the holder's session
+    Uses a short exclusive guard and complete atomic claim. The record contains the session
     id, PID, timestamp, and (best-effort) process start time. A pre-existing lock is
     reclaimed only if its holder is provably gone (see the module docstring); otherwise
     activation fails closed rather than stealing a live session's lock.
     """
-    lock_path = str(Path(repo_path) / "session.lock")
-    try:
-        fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        os.write(fd, _lock_payload(session_id))
-        os.close(fd)
-    except FileExistsError:
-        holder = _read_lock(lock_path)
-        if _holder_is_gone(holder):
-            Path(lock_path).unlink()
-            acquire_session_lock(repo_path, session_id)
-            return
-        raise ActivationError(
-            f"Repository locked by session (PID {holder.pid}, held {holder.age:.0f}s). "
-            f"Another session is active. If you are certain that process is gone, remove {lock_path}."
-        ) from None
+    with _session_lock_guard(repo_path, blocking=False):
+        lock_path = Path(repo_path) / "session.lock"
+        if lock_path.exists():
+            holder = _read_lock(str(lock_path))
+            if not _holder_is_gone(holder):
+                raise ActivationError(
+                    f"Repository locked by session (PID {holder.pid}, held {holder.age:.0f}s). "
+                    f"Another session is active. If you are certain that process is gone, remove {lock_path}."
+                )
+            lock_path.unlink()
+        _claim_lock(lock_path, session_id)
 
 
 def release_session_lock(repo_path: str, session_id: str) -> None:
     """Release this session's lock if this session still owns it."""
-    lock = Path(repo_path) / "session.lock"
-    with contextlib.suppress(FileNotFoundError):
-        held_session_id = lock.read_text().split("\n", 1)[0]
-        if held_session_id == session_id:
-            lock.unlink()
+    with _session_lock_guard(repo_path, blocking=True):
+        lock = Path(repo_path) / "session.lock"
+        with contextlib.suppress(FileNotFoundError):
+            held_session_id = lock.read_text().split("\n", 1)[0]
+            if held_session_id == session_id:
+                lock.unlink()
+
+
+@contextlib.contextmanager
+def _session_lock_guard(repo_path: str, *, blocking: bool) -> Iterator[None]:
+    """Serialize ownership updates on one stable inode, including foreign release."""
+    import fcntl
+
+    path = Path(repo_path) / "session.lock.guard"
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    with os.fdopen(fd, "a+b") as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        except BlockingIOError:
+            raise ActivationError("Repository session ownership is being updated. Retry activation.") from None
+        try:
+            yield
+        finally:
+            fcntl.flock(stream, fcntl.LOCK_UN)
+
+
+def _claim_lock(path: Path, session_id: str) -> None:
+    """Expose only complete ownership bytes; abandoned temporary files grant nothing."""
+    fd, temporary = tempfile.mkstemp(prefix=".session-claim-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(_lock_payload(session_id))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temporary, path)
+    finally:
+        Path(temporary).unlink()
 
 
 def _lock_payload(session_id: str) -> bytes:

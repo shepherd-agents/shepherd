@@ -97,7 +97,7 @@ __all__ = [  # noqa: RUF022
     "effect_key_for_class",
     "effect_key_for_event",
     "is_explicit_effect_kind",
-    # handle() (C1)
+    # Handler dispatch is the C1 interception surface.
     "handle",
     # ask / tell (C1 perform side)
     "ask",

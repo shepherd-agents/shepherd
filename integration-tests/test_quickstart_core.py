@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import importlib.resources
 import json
+import runpy
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import tomllib
 from click.testing import CliRunner
 from shepherd.cli import main as shepherd_cli
+
+import shepherd as sp
 
 REPO = Path(__file__).resolve().parents[1]
 QUICKSTART_EXAMPLES = REPO / "examples" / "quickstart"
@@ -35,13 +40,57 @@ def test_quickstart_generator_emits_compilable_demo() -> None:
 
 
 def test_agent_task_generator_emits_compilable_demo() -> None:
-    """`sp demo write agent-task` emits a compilable bodyless-task script."""
+    """`sp demo write agent-task` emits a compilable explicit-source script."""
     result = CliRunner().invoke(shepherd_cli, ["demo", "write", "agent-task"])
 
     assert result.exit_code == 0, result.output
     assert "import shepherd as sp" in result.output
     assert "def write_program(" in result.output
+    assert "workspace.tasks.register_source(" in result.output
     compile(result.output, "<sp demo write agent-task>", "exec")
+
+
+def test_generated_agent_task_import_is_provider_side_effect_free(tmp_path: Path, monkeypatch) -> None:
+    """Importing the generated driver exposes helpers without probing auth or opening a workspace."""
+    result = CliRunner().invoke(shepherd_cli, ["demo", "write", "agent-task"])
+    assert result.exit_code == 0, result.output
+    generated = tmp_path / "agent_task.py"
+    generated.write_text(result.output, encoding="utf-8")
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("generated driver import must not perform provider or workspace work")
+
+    monkeypatch.setattr(shutil, "which", unexpected)
+    monkeypatch.setattr(sp, "open", unexpected)
+    namespace = runpy.run_path(str(generated))
+    assert callable(namespace["register_task"])
+    assert callable(namespace["main"])
+
+
+@pytest.mark.prepared_native
+def test_generated_agent_task_registers_its_exact_source(tmp_path: Path) -> None:
+    """The generated public helper performs real prepared registration without provider execution."""
+    result = CliRunner().invoke(shepherd_cli, ["demo", "write", "agent-task"])
+    assert result.exit_code == 0, result.output
+    generated = tmp_path / "agent_task.py"
+    generated.write_text(result.output, encoding="utf-8")
+    namespace = runpy.run_path(str(generated))
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    init_result = CliRunner().invoke(shepherd_cli, ["init", str(root)])
+    assert init_result.exit_code == 0, init_result.output
+    with sp.open(root) as workspace:
+        version = namespace["register_task"](workspace)
+
+    assert version.task_id == "quickstart.write_program"
+    assert version.import_path == "quickstart_agent_task:write_program"
+    assert version.may_default == "ReadWrite"
+    assert version.metadata["shepherd.ceiling_provenance"] == "derived"
+    assert "shepherd.derived_from_callable" not in version.metadata
+    contract = version.contract.to_json()
+    assert [parameter["name"] for parameter in contract["parameters"]] == ["repo", "prompt", "output_path"]
+    assert contract["parameters"][0]["grant"]["clauses"] == [{"binding_ref": "workspace", "mutates": True}]
 
 
 def test_requirements_dev_pins_local_quickstart_closure() -> None:
@@ -49,7 +98,6 @@ def test_requirements_dev_pins_local_quickstart_closure() -> None:
     expected = {
         "shepherd",
         "shepherd-core",
-        "shepherd-citation-checker",
         "shepherd-dialect",
         "shepherd-export",
         "shepherd-kernel-v3-reference",
@@ -76,6 +124,7 @@ def test_offline_quickstart_example_runs() -> None:
     assert "retained outputs can be inspected" in proc.stdout
 
 
+@pytest.mark.prepared_native
 def test_world_channel_quickstart_runs_from_initialized_workspace(
     tmp_path: Path,
     monkeypatch,
@@ -99,6 +148,7 @@ def test_world_channel_quickstart_runs_from_initialized_workspace(
     assert summary["status"] == "retained"
     assert summary["output_state"] == "released"
     assert summary["changed_paths"] == ["SHEPHERD_QUICKSTART.txt"]
+    assert summary["preview"] == "Hello from a Shepherd retained output.\n"
     assert summary["settlement"] == "released"
 
     monkeypatch.chdir(root)

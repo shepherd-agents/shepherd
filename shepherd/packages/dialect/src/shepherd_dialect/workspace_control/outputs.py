@@ -27,6 +27,8 @@ from shepherd_dialect.workspace_control.schemas import RunOutputCitationRef, Run
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+    from shepherd2.schemas.run_outputs import RunOutputState
+
 _GROUND_REF = "refs/vcscore/ground"
 _DIRECT_LOOKUP_UNAVAILABLE = object()
 
@@ -82,7 +84,8 @@ class RunOutputPublicationDraft:
             output_name=self.output_name,
             output_id=self.output_id,
             trace_ref=self.trace_ref,
-            descriptor_locator=run_output_descriptor_locator_payload(locator),
+            # The locator serializer produces a JSON object; object widens its value union for the citation.
+            descriptor_locator=cast("dict[str, object]", run_output_descriptor_locator_payload(locator)),
             binding=self.binding,
             store_id=self.store_id,
             resource_id=self.resource_id,
@@ -173,7 +176,7 @@ class RunOutputResolver:
             "use run_output_citations() for raw run-ledger citations"
         )
 
-    def _filtered_retained_output_rows(self) -> tuple[Any, ...] | None:
+    def _filtered_retained_output_rows(self) -> tuple[Any, ...]:
         return self._list_retained_output_rows(parent=self.parent, binding=self.binding, state=self.state)
 
     def _matches_filters(self, retained: Any) -> bool:
@@ -526,7 +529,8 @@ def _run_output_ref_from_authorities(
         identity=identity,
         owner=owner,
         descriptor=descriptor,
-        state=state,
+        # RunOutputRef.__post_init__ validates the retained row's state against its supported literals.
+        state=cast("RunOutputState", state),
         parent_basis_world_oid=required.parent_basis_world_oid,
         candidate_ref=required.candidate_ref,
         store_id=required.store_id,
@@ -600,6 +604,7 @@ def _descriptor_from_trace_payload(payload: dict[str, Any]) -> RunOutputDescript
         world_binding=_required_payload_str(payload, "binding"),
         store_id=_required_payload_str(payload, "store_id"),
         resource_id=_required_payload_str(payload, "resource_id"),
+        # _required_payload_member checked membership in the tree/external literal set above.
         materialization_kind=cast("RunOutputMaterializationKind", materialization_kind),
     )
 

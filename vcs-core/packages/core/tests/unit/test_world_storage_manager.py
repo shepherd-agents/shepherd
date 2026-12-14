@@ -43,8 +43,11 @@ from vcs_core.git_store import create_commit_with_recovery, create_or_update_ref
 from vcs_core.runtime_api import DriverIngressResult
 from vcs_core.spi import (
     DriverSelectionRequirementDraft,
+    KeyedJsonPut,
+    KeyedJsonTreeDraft,
     ObservationDraft,
     PayloadDescriptorClaim,
+    RawFilePut,
     RetentionHint,
     SubstrateStoreIdentity,
     TransitionDraft,
@@ -913,6 +916,300 @@ def test_world_storage_manager_validates_driver_payload_descriptor_claim(tmp_pat
             payload=payload,
             parents=(parent,),
             driver=BadDescriptorDriver(payload_ref_claim),
+        )
+
+
+@pytest.mark.parametrize("destination", ["candidate", "revision"])
+def test_driver_content_is_detached_before_first_plan(tmp_path, monkeypatch, destination) -> None:
+    manager = _manager(tmp_path)
+    store = manager.store("store_workspace")
+    payload = {"schema": "example/content", "values": [1]}
+    item = {"nested": {"values": [2]}}
+    content = KeyedJsonTreeDraft(
+        payload, None, (KeyedJsonPut("item", "item.json", item),), raw_puts=(RawFilePut("bin/raw", b"\x00\xff"),)
+    )
+    result = DriverIngressResult(
+        observations=(ObservationDraft("obs", "command:content", {"value": 1}, mechanism="test.driver"),),
+        transitions=(TransitionDraft("one", "content", payload, ("obs",), content=content),),
+    )
+    build_count = 0
+    build = store._structured_content_tree_oid
+
+    def count_build(*args, **kwargs):
+        nonlocal build_count
+        build_count += 1
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(store, "_structured_content_tree_oid", count_build)
+    original = store.plan_revision_content
+    changed = False
+
+    def mutate_then_plan(*args, **kwargs):
+        nonlocal changed
+        if not changed:
+            changed = True
+            payload["values"].append(99)
+            item["nested"]["values"].append(99)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(store, "plan_revision_content", mutate_then_plan)
+    arguments = {
+        "operation_id": "frozen-content",
+        "binding": "workspace",
+        "result": result,
+        "driver_id": "test.driver",
+        "driver_version": "v1",
+    }
+    if destination == "candidate":
+        made = manager.create_prepared_driver_candidate_bundle("store_workspace", **arguments)
+        head = made.candidate.head
+    else:
+        made = manager.create_prepared_driver_revision_bundle("store_workspace", "refs/heads/frozen", **arguments)
+        head = made.head
+    assert changed
+    assert build_count == 1
+    assert store.read_revision_payload(head) == {"schema": "example/content", "values": [1]}
+    commit = store.repo[pygit2.Oid(hex=head)]
+    assert json.loads(store.repo[commit.tree["data/item.json"].id].data) == {"nested": {"values": [2]}}
+    assert store.repo[commit.tree["data/bin/raw"].id].data == b"\x00\xff"
+    store.validate_prepared_revision(head, evidence_resolver=manager.world_store.resolve_evidence_ref)
+
+
+def test_admitted_content_views_cannot_change_the_snapshot(tmp_path) -> None:
+    manager = _manager(tmp_path)
+    payload = {"schema": "example/content"}
+    content = KeyedJsonTreeDraft(payload, None, (KeyedJsonPut("item", "item.json", {"values": [1]}),))
+    prepared = manager._transition_coordinator.lower_driver_ingress_candidate(
+        "store_workspace",
+        operation_id="snapshot",
+        binding="workspace",
+        driver_id="test.driver",
+        driver_version="v1",
+        result=DriverIngressResult(
+            observations=(ObservationDraft("obs", "command:content", {}, mechanism="test.driver"),),
+            transitions=(TransitionDraft("one", "content", payload, ("obs",), content=content),),
+        ),
+    )
+    snapshot = prepared.content
+    assert snapshot is not None
+    view = snapshot.draft()
+    view.puts[0].payload["values"].append(2)
+    view.manifest["changed"] = True
+    content.puts[0].payload["values"].append(3)
+    payload["changed"] = True
+    assert snapshot.draft().puts[0].payload == {"values": [1]}
+    assert snapshot.draft().manifest == {"schema": "example/content"}
+    store = manager.store("store_workspace")
+    digest, entries = store.plan_revision_content(
+        snapshot, payload_digest=prepared.transition.payload_digest, parents=()
+    )
+    assert digest == prepared.plan.content_digest
+    assert entries == prepared.plan.entries
+
+
+def _lower_test_content(manager, *, content=None, parents=()):
+    payload = {"schema": "example/content"}
+    if content is None:
+        content = KeyedJsonTreeDraft(
+            payload, parents[0] if parents else None, (KeyedJsonPut("item", "item.json", {"n": 1}),)
+        )
+    return manager._transition_coordinator.lower_driver_ingress_candidate(
+        "store_workspace",
+        operation_id="constructed",
+        binding="workspace",
+        driver_id="test.driver",
+        driver_version="v1",
+        parents=parents,
+        result=DriverIngressResult(
+            observations=(ObservationDraft("obs", "command:content", {}, mechanism="test.driver"),),
+            transitions=(TransitionDraft("one", "content", payload, ("obs",), base_heads=parents, content=content),),
+        ),
+    )
+
+
+@pytest.mark.parametrize("case", ["parents", "observations", "binding", "store_id", "resource_id", "semantic_op"])
+def test_content_construction_follows_request_preflight(tmp_path, monkeypatch, case):
+    manager = _manager(tmp_path)
+    store = manager.store("store_workspace")
+    prepared = _lower_test_content(manager)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("content construction ran before request preflight refused")
+
+    monkeypatch.setattr(store, "_construct_revision_content", forbidden)
+    with pytest.raises(InvalidRepositoryStateError, match=r"disagree|at least one observation"):
+        if case in {"parents", "observations"}:
+            transition = TransitionDraft(
+                "one",
+                "content",
+                prepared.payload,
+                () if case == "observations" else ("obs",),
+                base_heads=("0" * 40,) if case == "parents" else (),
+                content=prepared.content.draft(),
+            )
+            manager.create_prepared_driver_candidate_bundle(
+                "store_workspace",
+                operation_id="invalid",
+                binding="workspace",
+                driver_id="test.driver",
+                driver_version="v1",
+                result=DriverIngressResult(
+                    observations=(ObservationDraft("obs", "command:content", {}, mechanism="test.driver"),),
+                    transitions=(transition,),
+                ),
+            )
+        else:
+
+            class Driver:
+                driver_id = "test.driver"
+                driver_version = "v1"
+
+                def prepare_candidate(self, **kwargs):
+                    return replace(prepared, transition=replace(prepared.transition, **{case: "wrong"}))
+
+            manager.create_prepared_json_candidate_bundle(
+                "store_workspace",
+                operation_id="constructed",
+                binding="workspace",
+                payload=prepared.payload,
+                semantic_op="content",
+                driver=Driver(),
+            )
+
+
+@pytest.mark.parametrize("mismatch", ["other-store", "reopened-store", "repository", "resource", "parents"])
+def test_computed_content_refuses_other_contexts(tmp_path, monkeypatch, mismatch):
+    manager = _manager(tmp_path)
+    store = manager.store("store_workspace")
+    prepared = _lower_test_content(manager)
+    parents = ()
+    if mismatch == "other-store":
+        other = _manager(tmp_path / "other")
+        _lower_test_content(other)  # Identical bytes/OID in a distinct store must still refuse reuse.
+        store = other.store("store_workspace")
+    elif mismatch == "reopened-store":
+        store = SubstrateStore.open_existing(store.repo_path, store.identity)
+    elif mismatch == "repository":
+        monkeypatch.setattr(store, "_repo", pygit2.Repository(store.repo_path))
+    elif mismatch == "resource":
+        monkeypatch.setattr(store, "_identity", replace(store.identity, resource_id="other"))
+    else:
+        parents = ("0" * 40,)
+    with pytest.raises(InvalidRepositoryStateError, match="computed content"):
+        store.plan_revision_content(
+            prepared.content, payload_digest=prepared.transition.payload_digest, parents=parents
+        )
+
+
+@pytest.mark.parametrize("target", ["missing", "blob"])
+def test_computed_content_requires_its_tree(tmp_path, target):
+    manager = _manager(tmp_path)
+    store = manager.store("store_workspace")
+    prepared = _lower_test_content(manager)
+    constructed = prepared.content
+    descriptor = constructed.descriptor(store, store.repo, store.identity, ())
+    descriptor["content_tree_oid"] = "0" * 40 if target == "missing" else str(store.repo.create_blob(b"not a tree"))
+    # Simulate an invalid internal construction result: its ID is not proof of availability/type.
+    invalid = replace(constructed, descriptor_bytes=canonical_bytes(descriptor))
+    with pytest.raises(InvalidRepositoryStateError, match="computed content tree"):
+        store.plan_revision_content(invalid, payload_digest=prepared.transition.payload_digest, parents=())
+
+
+def test_computed_content_is_fresh_per_admission_and_external_drafts_rebuild(tmp_path, monkeypatch):
+    manager = _manager(tmp_path)
+    store = manager.store("store_workspace")
+    builds = []
+    build = store._structured_content_tree_oid
+
+    def record_build(*args, **kwargs):
+        oid = build(*args, **kwargs)
+        builds.append(oid)
+        return oid
+
+    monkeypatch.setattr(store, "_structured_content_tree_oid", record_build)
+    first = _lower_test_content(manager)
+    second = _lower_test_content(manager)
+    assert len(builds) == 2
+    assert first.content is not second.content
+    assert first.plan.content_digest == second.plan.content_digest
+    draft = first.content.draft()
+    original, _ = store.plan_revision_content(draft, payload_digest=first.transition.payload_digest, parents=())
+    draft.puts[0].payload["n"] = 2
+    changed, _ = store.plan_revision_content(draft, payload_digest=first.transition.payload_digest, parents=())
+    assert len(builds) == 4
+    assert original != changed
+    unchanged, _ = store.plan_revision_content(
+        first.content, payload_digest=first.transition.payload_digest, parents=()
+    )
+    assert unchanged == original
+    assert len(builds) == 4
+    malformed = replace(draft, raw_puts=(RawFilePut("item.json", b"collision"),))
+    with pytest.raises(ValueError, match="collide"):
+        store.plan_revision_content(malformed, payload_digest=first.transition.payload_digest, parents=())
+
+    # A driver may return an old/internal carrier, but its computed fields are not admitted.
+    class Driver:
+        driver_id = "test.driver"
+        driver_version = "v1"
+
+        def prepare_candidate(self, **kwargs):
+            return replace(first, content=replace(first.content, descriptor_bytes=b"forged descriptor"))
+
+    made = manager.create_prepared_json_candidate_bundle(
+        "store_workspace",
+        operation_id="constructed",
+        binding="workspace",
+        payload=first.payload,
+        semantic_op="content",
+        driver=Driver(),
+    )
+    assert len(builds) == 5
+    store.validate_prepared_revision(made.candidate.head, evidence_resolver=manager.world_store.resolve_evidence_ref)
+
+
+def test_computed_content_preserves_base_and_empty_tree_semantics(tmp_path):
+    manager = _manager(tmp_path)
+    store = manager.store("store_workspace")
+    # Use the real candidate path to create a structured base containing JSON and raw bytes.
+    payload = {"schema": "example/content"}
+    content = KeyedJsonTreeDraft(
+        payload, None, (KeyedJsonPut("item", "item.json", {"n": 1}),), raw_puts=(RawFilePut("raw", b"x"),)
+    )
+    result = DriverIngressResult(
+        observations=(ObservationDraft("obs", "command:content", {}, mechanism="test.driver"),),
+        transitions=(TransitionDraft("one", "content", payload, ("obs",), content=content),),
+    )
+    made = manager.create_prepared_driver_candidate_bundle(
+        "store_workspace",
+        operation_id="base",
+        binding="workspace",
+        result=result,
+        driver_id="test.driver",
+        driver_version="v1",
+    )
+    parent = made.candidate.head
+    for changes in (
+        KeyedJsonTreeDraft(payload, parent, ()),
+        KeyedJsonTreeDraft(payload, parent, (), deletes=("item.json", "raw")),
+    ):
+        prepared = _lower_test_content(manager, content=changes, parents=(parent,))
+        expected = store.plan_revision_content(
+            changes, payload_digest=prepared.transition.payload_digest, parents=(parent,)
+        )
+        actual = store.plan_revision_content(
+            prepared.content, payload_digest=prepared.transition.payload_digest, parents=(parent,)
+        )
+        assert actual == expected
+        descriptor = prepared.content.descriptor(store, store.repo, store.identity, (parent,))
+        tree = store.repo[pygit2.Oid(hex=descriptor["content_tree_oid"])]
+        assert len(tree) == (0 if changes.deletes else 2)
+        # A decoded descriptor is not mutable state shared by subsequent consumers.
+        descriptor["content_tree_oid"] = "0" * 40
+        assert (
+            store.plan_revision_content(
+                prepared.content, payload_digest=prepared.transition.payload_digest, parents=(parent,)
+            )
+            == expected
         )
 
 
@@ -4983,6 +5280,29 @@ def test_world_storage_manager_rebind_rejects_missing_or_mismatched_targets(tmp_
             locator="substrates/workspace-other.git",
         )
     assert config_path.read_bytes() == original_config
+
+
+@pytest.mark.parametrize("invalid", ["v1", "v2", "v999", "coordinator", "extra"])
+def test_world_storage_manager_rebind_refuses_invalid_installation_without_rewriting(tmp_path, invalid) -> None:
+    manager = _manager(tmp_path)
+    config_path = manager.root / "world-stores.json"
+    record = json.loads(config_path.read_text())
+    if invalid.startswith("v"):
+        record["schema"] = f"vcscore/world-storage-installation/{invalid}"
+    elif invalid == "coordinator":
+        record["coordinator"] = "another-worlds.git"
+    else:
+        record["unexpected"] = True
+    config_path.write_text(json.dumps(record))
+    before = config_path.read_bytes()
+    with pytest.raises(InvalidRepositoryStateError):
+        WorldStorageManager.rebind_store_locator(
+            manager.root,
+            world_store_id="store_world_test",
+            store_id="store_workspace",
+            locator="substrates/workspace.git",
+        )
+    assert config_path.read_bytes() == before
 
 
 def test_world_storage_manager_rejects_unsafe_store_locators() -> None:

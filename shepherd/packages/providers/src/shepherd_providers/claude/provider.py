@@ -547,7 +547,7 @@ class ClaudeProvider(Provider):
         sdk_tools = []
         for t in custom_tools:
 
-            async def wrapper(args: dict[str, Any], _t=t) -> dict[str, Any]:
+            async def wrapper(args: dict[str, Any], _t: ToolDefinition = t) -> dict[str, Any]:
                 # Generate a temporary ID for internal tracking
                 tc = ToolCall(id=f"call_{uuid4().hex[:8]}", name=_t.name, params=args)
                 try:

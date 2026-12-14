@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+
 import pytest
 from vcs_core import canonical_digest
 from vcs_core._transition_kernel_records import (
@@ -273,6 +275,106 @@ def test_revision_plan_digest_excludes_git_tree_oid() -> None:
     assert with_tree_a.revision_plan_digest() == without_tree.revision_plan_digest()
     assert with_tree_a.revision_plan_digest() == with_tree_b.revision_plan_digest()
     assert PreparedRevisionPlan.from_json(with_tree_a.to_json()) == with_tree_a
+
+
+def _large_set_plan(entries: tuple[dict[str, object], ...]) -> PreparedRevisionPlan:
+    return PreparedRevisionPlan(
+        binding="artifacts",
+        store_id="store_artifacts",
+        transition_digest=_sha("artifact transition"),
+        base_heads=(),
+        expected_parent_heads=(),
+        content_digest=_sha("artifact content"),
+        materialization_class="external",
+        entries=entries,
+    )
+
+
+def _naive_plan_digest(plan: PreparedRevisionPlan) -> str:
+    """The definition before memoization: sort each entry by its own canonical digest."""
+    return canonical_digest(
+        {
+            "schema": "vcscore/prepared-revision-plan/v1",
+            "binding": plan.binding,
+            "store_id": plan.store_id,
+            "transition_digest": plan.transition_digest,
+            "base_heads": list(plan.base_heads),
+            "expected_parent_heads": list(plan.expected_parent_heads),
+            "content_digest": plan.content_digest,
+            "materialization_class": plan.materialization_class,
+            "entry_ordering": "set",
+            "entries": sorted(plan.entries, key=canonical_digest),
+        }
+    )
+
+
+def _blob_entries(count: int, *, salt: str = "") -> tuple[dict[str, object], ...]:
+    return tuple(
+        {"path": f"data/blobs/{index:04d}{salt}", "payload_digest": _sha(f"{index}{salt}"), "size": index}
+        for index in range(count)
+    )
+
+
+def test_large_set_plan_digest_matches_definition_and_ignores_input_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("vcs_core._transition_kernel_records._plan_orders", OrderedDict())
+    entries = (*_blob_entries(200), {"path": "duplicate", "size": 1}, {"path": "duplicate", "size": 1})
+    plan = _large_set_plan(entries)
+    reversed_plan = _large_set_plan(tuple(reversed(entries)))
+
+    for candidate in (plan, reversed_plan, _large_set_plan(entries)):
+        assert candidate.revision_plan_digest() == _naive_plan_digest(candidate)
+        encoded = candidate.to_json()
+        assert encoded["entries"] == sorted(entries, key=canonical_digest)
+        assert encoded["revision_plan_digest"] == _naive_plan_digest(candidate)
+        assert PreparedRevisionPlan.from_json(encoded).revision_plan_digest() == _naive_plan_digest(candidate)
+    assert plan.revision_plan_digest() == reversed_plan.revision_plan_digest()
+
+    changed = _large_set_plan((*entries[:-1], {"path": "duplicate", "size": 2}))
+    assert changed.revision_plan_digest() == _naive_plan_digest(changed)
+    assert changed.revision_plan_digest() != plan.revision_plan_digest()
+    header_changed = PreparedRevisionPlan(**{**plan.__dict__, "materialization_class": "noop"})
+    assert header_changed.revision_plan_digest() == _naive_plan_digest(header_changed)
+    assert header_changed.revision_plan_digest() != plan.revision_plan_digest()
+
+
+def test_equal_large_plans_order_their_entries_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    import vcs_core._transition_kernel_records as records
+
+    monkeypatch.setattr(records, "_plan_orders", OrderedDict())
+    entries = _blob_entries(300)
+    entry_digests = 0
+    original = records.canonical_digest
+
+    def counted(value: object) -> str:
+        nonlocal entry_digests
+        if isinstance(value, dict) and "path" in value:
+            entry_digests += 1
+        return original(value)
+
+    monkeypatch.setattr(records, "canonical_digest", counted)
+    first = _large_set_plan(entries).revision_plan_digest()
+    assert entry_digests == len(entries)
+    for _ in range(3):
+        fresh = _large_set_plan(tuple(dict(entry) for entry in entries))
+        assert fresh.revision_plan_digest() == first
+        fresh.to_json()
+    assert entry_digests == len(entries)
+    _large_set_plan(_blob_entries(300, salt="-other")).revision_plan_digest()
+    assert entry_digests == 2 * len(entries)
+
+
+def test_plan_order_memo_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    import vcs_core._transition_kernel_records as records
+
+    memo: OrderedDict[str, tuple[tuple[int, ...], str]] = OrderedDict()
+    monkeypatch.setattr(records, "_plan_orders", memo)
+    monkeypatch.setattr(records, "_PLAN_ORDER_LIMIT", 2)
+    plans = [_large_set_plan(_blob_entries(64, salt=f"-{index}")) for index in range(3)]
+    for plan in plans:
+        assert plan.revision_plan_digest() == _naive_plan_digest(plan)
+    assert len(memo) == 2
+    assert plans[0].revision_plan_digest() == _naive_plan_digest(plans[0])
+    assert len(memo) == 2
 
 
 def test_head_selection_record_rejects_producer_world_oid() -> None:

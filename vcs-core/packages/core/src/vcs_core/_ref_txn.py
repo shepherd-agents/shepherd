@@ -1,11 +1,10 @@
 """Neutral low-level multi-ref CAS transaction primitive.
 
-Lives BELOW both the operation-journal store (``_world_operation_journal``) and the incremental
-accelerators (``_incremental``): each side contributes :class:`RefMove` instances, and one
-transaction owner runs them as a single atomic ``git update-ref --stdin`` (all-or-none). Keeping it
-here lets the journal store stay repo/ref-only and the accelerators stay storage-agnostic, while the co-write
-that binds them has a real, reusable transaction abstraction (retention/frontier co-writes want the
-same thing).
+Journal and accelerator owners contribute :class:`RefMove` instances to one
+``git update-ref --stdin`` batch. Expected-OID and lock-preparation refusal occur
+before ref updates. A later filesystem failure can partially apply the batch and
+leave lock files. A nonzero exit is not proof of rollback; callers must reconcile
+authority and derived state before retrying or claiming clean refusal.
 """
 
 from __future__ import annotations
@@ -17,6 +16,7 @@ from typing import TYPE_CHECKING
 import pygit2
 
 from vcs_core._errors import InvalidRepositoryStateError
+from vcs_core._publication_ownership import publication_writer_fds
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -56,9 +56,9 @@ class RefMove:
 
 @dataclass(frozen=True)
 class UpdateRefStdinResult:
-    """Outcome of an atomic ``git update-ref --stdin`` transaction.
+    """Outcome of a ``git update-ref --stdin`` batch.
 
-    ``ok`` is True iff the whole batch committed. On rejection, ``detail`` carries git's
+    ``ok`` is True iff the whole batch committed. On failure, ``detail`` carries git's
     stderr/stdout so the caller can surface a real error. The caller should classify *retry vs
     surface* by re-checking WHICH ref moved (version-independent), not by parsing ``detail``.
     """
@@ -68,18 +68,19 @@ class UpdateRefStdinResult:
 
 
 def run_update_ref_stdin(repo: pygit2.Repository, moves: Sequence[RefMove]) -> UpdateRefStdinResult:
-    """Run one ATOMIC ``git update-ref --stdin`` transaction (all-or-none).
+    """Submit one expected-OID-checked ref batch.
 
-    Returns :class:`UpdateRefStdinResult`: ``ok=True`` iff the whole batch committed; otherwise
-    ``ok=False`` with git's ``detail``. Any precondition loss, ref conflict, or malformed batch
-    rejects the WHOLE transaction, so no ref moves either way. Raises
-    :class:`InvalidRepositoryStateError` only if git could not be run at all.
+    ``ok=True`` reports Git's successful commit. ``ok=False`` includes preparation
+    refusal and uncertain late failure, with diagnostic output in ``detail``.
+    Late failure can advance some refs; this wrapper promises no rollback.
+    Raises :class:`InvalidRepositoryStateError` if Git could not be launched.
     """
     try:
         result = subprocess.run(
             ["git", "update-ref", "--stdin"],
             cwd=repo.path,
             input="".join(move.command() for move in moves),
+            pass_fds=publication_writer_fds(),
             capture_output=True,
             check=False,
             text=True,

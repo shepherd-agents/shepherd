@@ -180,7 +180,13 @@ class ExecutionCapability:
     isolation: str
     _containment: ContainmentBackend | None = None
 
-    def launch_confined(self, command: list[str], spec: ConfinementSpec) -> subprocess.CompletedProcess[str]:
+    def launch_confined(
+        self,
+        command: list[str],
+        spec: ConfinementSpec,
+        *,
+        env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         """The only real-execution verb. Fail-closed: no jail, no real run (D-4)."""
         from vcs_core._containment import JailNotEstablished
 
@@ -192,7 +198,7 @@ class ExecutionCapability:
         writable_roots, allow_network = _resolve_spec(spec)
         profile = self._containment.profile_for(writable_roots, allow_network=allow_network)
         self._containment.probe(profile, self.working_path, writable_roots=writable_roots)  # fail-closed first
-        return self._containment.launch(profile, self.working_path, command)
+        return self._containment.launch(profile, self.working_path, command, env=env)
 
 
 @runtime_checkable
@@ -285,4 +291,4 @@ def detect_containment_backend() -> Any | None:
 
         backend = LandlockContainmentBackend()
         return backend if backend.available()[0] else None
-    return None  # type: ignore[unreachable]  # both platform branches return; unreachable under the linux mypy pin
+    return None  # type: ignore[unreachable]  # unreachable under the linux mypy pin

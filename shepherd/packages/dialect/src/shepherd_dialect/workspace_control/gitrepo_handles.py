@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from shepherd_dialect.workspace_control.errors import WorkspaceControlError
 
@@ -10,8 +10,8 @@ if TYPE_CHECKING:
     from shepherd_runtime.nucleus import GitRepo, GitRepoBasis
 
 WORKSPACE_GIT_REPO_BINDING = "workspace"
-_READ_AUTHORITY = frozenset({"read"})
-_READ_WRITE_AUTHORITY = frozenset({"read", "write"})
+_READ_AUTHORITY: frozenset[Literal["read", "write"]] = frozenset({"read"})
+_READ_WRITE_AUTHORITY: frozenset[Literal["read", "write"]] = frozenset({"read", "write"})
 
 
 def selected_workspace_git_repo(mg: Any) -> GitRepo:

@@ -93,7 +93,7 @@ class Bindable:
                 f"{type(self).__name__} has no default binding name. "
                 f"Either set __binding_name__ on the class or provide name explicitly."
             )
-        return scope.bind(binding_name, self)  # type: ignore[call-overload, no-any-return]
+        return scope.bind(binding_name, self)
 
 
 class BindableContext(RuntimeContextDefaults, Bindable):

@@ -153,6 +153,7 @@ def test_cli_run_start_fails_closed_without_fenced_run_start_opt_in(monkeypatch:
     assert "runs.start is fenced" in result.output
 
 
+@pytest.mark.prepared_native
 @pytest.mark.workspace_smoke
 def test_fenced_run_start_routes_through_retained_nucleus_spine(
     tmp_path: Path,
@@ -168,8 +169,8 @@ def test_fenced_run_start_routes_through_retained_nucleus_spine(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
+def fix_bug(repo: GitRepo, issue: str) -> None:
+    repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
 """,
     )
     workspace = _make_workspace(tmp_path / "ws")
@@ -180,7 +181,7 @@ def fix_bug(repo: GitRepo, issue: str):
             workspace,
             "sample_tasks.fix_bug",
             args={"issue": "parser"},
-            placement="advisory",
+            placement="jail",
         )
 
         assert record.status == "retained"
@@ -198,12 +199,12 @@ def fix_bug(repo: GitRepo, issue: str):
         execution = record.task_executions[0]
         assert execution.call_kind == "root_run"
         assert execution.status == "completed"
-        assert record.execution_evidence.requested_placement == "advisory"
-        assert record.execution_evidence.resolved_placement == "advisory"
-        assert record.enforcement == "advisory"
-        assert record.execution_evidence.enforcement_basis == "explicit_advisory"
-        assert execution.executor_kind == "in_process"
-        assert execution.executor_policy == "trusted_bridge"
+        assert record.execution_evidence.requested_placement == "jail"
+        assert record.execution_evidence.resolved_placement == "jail"
+        assert record.enforcement == "jail"
+        assert record.execution_evidence.enforcement_basis == "launch_confined_attempted"
+        assert execution.executor_kind == "confined_process"
+        assert execution.executor_policy == "artifact_subprocess_syscall_jail"
         assert execution.task_lock.task_id == "sample_tasks.fix_bug"
         assert execution.resolution_id == record.task_resolutions[0].resolution_id
         assert record.outputs["workspace"].trace_ref.frontier_id == record.trace_ref.frontier_id
@@ -241,6 +242,7 @@ def fix_bug(repo: GitRepo, issue: str):
         workspace.close()
 
 
+@pytest.mark.prepared_native
 @pytest.mark.workspace_smoke
 def test_runs_outputs_does_not_enable_run_start_execution_flags(
     tmp_path: Path,
@@ -250,8 +252,8 @@ def test_runs_outputs_does_not_enable_run_start_execution_flags(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
+def fix_bug(repo: GitRepo, issue: str) -> None:
+    repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
 """,
     )
     root = tmp_path / "ws"
@@ -262,7 +264,7 @@ def fix_bug(repo: GitRepo, issue: str):
             workspace,
             "sample_tasks.fix_bug",
             args={"issue": "parser"},
-            placement="advisory",
+            placement="jail",
         )
         assert record.status == "retained"
         for name in ("SHEPHERD2_SKELETON", "VCS_CORE_NESTED_OPERATIONS"):
@@ -275,6 +277,7 @@ def fix_bug(repo: GitRepo, issue: str):
         workspace.close()
 
 
+@pytest.mark.prepared_native
 @pytest.mark.workspace_smoke
 def test_fenced_run_start_records_failed_terminal_record(
     tmp_path: Path,
@@ -284,7 +287,7 @@ def test_fenced_run_start_records_failed_terminal_record(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
+def fix_bug(repo: GitRepo, issue: str) -> None:
     raise RuntimeError(f"cannot fix {issue}")
 """,
     )
@@ -297,7 +300,7 @@ def fix_bug(repo: GitRepo, issue: str):
                 workspace,
                 "sample_tasks.fix_bug",
                 args={"issue": "parser"},
-                placement="advisory",
+                placement="jail",
             )
 
         record = workspace.runs.show("@latest")
@@ -313,12 +316,12 @@ def fix_bug(repo: GitRepo, issue: str):
         execution = record.task_executions[0]
         assert execution.call_kind == "root_run"
         assert execution.status == "failed"
-        assert record.execution_evidence.requested_placement == "advisory"
-        assert record.execution_evidence.resolved_placement == "advisory"
-        assert record.enforcement == "advisory"
-        assert record.execution_evidence.enforcement_basis == "explicit_advisory"
-        assert execution.executor_kind == "in_process"
-        assert execution.executor_policy == "trusted_bridge"
+        assert record.execution_evidence.requested_placement == "jail"
+        assert record.execution_evidence.resolved_placement == "jail"
+        assert record.enforcement == "jail"
+        assert record.execution_evidence.enforcement_basis == "launch_confined_attempted"
+        assert execution.executor_kind == "confined_process"
+        assert execution.executor_policy == "artifact_subprocess_syscall_jail"
         assert execution.task_lock.task_id == "sample_tasks.fix_bug"
         assert execution.resolution_id == record.task_resolutions[0].resolution_id
         assert execution.error is not None

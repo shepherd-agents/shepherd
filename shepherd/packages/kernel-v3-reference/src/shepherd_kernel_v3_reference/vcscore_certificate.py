@@ -28,9 +28,9 @@ if TYPE_CHECKING:
 JsonValue: TypeAlias = Any
 JsonObject: TypeAlias = dict[str, JsonValue]
 
-VCSCORE_RUN_CERTIFICATE_SCHEMA_VERSION = "shepherd_kernel_v3_reference.vcscore-run-certificate.v1"
-VCSCORE_RUN_CERTIFICATE_VALIDATOR = "shepherd-kernel-v3-reference.vcscore-run-certificate.v1"
-VCSCORE_RUN_EXTENSION_NAME = "vcscore_run_record_sound.v1"
+VCSCORE_RUN_CERTIFICATE_SCHEMA_VERSION = "shepherd_kernel_v3_reference.vcscore-run-certificate.v2"
+VCSCORE_RUN_CERTIFICATE_VALIDATOR = "shepherd-kernel-v3-reference.vcscore-run-certificate.v2"
+VCSCORE_RUN_EXTENSION_NAME = "vcscore_run_record_sound.v2"
 VCSCORE_RUN_THEOREM_IDS = ("vcscore_run_record_sound",)
 _TERMINAL_STATUSES = frozenset({"merged", "retained", "failed", "discarded", "cancelled"})
 _TERMINAL_FAILURE_BODY_STATUSES = frozenset({"failed", "stopped", "exhausted", "refused"})
@@ -47,7 +47,7 @@ class VcsCoreRunCertificate:
     run_ref: str
     task_id: str
     task_version: str
-    task_schema_digest: str
+    task_revision_digest: str
     args_digest: str
     provider: str
     may_profile: str
@@ -79,7 +79,7 @@ class VcsCoreRunCertificate:
             ("run_ref", self.run_ref),
             ("task_id", self.task_id),
             ("task_version", self.task_version),
-            ("task_schema_digest", self.task_schema_digest),
+            ("task_revision_digest", self.task_revision_digest),
             ("args_digest", self.args_digest),
             ("provider", self.provider),
             ("may_profile", self.may_profile),
@@ -106,7 +106,7 @@ class VcsCoreRunCertificate:
             "run_ref": self.run_ref,
             "task_id": self.task_id,
             "task_version": self.task_version,
-            "task_schema_digest": self.task_schema_digest,
+            "task_revision_digest": self.task_revision_digest,
             "args_digest": self.args_digest,
             "provider": self.provider,
             "may_profile": self.may_profile,
@@ -139,7 +139,7 @@ class VcsCoreRunCertificate:
                 "run_ref": self.run_ref,
                 "task_id": self.task_id,
                 "task_version": self.task_version,
-                "task_schema_digest": self.task_schema_digest,
+                "task_revision_digest": self.task_revision_digest,
             },
         )
 
@@ -163,7 +163,7 @@ def vcscore_run_certificate_from_json(data: Mapping[str, JsonValue]) -> VcsCoreR
         run_ref=_required_str(data, "run_ref"),
         task_id=_required_str(data, "task_id"),
         task_version=_required_str(data, "task_version"),
-        task_schema_digest=_required_str(data, "task_schema_digest"),
+        task_revision_digest=_required_str(data, "task_revision_digest"),
         args_digest=_required_str(data, "args_digest"),
         provider=_required_str(data, "provider"),
         may_profile=_required_str(data, "may_profile"),
@@ -198,7 +198,7 @@ def vcscore_run_certificate_from_run_record(record: Mapping[str, JsonValue]) -> 
         run_ref=_required_str(record, "run_ref"),
         task_id=_required_str(record, "task_id"),
         task_version=_required_str(record, "task_version"),
-        task_schema_digest=_required_str(record, "task_schema_digest"),
+        task_revision_digest=_required_str(record, "task_revision_digest"),
         args_digest=_required_str(record, "args_digest"),
         provider=_required_str(record, "provider"),
         may_profile=_required_str(record, "may_profile"),

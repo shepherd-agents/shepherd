@@ -12,11 +12,15 @@ from vcs_core import (
     canonical_bytes,
     canonical_digest,
 )
+from vcs_core import _world_operation_journal as journal_module
 from vcs_core._ref_txn import UpdateRefStdinResult
 from vcs_core._transition_kernel_records import CandidateCommitRecord, CandidateOutcomeRecord
 from vcs_core._world_operation_builder import PreparedCandidateTupleRecord, PreparedWorldOperation
-from vcs_core._world_operation_journal import OPERATION_JOURNAL_PATH, OPERATION_JOURNAL_SCHEMA
-from vcs_core._world_refs import world_open_operation_journal_index_ref
+from vcs_core._world_operation_journal import (
+    MAX_OPERATION_REQUEST_BYTES,
+    OPERATION_JOURNAL_PATH,
+    OPERATION_JOURNAL_SCHEMA,
+)
 from vcs_core._world_types import OperationFinalRecord, SubstrateHead
 from vcs_core.git_store import create_commit_with_recovery, insert_tree_entry
 from vcs_core.spi import SubstrateStoreIdentity
@@ -313,7 +317,7 @@ def _candidate_tuple(manager: WorldStorageManager, candidate) -> PreparedCandida
     )
 
 
-def test_world_operation_journal_round_trips_closed_chain_after_reopen(tmp_path) -> None:
+def test_world_operation_journal_round_trips_closed_chain_after_reopen(tmp_path, monkeypatch) -> None:
     manager = _manager(tmp_path)
     p0, workspace = _published_base_world(manager)
     manager.open_operation_journal(
@@ -362,6 +366,23 @@ def test_world_operation_journal_round_trips_closed_chain_after_reopen(tmp_path)
     assert operation_journal_ref("open", "op-loop") not in reopened.world_store.repo.references
     assert reopened.fsck_operation_journal("op-loop", family="closed").ok
 
+    # A prior successful read must not excuse reading and validating the same OID again.
+    # Simulate a corrupt storage read without changing the ref or its commit identity.
+    read_blob = journal_module._read_blob_bytes
+
+    def corrupt_read(repo, tree, path):
+        raw = read_blob(repo, tree, path)
+        if path == journal_module.OPERATION_JOURNAL_PATH:
+            payload = journal_module.load_canonical_json(raw)
+            if "prepared_world_operation" in payload:
+                payload["prepared_world_operation_digest"] = "sha256:" + "0" * 64
+                return canonical_bytes(payload)
+        return raw
+
+    monkeypatch.setattr(journal_module, "_read_blob_bytes", corrupt_read)
+    with pytest.raises(InvalidRepositoryStateError, match="prepared_world_operation_digest disagrees"):
+        reopened.read_operation_journal("op-loop", family="closed")
+
 
 def test_world_operation_journal_world_committed_derives_final_evidence_from_world(tmp_path) -> None:
     manager = _manager(tmp_path)
@@ -406,15 +427,15 @@ def test_world_operation_journal_world_committed_derives_final_evidence_from_wor
     assert tip["operation_final_digest"] == manager.read_world(world_oid).transition["operation_final"]["digest"]
 
 
-def _fail_next_co_write(monkeypatch) -> None:
-    """Force the next atomic co-write transaction to be rejected, so nothing moves."""
+def _refuse_next_journal_write(monkeypatch) -> None:
+    """Refuse before writing; late errors have separate partial-write controls."""
     monkeypatch.setattr(
-        "vcs_core._incremental._co_write.run_update_ref_stdin",
-        lambda _repo, _moves: UpdateRefStdinResult(ok=False, detail="simulated co-write rejection"),
+        "vcs_core._world_operation_journal.run_update_ref_stdin",
+        lambda _repo, _moves: UpdateRefStdinResult(ok=False, detail="simulated journal refusal"),
     )
 
 
-def test_world_operation_journal_close_transaction_failure_is_all_or_none(tmp_path, monkeypatch) -> None:
+def test_world_operation_journal_close_refusal_preserves_open(tmp_path, monkeypatch) -> None:
     manager = _manager(tmp_path)
     p0, workspace = _published_base_world(manager)
     world_oid = _world_for_operation(manager, "op-close-fail", workspace, parent_world=p0)
@@ -430,20 +451,18 @@ def test_world_operation_journal_close_transaction_failure_is_all_or_none(tmp_pa
     _record_publishing(manager, "op-close-fail", world_oid=world_oid, input_world_oid=p0)
     manager.record_operation_published("op-close-fail", world_oid=world_oid)
     open_ref = operation_journal_ref("open", "op-close-fail")
-    assert manager._open_journal_index().read_open_refs() == {open_ref}
 
-    _fail_next_co_write(monkeypatch)
+    _refuse_next_journal_write(monkeypatch)
     with pytest.raises(InvalidRepositoryStateError):
         manager.close_operation_journal("op-close-fail", world_oid=world_oid)
 
-    # all-or-none: nothing moved -> open stays nonterminal, no closed ref, index entry intact
+    # Refusal before writing preserves the open journal.
     assert manager.read_operation_journal("op-close-fail").tip.payload["status"] == "published"
     with pytest.raises(InvalidRepositoryStateError, match="ref is missing"):
         manager.read_operation_journal("op-close-fail", family="closed")
-    assert manager._open_journal_index().read_open_refs() == {open_ref}
 
 
-def test_world_operation_journal_close_atomically_publishes_terminal_and_deletes_open(tmp_path) -> None:
+def test_world_operation_journal_close_publishes_terminal_and_deletes_open(tmp_path) -> None:
     manager = _manager(tmp_path)
     p0, workspace = _published_base_world(manager)
     world_oid = _world_for_operation(manager, "op-close-ok", workspace, parent_world=p0)
@@ -461,47 +480,9 @@ def test_world_operation_journal_close_atomically_publishes_terminal_and_deletes
 
     manager.close_operation_journal("op-close-ok", world_oid=world_oid)
 
-    # atomic success: terminal published, open ref deleted together (no split-brain), index tombstoned
+    # Successful completion leaves only the terminal ref.
     assert manager.read_operation_journal("op-close-ok", family="closed").tip.payload["status"] == "closed"
     assert operation_journal_ref("open", "op-close-ok") not in manager.world_store.repo.references
-    assert manager._open_journal_index().read_open_refs() == frozenset()
-
-
-def test_world_operation_journal_open_index_tracks_opens(tmp_path) -> None:
-    manager = _manager(tmp_path)
-    p0, _workspace = _published_base_world(manager)
-    manager.open_operation_journal(
-        operation_id="op-a", operation_kind="shepherd.task", target_ref=DEFAULT_GROUND_REF, input_world_oid=p0
-    )
-    manager.open_operation_journal(
-        operation_id="op-b", operation_kind="shepherd.task", target_ref=DEFAULT_GROUND_REF, input_world_oid=p0
-    )
-    index = manager._open_journal_index()
-    expected = {operation_journal_ref("open", "op-a"), operation_journal_ref("open", "op-b")}
-    assert index.read_open_refs() == expected
-    assert index.read_open_refs() == manager._scan_open_operation_journal_refs()  # index == authority scan
-    assert index.verify_against_authority().ok
-
-
-def test_world_operation_journal_corrupt_open_index_blocks_open(tmp_path) -> None:
-    manager = _manager(tmp_path)
-    p0, _workspace = _published_base_world(manager)
-    manager.open_operation_journal(
-        operation_id="op-first", operation_kind="shepherd.task", target_ref=DEFAULT_GROUND_REF, input_world_oid=p0
-    )
-    # corrupt the open-journal index record (a commit with no index blob)
-    repo = manager.world_store.repo
-    index_ref = world_open_operation_journal_index_ref(manager.world_store.world_store_id)
-    sig = pygit2.Signature("t", "t@e.invalid")
-    corrupt = repo.create_commit(None, sig, sig, "corrupt", repo.TreeBuilder().write(), [])
-    repo.references.create(index_ref, corrupt, force=True)
-
-    # a new open fails closed (the co-write's prepare reads the corrupt index and raises); no partial write
-    with pytest.raises(InvalidRepositoryStateError):
-        manager.open_operation_journal(
-            operation_id="op-second", operation_kind="shepherd.task", target_ref=DEFAULT_GROUND_REF, input_world_oid=p0
-        )
-    assert operation_journal_ref("open", "op-second") not in repo.references
 
 
 def test_world_operation_journal_cleanup_accepts_legacy_open_ref_at_terminal_tip(tmp_path) -> None:
@@ -523,20 +504,13 @@ def test_world_operation_journal_cleanup_accepts_legacy_open_ref_at_terminal_tip
     closed_tip = manager.read_operation_journal("op-legacy-open-terminal", family="closed").tip.oid
     open_ref = operation_journal_ref("open", "op-legacy-open-terminal")
     manager.world_store.repo.references.create(open_ref, pygit2.Oid(hex=closed_tip))
-    # The manual open ref is out-of-model: the close already tombstoned the index, so the authority
-    # now has an open ref the index lacks -> stale drift (the corrupting direction the backstop guards).
-    assert manager.verify_open_operation_journal_index().status == "stale"
 
     assert manager.cleanup_stale_terminal_operation_open_ref(
         "op-legacy-open-terminal",
         terminal_family="closed",
     )
 
-    # The cleanup co-write atomically deletes the open ref; the index tombstone is an idempotent
-    # no-op (it never indexed this out-of-model ref), so index and authority agree again.
     assert open_ref not in manager.world_store.repo.references
-    assert manager._open_journal_index().read_open_refs() == frozenset()
-    assert manager.verify_open_operation_journal_index().status == "fresh"
 
 
 def test_world_operation_journal_cleanup_transaction_failure_keeps_open_ref(tmp_path, monkeypatch) -> None:
@@ -559,84 +533,23 @@ def test_world_operation_journal_cleanup_transaction_failure_keeps_open_ref(tmp_
     open_ref = operation_journal_ref("open", "op-cleanup-fail")
     manager.world_store.repo.references.create(open_ref, pygit2.Oid(hex=closed_tip))
 
-    _fail_next_co_write(monkeypatch)
+    _refuse_next_journal_write(monkeypatch)
     with pytest.raises(InvalidRepositoryStateError):
         manager.cleanup_stale_terminal_operation_open_ref("op-cleanup-fail", terminal_family="closed")
 
-    # all-or-none: the co-write was rejected, so the stale open ref is NOT deleted
+    # Refusal before writing preserves the stale open ref.
     assert open_ref in manager.world_store.repo.references
-
-
-def test_world_operation_journal_rebuild_reconciles_out_of_model_open_ref(tmp_path) -> None:
-    manager = _manager(tmp_path)
-    p0, _workspace = _published_base_world(manager)
-    manager.open_operation_journal(
-        operation_id="op-indexed", operation_kind="shepherd.task", target_ref=DEFAULT_GROUND_REF, input_world_oid=p0
-    )
-    assert manager.verify_open_operation_journal_index().status == "fresh"
-
-    # An out-of-model writer creates an open ref bypassing the co-write -> the index misses it. This
-    # is the residual STALE-under-report hazard the writer model admits (a manual/private-ref edit).
-    indexed_tip = manager.read_operation_journal("op-indexed", family="open").tip.oid
-    out_of_model = operation_journal_ref("open", "op-out-of-model")
-    manager.world_store.repo.references.create(out_of_model, pygit2.Oid(hex=indexed_tip))
-    assert manager.verify_open_operation_journal_index().status == "stale"
-
-    # The recovery rebuild reconciles the drift from the authoritative open-ref scan.
-    manager.rebuild_open_operation_journal_index()
-    assert manager.verify_open_operation_journal_index().status == "fresh"
-    assert out_of_model in manager._open_journal_index().read_open_refs()
-
-
-def test_world_operation_journal_open_retries_on_index_ref_contention(tmp_path, monkeypatch) -> None:
-    """The journal-level proof of the co-write retry: a concurrent process advances the shared index
-    ref mid-open, our batch loses the index CAS, and the retry re-reads -> re-prepares -> re-batches
-    and converges -- the open journal created exactly once, no orphan, index and authority consistent.
-    (The primitive-level classified retry is covered in test_incremental_contract; this is the real
-    manager path through open_operation_journal.)"""
-    import vcs_core._incremental._co_write as co_write_mod
-
-    manager = _manager(tmp_path)
-    p0, _workspace = _published_base_world(manager)
-    open_ref = operation_journal_ref("open", "op-contended")
-    competitor_ref = operation_journal_ref("open", "op-competitor")
-    real_run = co_write_mod.run_update_ref_stdin
-    state = {"n": 0}
-
-    def injected(repo, moves):
-        state["n"] += 1
-        if state["n"] == 1:
-            # A concurrent process opens a DIFFERENT operation, advancing the shared index ref off
-            # the base our batch prepared against (uses cas_update_ref / references.create, not the
-            # patched --stdin, so no recursion). Our batch then loses the index CAS.
-            repo.references.create(competitor_ref, pygit2.Oid(hex=p0))
-            manager._open_journal_index().rebuild_from_durable_history()
-            return UpdateRefStdinResult(ok=False, detail="lost the index CAS to a concurrent open")
-        return real_run(repo, moves)
-
-    monkeypatch.setattr(co_write_mod, "run_update_ref_stdin", injected)
-    entry = manager.open_operation_journal(
-        operation_id="op-contended", operation_kind="shepherd.task", target_ref=DEFAULT_GROUND_REF, input_world_oid=p0
-    )
-
-    assert state["n"] >= 2  # attempt 1 lost the index CAS and retried (non-vacuous)
-    assert entry.payload["status"] == "opened"
-    assert open_ref in manager.world_store.repo.references  # the open journal was created...
-    assert manager.read_operation_journal("op-contended").tip.oid == entry.oid  # ...exactly once, no orphan
-    # re-folded onto the competitor's base: index holds BOTH opens and equals the authority
-    assert manager._open_journal_index().read_open_refs() == {open_ref, competitor_ref}
-    assert manager.verify_open_operation_journal_index().status == "fresh"
 
 
 def test_world_operation_journal_open_surfaces_authority_conflict_without_retry(tmp_path, monkeypatch) -> None:
     """The negative case: an AUTHORITY-ref precondition failure (a same-operation race created the
     open ref) is a real conflict -- surfaced immediately, never retried as index contention."""
-    import vcs_core._incremental._co_write as co_write_mod
+    import vcs_core._world_operation_journal as journal_mod
 
     manager = _manager(tmp_path)
     p0, _workspace = _published_base_world(manager)
     open_ref = operation_journal_ref("open", "op-conflict")
-    real_run = co_write_mod.run_update_ref_stdin
+    real_run = journal_mod.run_update_ref_stdin
     state = {"n": 0}
 
     def injected(repo, moves):
@@ -645,11 +558,11 @@ def test_world_operation_journal_open_surfaces_authority_conflict_without_retry(
             # A concurrent process created the SAME open ref: the create-only authority precondition
             # now fails. This is a conflict, not index contention -> must surface, not retry.
             repo.references.create(open_ref, pygit2.Oid(hex=p0))
-            return UpdateRefStdinResult(ok=False, detail="lost the authority CAS")
+            return real_run(repo, moves)
         return real_run(repo, moves)
 
-    monkeypatch.setattr(co_write_mod, "run_update_ref_stdin", injected)
-    with pytest.raises(InvalidRepositoryStateError, match="authority ref precondition"):
+    monkeypatch.setattr(journal_mod, "run_update_ref_stdin", injected)
+    with pytest.raises(InvalidRepositoryStateError, match="ref transaction failed"):
         manager.open_operation_journal(
             operation_id="op-conflict",
             operation_kind="shepherd.task",
@@ -660,7 +573,7 @@ def test_world_operation_journal_open_surfaces_authority_conflict_without_retry(
     assert state["n"] == 1  # surfaced immediately, NOT retried
 
 
-def test_world_operation_journal_archive_transaction_failure_is_all_or_none(tmp_path, monkeypatch) -> None:
+def test_world_operation_journal_archive_refusal_preserves_open(tmp_path, monkeypatch) -> None:
     manager = _manager(tmp_path)
     p0, _workspace = _published_base_world(manager)
     manager.open_operation_journal(
@@ -672,15 +585,14 @@ def test_world_operation_journal_archive_transaction_failure_is_all_or_none(tmp_
     manager.fail_operation_journal("op-archive-fail", error="boom")
     open_ref = operation_journal_ref("open", "op-archive-fail")
 
-    _fail_next_co_write(monkeypatch)
+    _refuse_next_journal_write(monkeypatch)
     with pytest.raises(InvalidRepositoryStateError):
         manager.archive_operation_journal("op-archive-fail")
 
-    # all-or-none: nothing moved -> open stays failed, no archived ref, index entry intact
+    # Refusal before writing preserves the failed open journal.
     assert manager.read_operation_journal("op-archive-fail").tip.payload["status"] == "failed"
     with pytest.raises(InvalidRepositoryStateError, match="ref is missing"):
         manager.read_operation_journal("op-archive-fail", family="archived")
-    assert manager._open_journal_index().read_open_refs() == {open_ref}
 
 
 def test_world_operation_journal_rejects_operation_id_reuse_across_families(tmp_path) -> None:
@@ -1322,9 +1234,14 @@ def _write_manual_journal_commit(
     payload_bytes: bytes,
     ref: str | None,
     parents: tuple[str, ...] = (),
+    request_blob: str | None = None,
 ) -> str:
     repo = manager.world_store.repo
     meta_builder = repo.TreeBuilder()
+    if request_blob is not None:
+        insert_tree_entry(
+            repo, meta_builder, "operation-request.bin", pygit2.Oid(hex=request_blob), pygit2.GIT_FILEMODE_BLOB
+        )
     insert_tree_entry(
         repo,
         meta_builder,
@@ -1347,3 +1264,228 @@ def _write_manual_journal_commit(
     if ref is not None:
         repo.references.create(ref, oid, force=True)
     return str(oid)
+
+
+@pytest.mark.parametrize("input_bytes", [b"", b"\xff\x00", b'{"mutates":false}', b'{"mutates":0}'])
+def test_request_bytes_survive_reopen_and_archive_before_candidates(tmp_path, input_bytes) -> None:
+    """Opaque input custody preserves exact bytes without interpreting dialect declarations."""
+    manager = _manager(tmp_path)
+    before_refs = tuple(manager.store("store_workspace").repo.references)
+    opened = manager.open_operation_journal(
+        operation_id="request",
+        operation_kind="registration",
+        target_ref=DEFAULT_GROUND_REF,
+        input_world_oid=None,
+        request_bytes=input_bytes,
+    )
+    assert opened.request_bytes == input_bytes
+    assert opened.payload["candidate_refs"] == []
+    assert tuple(manager.store("store_workspace").repo.references) == before_refs
+    manager.fail_operation_journal("request", error="cancelled before preparation")
+    manager.archive_operation_journal("request")
+    history = _manager(tmp_path).read_operation_journal("request", family="archived")
+    assert [entry.request_bytes for entry in history.entries] == [input_bytes] * 3
+    assert len({entry.payload["request"]["blob"] for entry in history.entries}) == 1
+    assert DEFAULT_GROUND_REF not in manager.world_store.repo.references
+
+
+@pytest.mark.parametrize("input_bytes", [bytearray(b"mutable"), "text", b"x" * (MAX_OPERATION_REQUEST_BYTES + 1)])
+def test_invalid_request_refuses_before_journal_claim(tmp_path, input_bytes) -> None:
+    manager = _manager(tmp_path)
+    with pytest.raises(ValueError, match="bounded immutable"):
+        manager.open_operation_journal(
+            operation_id="request",
+            operation_kind="registration",
+            target_ref=DEFAULT_GROUND_REF,
+            input_world_oid=None,
+            request_bytes=input_bytes,
+        )
+    assert operation_journal_ref("open", "request") not in manager.world_store.repo.references
+
+
+def test_maximum_request_is_retained_as_one_exact_blob(tmp_path) -> None:
+    """Maximum input stays one stored blob and one immutable value per history read."""
+    manager = _manager(tmp_path)
+    data = b"x" * MAX_OPERATION_REQUEST_BYTES
+    opened = manager.open_operation_journal(
+        operation_id="maximum",
+        operation_kind="registration",
+        target_ref=DEFAULT_GROUND_REF,
+        input_world_oid=None,
+        request_bytes=data,
+    )
+    assert opened.payload["request"]["size"] == MAX_OPERATION_REQUEST_BYTES
+    manager.fail_operation_journal("maximum", error="cancelled before preparation")
+    manager.archive_operation_journal("maximum")
+    history = _manager(tmp_path).read_operation_journal("maximum", family="archived")
+    assert history.tip.request_bytes == data
+    assert len(history.entries) == 3
+    assert all(entry.request_bytes is history.tip.request_bytes for entry in history.entries)
+
+
+def test_causal_admission_identity_cannot_change_in_reopened_history(tmp_path) -> None:
+    """Owner coordinates used by readiness admission remain fixed with the request."""
+    manager = _manager(tmp_path)
+    first = manager.open_operation_journal(
+        operation_id="owned",
+        operation_kind="registration",
+        target_ref=DEFAULT_GROUND_REF,
+        input_world_oid=None,
+        causal_links={"owner": "original"},
+    )
+    failed = manager.fail_operation_journal("owned", error="cancelled")
+    payload = dict(failed.payload)
+    payload["causal_links"] = {"owner": "replacement"}
+    _write_manual_journal_commit(
+        manager,
+        operation_id="owned",
+        payload_bytes=canonical_bytes(payload),
+        ref=operation_journal_ref("open", "owned"),
+        parents=(first.oid,),
+    )
+    with pytest.raises(InvalidRepositoryStateError, match="causal links"):
+        _manager(tmp_path).read_operation_journal("owned")
+
+
+@pytest.mark.parametrize("fault", ["missing_tree_entry", "digest", "size", "changed_input"])
+def test_readback_refuses_broken_request_custody_or_rebinding(tmp_path, fault) -> None:
+    manager = _manager(tmp_path)
+    first = manager.open_operation_journal(
+        operation_id="request",
+        operation_kind="registration",
+        target_ref=DEFAULT_GROUND_REF,
+        input_world_oid=None,
+        request_bytes=b"original",
+    )
+    failed = manager.fail_operation_journal("request", error="cancelled")
+    payload = dict(failed.payload)
+    descriptor = dict(payload["request"])
+    request_blob = descriptor["blob"]
+    if fault == "missing_tree_entry":
+        request_blob = None
+    elif fault == "digest":
+        descriptor["digest"] = "sha256:" + "0" * 64
+    elif fault == "size":
+        descriptor["size"] = True
+    else:
+        other = manager.open_operation_journal(
+            operation_id="other",
+            operation_kind="registration",
+            target_ref=DEFAULT_GROUND_REF,
+            input_world_oid=None,
+            request_bytes=b"changed",
+        )
+        descriptor = other.payload["request"]
+        request_blob = descriptor["blob"]
+    payload["request"] = descriptor
+    _write_manual_journal_commit(
+        manager,
+        operation_id="request",
+        payload_bytes=canonical_bytes(payload),
+        ref=operation_journal_ref("open", "request"),
+        parents=(first.oid,),
+        request_blob=request_blob,
+    )
+    with pytest.raises(InvalidRepositoryStateError, match="request"):
+        _manager(tmp_path).read_operation_journal("request")
+
+
+@pytest.mark.parametrize("applied", ["terminal", "both"])
+def test_terminal_write_late_error_preserves_authority_for_restarted_recovery(tmp_path, monkeypatch, applied):
+    """Commit real Git moves before a reported error; never infer rollback or retry."""
+    import json
+    import subprocess
+    import sys
+
+    import vcs_core._world_operation_journal as journal
+
+    manager = _manager(tmp_path)
+    base, _workspace = _published_base_world(manager)
+    operation = "late-terminal"
+    manager.open_operation_journal(
+        operation_id=operation, operation_kind="test", target_ref=DEFAULT_GROUND_REF, input_world_oid=base
+    )
+    manager.fail_operation_journal(operation, error="preparation refused")
+    prior = manager.read_operation_journal(operation).tip.oid
+    real = journal.run_update_ref_stdin
+    calls = []
+
+    def late_error(repo, moves):
+        calls.append(tuple(moves))
+        assert real(repo, moves[:1] if applied == "terminal" else moves).ok
+        return UpdateRefStdinResult(False, "reported failure after durable write")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(journal, "run_update_ref_stdin", late_error)
+        with pytest.raises(InvalidRepositoryStateError, match="ref transaction failed"):
+            manager.archive_operation_journal(operation)
+    assert len(calls) == 1
+    archived = manager.read_operation_journal(operation, family="archived").tip
+    assert archived.parent_oid == prior
+    assert manager.read_world(DEFAULT_GROUND_REF).oid == base
+    observed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import json,sys
+from vcs_core.testing import WorldStorageManager
+from vcs_core._operation_journal_inventory import admission_operation_journal_items
+from pathlib import Path
+from vcs_core.testing import SubstrateStoreSpec
+from vcs_core.spi import SubstrateStoreIdentity
+m = WorldStorageManager.open_existing(Path(sys.argv[1])/".vcscore", world_store_id="store_world_test",
+ stores=(SubstrateStoreSpec(identity=SubstrateStoreIdentity(store_id="store_workspace",kind="filesystem",resource_id="fs:repo-main"), locator="substrates/workspace.git"),))
+print(json.dumps([x.fields['operation_id'] for x in admission_operation_journal_items(m)]))
+""",
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+    )
+    assert json.loads(observed.stdout) == ([operation] if applied == "terminal" else [])
+    assert manager.cleanup_stale_terminal_operation_open_ref(operation, terminal_family="archived") == (
+        applied == "terminal"
+    )
+    assert not manager.cleanup_stale_terminal_operation_open_ref(operation, terminal_family="archived")
+    assert manager.read_operation_journal(operation, family="archived").tip.oid == archived.oid
+    assert manager.read_world(DEFAULT_GROUND_REF).oid == base
+
+
+def test_open_late_error_leaves_discoverable_intent_without_retry(tmp_path, monkeypatch):
+    import vcs_core._world_operation_journal as journal
+    from vcs_core._operation_journal_inventory import admission_operation_journal_items
+
+    manager = _manager(tmp_path)
+    real = journal.run_update_ref_stdin
+    calls = []
+
+    def late_error(repo, moves):
+        calls.append(tuple(moves))
+        assert real(repo, moves).ok
+        return UpdateRefStdinResult(False, "late response")
+
+    monkeypatch.setattr(journal, "run_update_ref_stdin", late_error)
+    with pytest.raises(InvalidRepositoryStateError):
+        manager.open_operation_journal(
+            operation_id="late-open", operation_kind="test", target_ref=DEFAULT_GROUND_REF, input_world_oid=None
+        )
+    assert len(calls) == 1
+    assert [item.fields["operation_id"] for item in admission_operation_journal_items(manager)] == ["late-open"]
+
+
+def test_terminal_ref_create_conflict_preserves_open_authority(tmp_path):
+    manager = _manager(tmp_path)
+    manager.open_operation_journal(
+        operation_id="terminal-conflict", operation_kind="test", target_ref=DEFAULT_GROUND_REF, input_world_oid=None
+    )
+    manager.fail_operation_journal("terminal-conflict", error="failed")
+    prior = manager.read_operation_journal("terminal-conflict").tip.oid
+    terminal_ref = operation_journal_ref("archived", "terminal-conflict")
+    manager.world_store.repo.references.create(terminal_ref, pygit2.Oid(hex=prior))
+    with pytest.raises(InvalidRepositoryStateError, match="ref transaction failed"):
+        manager.archive_operation_journal("terminal-conflict")
+    assert manager.read_operation_journal("terminal-conflict").tip.oid == prior
+    assert str(manager.world_store.repo.references[terminal_ref].target) == prior

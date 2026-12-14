@@ -1,20 +1,9 @@
-"""The operation-journal state machine, extracted from ``WorldStorageManager``.
+"""Operation-journal lifecycle and per-journal validation.
 
-The journal transitions (``open`` → ``prepared`` → ``finalized`` →
-``world_committed`` → ``publishing`` → ``published`` → terminal) plus the
-open-journal accelerator index and per-journal fsck live here as a self-contained
-collaborator. ``WorldStorageManager`` constructs one and delegates to it; every
-former ``manager.<journal_method>`` remains a delegation shim so callers and
-monkeypatch sites are unaffected (260704-1410-plan.md V2.1, standing rule 2/9).
-
-Dependencies are one-directional and injected: ``operation_journal`` /
-``world_store`` / ``stores`` are the shared substrate handles, and the two
-validators are passed as callables so the controller never holds a back-reference
-to the manager. Pure record/issue helpers live in the shared leaf module
-``_world_storage_records`` (V2.2b / P4 rider 3), which both this controller and
-``_world_storage_manager`` import — so there is no controller<->manager module
-edge for these helpers. ``_world_storage_manager`` still imports this controller
-lazily in ``__init__`` (the construction edge), which forms no import-time cycle.
+The manager delegates lifecycle operations here. Membership writes use the journal
+store's expected-OID primitives under installation publication ownership. Late
+multi-ref failures may partially apply; general reconciliation remains with the
+prepared-registration publication owner.
 """
 
 from __future__ import annotations
@@ -22,8 +11,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from vcs_core._errors import InvalidRepositoryStateError
-from vcs_core._incremental import OpenOperationJournalIndex, atomic_co_write
-from vcs_core._world_refs import is_open_operation_journal_ref, operation_journal_ref
+from vcs_core._publication_ownership import PublicationOwnership, publication_owned
 from vcs_core._world_storage_records import (
     OperationJournalFsckReport,
     _candidate_revision_to_json,
@@ -40,7 +28,6 @@ from vcs_core._world_storage_records import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
-    from vcs_core._incremental import Health
     from vcs_core._substrate_store import SubstrateStore
     from vcs_core._world_operation_builder import (
         PreparedCandidateTupleRecord,
@@ -59,17 +46,19 @@ if TYPE_CHECKING:
 
 
 class OperationJournalController:
-    """Owns the operation-journal lifecycle and its open-journal accelerator index."""
+    """Owns the operation-journal lifecycle."""
 
     def __init__(
         self,
         *,
+        publication_ownership: PublicationOwnership,
         operation_journal: OperationJournalStore,
         world_store: WorldStore,
         stores: Mapping[str, SubstrateStore],
         validate_prepared_operation_admission: Callable[[PreparedWorldOperation], None],
         validate_publication_plan: Callable[..., None],
     ) -> None:
+        self._publication_ownership = publication_ownership
         self._operation_journal = operation_journal
         self._world_store = world_store
         self._stores = stores
@@ -78,6 +67,7 @@ class OperationJournalController:
         self._validate_prepared_operation_admission = validate_prepared_operation_admission
         self._validate_publication_plan = validate_publication_plan
 
+    @publication_owned
     def open_operation_journal(
         self,
         *,
@@ -87,79 +77,19 @@ class OperationJournalController:
         input_world_oid: str | None,
         parent_operation_id: str | None = None,
         causal_links: Mapping[str, object] | None = None,
+        request_bytes: bytes | None = None,
     ) -> OperationJournalEntry:
-        store = self._operation_journal
-        index = self._open_journal_index()
-        open_ref = operation_journal_ref("open", operation_id)
-        # Open the journal and add it to the open-journal index in ONE atomic transaction (the
-        # create-open ref + the index add), under the store's in-process lock.
-        with store.mutation_transaction():
-            entry, authority_moves = store.prepare_open(
-                operation_id=operation_id,
-                operation_kind=operation_kind,
-                target_ref=target_ref,
-                input_world_oid=input_world_oid,
-                parent_operation_id=parent_operation_id,
-                causal_links=causal_links,
-            )
-            atomic_co_write(
-                self._world_store.repo,
-                authority_moves=authority_moves,
-                prepare=lambda: index.prepare_add(open_ref),
-            )
-            return entry
-
-    def _open_journal_index(self) -> OpenOperationJournalIndex:
-        return OpenOperationJournalIndex(
-            self._world_store.repo,
-            self._world_store.world_store_id,
-            rebuild_source=self._scan_open_operation_journal_refs,
+        return self._operation_journal.open_operation(
+            operation_id=operation_id,
+            operation_kind=operation_kind,
+            target_ref=target_ref,
+            input_world_oid=input_world_oid,
+            parent_operation_id=parent_operation_id,
+            causal_links=causal_links,
+            request_bytes=request_bytes,
         )
 
-    def _scan_open_operation_journal_refs(self) -> frozenset[str]:
-        """Live open operation-journal ref set — the index's rebuild oracle (O(total refs), off hot path)."""
-        return frozenset(ref for ref in self._world_store.repo.references if is_open_operation_journal_ref(ref))
-
-    def verify_open_operation_journal_index(self) -> Health:
-        """Deep health (fsck only): is the open-journal accelerator consistent with the authority?
-
-        ``fresh`` iff the live index reproduces the authoritative open-ref scan; ``missing``
-        (fallback exists, not a blocker), ``corrupt``, or ``stale`` otherwise — the last being
-        drift from an out-of-model writer that bypassed the co-write. Performs the authoritative
-        full ref scan, so it must NOT run on the admission hot path. Never mutates.
-        """
-        return self._open_journal_index().verify_against_authority()
-
-    def rebuild_open_operation_journal_index(self) -> None:
-        """Rebuild the open-journal accelerator from the authoritative open refs (recovery self-heal).
-
-        Reconciles a missing, corrupt, OR stale index (the stale case being out-of-model drift),
-        mirroring :meth:`rebuild_active_lease_index`. The authority is unaffected.
-        """
-        self._open_journal_index().rebuild_from_durable_history()
-
-    def read_open_operation_journal_index(self) -> frozenset[str] | None:
-        """The indexed open-journal ref set, or ``None`` when the record is missing (caller falls back).
-
-        The bounded admission read: one blob, never a ref-namespace scan. Raises
-        :class:`InvalidRepositoryStateError` (fail closed) if the present record is corrupt, so
-        admission surfaces a blocking fact rather than silently falling back to an authority scan.
-        """
-        return self._open_journal_index().read_open_refs()
-
-    def open_operation_journal_index_corruption(self) -> str | None:
-        """Cheap, index-only corruption check (one blob; **no** authoritative ref scan).
-
-        Returns the corruption detail if the present index is unreadable/corrupt, else ``None``
-        (missing, or present-and-valid). Mirrors :meth:`active_lease_index_corruption`; stale-vs-
-        authority detection needs the full scan (:meth:`verify_open_operation_journal_index`).
-        """
-        try:
-            self.read_open_operation_journal_index()
-        except InvalidRepositoryStateError as exc:
-            return str(exc)
-        return None
-
+    @publication_owned
     def record_operation_prepared(
         self,
         operation_id: str,
@@ -191,6 +121,7 @@ class OperationJournalController:
             },
         )
 
+    @publication_owned
     def record_operation_finalized(
         self,
         operation_id: str,
@@ -276,6 +207,7 @@ class OperationJournalController:
             )
         return matches[0]
 
+    @publication_owned
     def record_operation_world_committed(
         self,
         operation_id: str,
@@ -294,6 +226,7 @@ class OperationJournalController:
             },
         )
 
+    @publication_owned
     def record_operation_publishing(
         self,
         operation_id: str,
@@ -324,6 +257,7 @@ class OperationJournalController:
             updates=updates,
         )
 
+    @publication_owned
     def record_operation_published(
         self,
         operation_id: str,
@@ -342,6 +276,7 @@ class OperationJournalController:
             },
         )
 
+    @publication_owned
     def close_operation_journal(
         self,
         operation_id: str,
@@ -349,10 +284,8 @@ class OperationJournalController:
         world_oid: str,
     ) -> OperationJournalEntry:
         evidence = self._operation_final_evidence(operation_id, world_oid)
-        return self._terminal_operation_journal(
+        return self._operation_journal.close(
             operation_id,
-            family="closed",
-            status="closed",
             updates={
                 "selected": evidence.selected,
                 "candidate_outcomes": list(evidence.candidate_outcomes),
@@ -361,63 +294,24 @@ class OperationJournalController:
             },
         )
 
+    @publication_owned
     def fail_operation_journal(self, operation_id: str, *, error: str) -> OperationJournalEntry:
-        # A non-terminal append retargets the open ref; it does NOT change open-set membership, so it
-        # stays off the index co-write.
         return self._operation_journal.append(operation_id, status="failed", updates={"error": error})
 
+    @publication_owned
     def archive_operation_journal(self, operation_id: str, *, error: str | None = None) -> OperationJournalEntry:
         updates = {} if error is None else {"error": error}
-        return self._terminal_operation_journal(operation_id, family="archived", status="archived", updates=updates)
+        return self._operation_journal.archive(operation_id, updates=updates)
 
-    def _terminal_operation_journal(
-        self,
-        operation_id: str,
-        *,
-        family: str,
-        status: str,
-        updates: Mapping[str, object],
-    ) -> OperationJournalEntry:
-        """Publish a terminal journal + tombstone its open-index entry in one atomic transaction.
-
-        Create terminal + delete open + index tombstone, all-or-none, under the store lock.
-        """
-        store = self._operation_journal
-        index = self._open_journal_index()
-        open_ref = operation_journal_ref("open", operation_id)
-        with store.mutation_transaction():
-            entry, authority_moves = store.prepare_terminal(operation_id, family=family, status=status, updates=updates)
-            atomic_co_write(
-                self._world_store.repo,
-                authority_moves=authority_moves,
-                prepare=lambda: index.prepare_remove(open_ref),
-            )
-            return entry
-
+    @publication_owned
     def cleanup_stale_terminal_operation_open_ref(self, operation_id: str, *, terminal_family: str) -> bool:
-        """Delete a stale open ref + tombstone its open-index entry in one atomic transaction.
+        """Remove a terminal journal's stale open ref with an expected-OID check."""
+        return self._operation_journal.cleanup_stale_open_ref(operation_id, terminal_family=terminal_family)
 
-        The THIRD ``ops/open/*`` membership writer, on the co-write like open/terminal. For an
-        out-of-model stale ref the index never indexed, ``prepare_remove`` is an idempotent no-op,
-        so the batch atomically deletes just the open ref; for a co-written ref it also tombstones.
-        """
-        store = self._operation_journal
-        index = self._open_journal_index()
-        with store.mutation_transaction():
-            open_ref, authority_moves = store.prepare_cleanup_stale_open_ref(
-                operation_id, terminal_family=terminal_family
-            )
-            if open_ref is None:
-                return False
-            atomic_co_write(
-                self._world_store.repo,
-                authority_moves=authority_moves,
-                prepare=lambda: index.prepare_remove(open_ref),
-            )
-            return True
-
-    def read_operation_journal(self, operation_id: str, *, family: str = "open") -> OperationJournalHistory:
-        return self._operation_journal.read(operation_id, family=family)
+    def read_operation_journal(
+        self, operation_id: str, *, family: str = "open", tip_oid: str | None = None
+    ) -> OperationJournalHistory:
+        return self._operation_journal.read(operation_id, family=family, tip_oid=tip_oid)
 
     def list_operation_journals(self, *, family: str | None = None) -> tuple[OperationJournalSummary, ...]:
         return self._operation_journal.list(family=family)

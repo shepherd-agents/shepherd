@@ -213,15 +213,24 @@ def proof_envelope_from_json(data: Mapping[str, JsonValue]) -> ProofEnvelope:
     theorem_ids = data.get("theorem_ids", ())
     if not isinstance(theorem_ids, list | tuple):
         raise ProofEnvelopeError("ProofEnvelope.theorem_ids must be a list")
+    # Parse all fields before coercing, preserving the original constructor-argument error order.
+    profile = _required_str(data, "profile")
+    strength = _required_str(data, "strength")
+    evidence_id = _optional_str(data, "evidence_id")
+    program_ref = _optional_str(data, "program_ref")
+    trace_reference = _optional_str(data, "trace_ref")
+    normalized_theorem_ids = tuple(_require_str_item(item, "ProofEnvelope.theorem_ids") for item in theorem_ids)
+    validator = _required_str(data, "validator")
+    schema_version = _required_str(data, "schema_version")
     return ProofEnvelope(
-        profile=_required_str(data, "profile"),
-        strength=_required_str(data, "strength"),
-        evidence_id=_optional_str(data, "evidence_id"),
-        program_ref=_optional_str(data, "program_ref"),
-        trace_ref=_optional_str(data, "trace_ref"),
-        theorem_ids=tuple(_require_str_item(item, "ProofEnvelope.theorem_ids") for item in theorem_ids),
-        validator=_required_str(data, "validator"),
-        schema_version=_required_str(data, "schema_version"),
+        profile=_coerce_profile(profile),
+        strength=_coerce_strength(strength),
+        evidence_id=evidence_id,
+        program_ref=program_ref,
+        trace_ref=trace_reference,
+        theorem_ids=normalized_theorem_ids,
+        validator=validator,
+        schema_version=schema_version,
         metadata=metadata,
     )
 

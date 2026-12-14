@@ -120,6 +120,7 @@ class SealController:
             parent_ref=parent.ref,
             parent_basis_world_oid=parent_basis_world_oid,
             output_world_oid=child_world_oid,
+            producer_world_oid=provenance.producer_world_oid,
             binding=candidate.binding,
             store_id=candidate.store_id,
             resource_id=candidate.resource_id,
@@ -281,6 +282,8 @@ def _validate_handoff_selected_head_provenance(
     candidate = candidate_tuple.candidate
     if provenance.producer_operation_id != handoff.producer_operation_id:
         raise InvalidRepositoryStateError("seal handoff producer_operation_id disagrees with selected-head provenance")
+    if provenance.producer_world_oid != handoff.producer_world_oid:
+        raise InvalidRepositoryStateError("seal handoff producer_world_oid disagrees with selected-head provenance")
     if (
         candidate.binding != handoff.binding
         or candidate.store_id != handoff.store_id

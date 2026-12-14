@@ -23,6 +23,7 @@ from vcs_core._authority import (
     prepare_retained_output_selection_authority,
     retained_output_authority_settlement_metadata,
 )
+from vcs_core._authority_inventory import read_valid_authority_settlement_pending_records
 from vcs_core._authority_transactions import (
     begin_pending_authority_settlement,
     clear_pending_authority_transaction,
@@ -33,23 +34,27 @@ from vcs_core._authority_transactions import (
 from vcs_core._errors import InvalidRepositoryStateError
 from vcs_core._operation_journal_inventory import probe_operation_journal
 from vcs_core._permission_plan_evidence import PermissionPlanEvidenceError, validate_permission_plan_evidence
+from vcs_core._query_readiness import ReadinessTarget
 from vcs_core._retained_output_settlement import (
     read_retained_output_settlement,
     retained_output_settlement_ref,
     write_retained_output_settlement,
 )
+from vcs_core._retained_selection_world import (
+    _candidate_set_operation_id,
+    _snapshot_head_or_none,
+    _validate_retained_selection_world,
+)
 from vcs_core._sibling_group_blockers import refresh_sibling_group_recovery_blockers
 from vcs_core._vcscore_admission import mutation_admission
 from vcs_core._vcscore_seal import (
     ValidatedRetainedWorkspace,
-    _required_snapshot_head,
     _scope_selector,
-    _validate_handoff_head,
     _validate_retained_workspace_handle,
 )
 from vcs_core._world_authority_finalizer import MAX_AUTHORITY_RETRY_ATTEMPTS, WorldAuthorityFinalizer
 from vcs_core._world_operation_builder import CandidateSelection, OperationFinalBuilder
-from vcs_core._world_types import WORLD_TRANSITION_SCHEMA, WorldSnapshot, canonical_digest
+from vcs_core._world_types import WORLD_TRANSITION_SCHEMA, WorldSnapshot
 from vcs_core.git_store import diff_workspace_trees
 from vcs_core.types import (
     EffectRecord,
@@ -58,7 +63,6 @@ from vcs_core.types import (
     RetainedOutputSettlement,
     RetainedWorkspaceHandle,
     ScopeInfo,
-    SealCandidateHandoff,
 )
 
 if TYPE_CHECKING:
@@ -78,6 +82,7 @@ class _RetainedSelectionAuthorityContext:
     permission_plan_digest: str
     permission_plan_descriptor: Mapping[str, object]
     authority_context: Mapping[str, object] | None = None
+    parent_world_before: str | None = None
 
 
 def select_retained_output(
@@ -174,6 +179,7 @@ def _select_retained_candidate_set(
             operation_id=operation_id,
             settlement_ref=settlement_ref,
             archived_retained=archived_retained,
+            requested_authority_operation_id=authority_operation_id,
         )
         if recovered is not None:
             return recovered
@@ -264,7 +270,7 @@ def _select_retained_candidate_set(
                     selection=selection,
                     selection_kind="child-produced",
                     producer_operation_id=handoff.producer_operation_id,
-                    producer_world_oid=handoff.output_world_oid,
+                    producer_world_oid=handoff.producer_world_oid,
                     role=retained.head.role,
                 )
             )
@@ -322,6 +328,7 @@ def _select_retained_candidate_set(
                 phase="adopted",
                 commit_outcome="selected",
                 reason_code="selected_after_allowed_decision",
+                parent_world_after=outcome.world_oid,
             )
             record_retained_output_authority_final_settlement(
                 owner,
@@ -359,37 +366,28 @@ def _recover_published_retained_selection(
     operation_id: str,
     settlement_ref: str,
     archived_retained: tuple[ValidatedRetainedWorkspace, ...] = (),
+    requested_authority_operation_id: str | None = None,
 ) -> RetainedOutputSelectionResult | None:
     finalizer = WorldAuthorityFinalizer(manager)
-    for attempt_id in _retained_selection_attempt_ids(finalizer, operation_id):
-        closed = _journal_fields(manager, attempt_id, family="closed")
-        if closed is not None:
-            parent_world_before = _required_journal_str(closed, "input_world_oid")
-            outcome = finalizer.complete_existing(
-                operation_id=attempt_id,
-                target_ref=parent.ref,
-                expected_input_world_oid=parent_world_before,
-                missing_ok=True,
-            )
-            if outcome is not None and outcome.status != "retry_required":
-                finalizer.require_terminal_authority(outcome, target_ref=parent.ref)
-                assert outcome.world_oid is not None
-                return _write_retained_selection_settlement(
-                    owner,
-                    manager,
-                    retained=retained,
-                    parent=parent,
-                    operation_id=attempt_id,
-                    parent_world_before=parent_world_before,
-                    parent_world_after=outcome.world_oid,
-                    settlement_ref=settlement_ref,
-                    archived_retained=archived_retained,
-                )
-
-        opened = _journal_fields(manager, attempt_id, family="open")
-        if opened is None:
-            continue
-        parent_world_before = _required_journal_str(opened, "input_world_oid")
+    if not any(
+        _journal_fields(manager, attempt_id, family=family) is not None
+        for attempt_id in _retained_selection_attempt_ids(finalizer, operation_id)
+        for family in ("closed", "archived", "open")
+    ):
+        return None
+    pending = _selection_authority_pending(
+        owner,
+        manager,
+        retained=retained,
+        parent=parent,
+        operation_id=operation_id,
+        settlement_ref=settlement_ref,
+        requested_authority_operation_id=requested_authority_operation_id,
+    )
+    attempts = _validated_retained_selection_attempts(
+        manager, operation_id=operation_id, parent=parent, pending=pending
+    )
+    for attempt_id, parent_world_before in attempts:
         outcome = finalizer.complete_existing(
             operation_id=attempt_id,
             target_ref=parent.ref,
@@ -399,7 +397,7 @@ def _recover_published_retained_selection(
         if outcome is not None and outcome.status != "retry_required":
             finalizer.require_terminal_authority(outcome, target_ref=parent.ref)
             assert outcome.world_oid is not None
-            return _write_retained_selection_settlement(
+            return _write_recovered_retained_selection(
                 owner,
                 manager,
                 retained=retained,
@@ -409,8 +407,43 @@ def _recover_published_retained_selection(
                 parent_world_after=outcome.world_oid,
                 settlement_ref=settlement_ref,
                 archived_retained=archived_retained,
+                pending=pending,
             )
     return None
+
+
+def _validated_retained_selection_attempts(
+    manager: WorldStorageManager,
+    *,
+    operation_id: str,
+    parent: ScopeInfo,
+    pending: PendingAuthoritySettlement | None,
+) -> list[tuple[str, str]]:
+    finalizer = WorldAuthorityFinalizer(manager)
+    expected_input = None if pending is None else pending.parent_world_before
+    # Validate every existing attempt's target/input before completing any of
+    # them. A later retry cannot replace the original authority transaction.
+    attempts: list[tuple[str, str]] = []
+    for attempt_id in _retained_selection_attempt_ids(finalizer, operation_id):
+        fields_for_attempt = [
+            fields
+            for family in ("closed", "archived", "open")
+            if (fields := _journal_fields(manager, attempt_id, family=family)) is not None
+        ]
+        for fields in fields_for_attempt:
+            parent_world_before = _required_journal_str(fields, "input_world_oid")
+            if _required_journal_str(fields, "target_ref") != parent.ref:
+                raise InvalidRepositoryStateError("Retained selection journal target disagrees with original parent.")
+            if expected_input is None:
+                expected_input = parent_world_before
+            if parent_world_before != expected_input:
+                raise InvalidRepositoryStateError(
+                    "Retained selection journal input disagrees with original authority input."
+                )
+        if fields_for_attempt:
+            assert expected_input is not None
+            attempts.append((attempt_id, expected_input))
+    return attempts
 
 
 def _recover_current_parent_retained_selection(
@@ -433,7 +466,10 @@ def _recover_current_parent_retained_selection(
             continue
         operation_id = _required_transition_str(world.transition, "operation_id")
         parent_world_before = _required_transition_str(world.transition, "input_world")
-        return _write_retained_selection_settlement(
+        pending = _selection_authority_pending(
+            owner, manager, retained=retained, parent=parent, operation_id=operation_id, settlement_ref=settlement_ref
+        )
+        return _write_recovered_retained_selection(
             owner,
             manager,
             retained=retained,
@@ -442,8 +478,348 @@ def _recover_current_parent_retained_selection(
             parent_world_before=parent_world_before,
             parent_world_after=world_oid,
             settlement_ref=settlement_ref,
+            pending=pending,
         )
     return None
+
+
+def _write_recovered_retained_selection(
+    owner: VcsCore,
+    manager: WorldStorageManager,
+    *,
+    retained: ValidatedRetainedWorkspace,
+    parent: ScopeInfo,
+    operation_id: str,
+    parent_world_before: str,
+    parent_world_after: str,
+    settlement_ref: str,
+    pending: PendingAuthoritySettlement | None,
+    archived_retained: tuple[ValidatedRetainedWorkspace, ...] = (),
+) -> RetainedOutputSelectionResult:
+    if pending is not None:
+        if pending.outcome != "allowed" or pending.settlement != "selected":
+            raise InvalidRepositoryStateError(
+                "Published retained selection contradicts its original authority decision."
+            )
+        if pending.parent_world_before != parent_world_before:
+            raise InvalidRepositoryStateError("Published retained selection disagrees with original authority input.")
+        if pending.parent_world_after is not None and pending.parent_world_after != parent_world_after:
+            raise InvalidRepositoryStateError("Published retained selection disagrees with original authority output.")
+    return _write_retained_selection_settlement(
+        owner,
+        manager,
+        retained=retained,
+        parent=parent,
+        operation_id=operation_id,
+        parent_world_before=parent_world_before,
+        parent_world_after=parent_world_after,
+        settlement_ref=settlement_ref,
+        archived_retained=archived_retained,
+        authority_operation_id=None if pending is None else pending.authority_operation_id,
+        authority_settlement_operation_id=None if pending is None else pending.settlement_operation_id,
+        authority_outcome=None if pending is None else pending.outcome,
+        allow_existing=True,
+    )
+
+
+def _selection_authority_pending(
+    owner: VcsCore,
+    manager: WorldStorageManager,
+    *,
+    retained: ValidatedRetainedWorkspace,
+    parent: ScopeInfo,
+    operation_id: str,
+    settlement_ref: str,
+    requested_authority_operation_id: str | None = None,
+) -> PendingAuthoritySettlement | None:
+    handoff = retained.loaded.handoff
+    finalizer = WorldAuthorityFinalizer(manager)
+    matches = [
+        pending
+        for pending in read_valid_authority_settlement_pending_records(owner._repo_path)
+        if pending.transaction_kind == "retained_output_selection"
+        and (
+            pending.scope_ref == handoff.scope_ref
+            or operation_id in _retained_selection_attempt_ids(finalizer, pending.selection_operation_id or "")
+        )
+    ]
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise InvalidRepositoryStateError("Retained selection has ambiguous original authority transactions.")
+    (pending,) = matches
+    if operation_id not in _retained_selection_attempt_ids(finalizer, pending.selection_operation_id or ""):
+        raise InvalidRepositoryStateError("Retained selection operation disagrees with original authority transaction.")
+    if (
+        requested_authority_operation_id is not None
+        and requested_authority_operation_id != pending.authority_operation_id
+    ):
+        raise InvalidRepositoryStateError("Retained selection retry names a different original authority operation.")
+    return _validate_selection_authority_pending(
+        owner, manager, pending=pending, retained=retained, parent=parent, settlement_ref=settlement_ref
+    )
+
+
+def _validate_selection_authority_pending(
+    owner: VcsCore,
+    manager: WorldStorageManager,
+    *,
+    pending: PendingAuthoritySettlement,
+    retained: ValidatedRetainedWorkspace,
+    parent: ScopeInfo,
+    settlement_ref: str,
+) -> PendingAuthoritySettlement:
+    """Bind recovery to the original immutable preparation, decisions and plan."""
+    handoff = retained.loaded.handoff
+    expected_scope = (handoff.scope_name, handoff.scope_ref, handoff.scope_instance_id, handoff.output_world_oid)
+    actual_scope = (pending.scope_name, pending.scope_ref, pending.scope_instance_id, pending.scope_world_id)
+    # Ground's instance ID is session-local; its durable identity is its
+    # world ID and ground ref. Non-ground scope instances remain exact.
+    parent_instance = (
+        pending.parent_scope_instance_id
+        if parent.name == "ground" and parent.ref == owner.store.GROUND_REF
+        else parent.instance_id
+    )
+    expected_parent = (parent.name, parent.ref, parent_instance, parent.world_id)
+    actual_parent = (
+        pending.parent_scope_name,
+        pending.parent_scope_ref,
+        pending.parent_scope_instance_id,
+        pending.parent_scope_world_id,
+    )
+    if (
+        actual_scope != expected_scope
+        or actual_parent != expected_parent
+        or pending.settlement_operation_id != f"{pending.authority_operation_id}_settlement"
+        or pending.selection_operation_id is None
+    ):
+        raise InvalidRepositoryStateError(
+            "Retained selection pending identity disagrees with original custody or parent."
+        )
+    try:
+        history = owner.resolve_operation_history(pending.authority_operation_id, scope=parent)
+    except (KeyError, ValueError) as exc:
+        raise InvalidRepositoryStateError("Retained selection original authority history is unavailable.") from exc
+    if history.summary.world_ref != parent.ref:
+        raise InvalidRepositoryStateError("Retained selection authority history belongs to a different parent.")
+    prepared_records = [
+        commit.metadata
+        for commit in history.commits
+        if commit.metadata.get("type") == "PreparedRetainedOutputSelection"
+    ]
+    decision_records = [
+        commit.metadata
+        for commit in history.commits
+        if commit.metadata.get("type") == "RetainedOutputAuthorityDecision"
+    ]
+    if len(prepared_records) != 1 or not decision_records:
+        raise InvalidRepositoryStateError("Retained selection original authority evidence is incomplete.")
+    original = prepared_records[0]
+    paths = original.get("changed_paths")
+    basis = original.get("classification_basis")
+    if (
+        not isinstance(paths, list)
+        or not all(isinstance(path, str) for path in paths)
+        or not isinstance(basis, str)
+        or basis not in {"exact_tree_diff", "changed_paths_fallback", "unclassifiable"}
+    ):
+        raise InvalidRepositoryStateError("Retained selection original preparation is malformed.")
+    prepared = prepare_retained_output_selection_authority(
+        selection_operation_id=pending.selection_operation_id,
+        handoff=handoff,
+        parent=parent,
+        changed_paths=cast("list[str]", paths),
+        classification_basis=cast("RetainedOutputClassificationBasis", basis),
+    )
+    expected = prepared.to_metadata(
+        operation_id=pending.authority_operation_id, authority_context=pending.authority_context
+    )
+    if (
+        any(original.get(key) != value for key, value in expected.items())
+        or original.get("authority_context") != pending.authority_context
+        or pending.candidate_digest != prepared.candidate_digest
+        or pending.cohort_id != prepared.cohort_id
+    ):
+        raise InvalidRepositoryStateError("Retained selection original preparation disagrees with pending authority.")
+    if pending.parent_world_before is None:
+        # An already-adopted transaction may predate before/after population;
+        # its existing immutable receipt can supply the original input. Never
+        # infer it from whichever world happens to be selected today.
+        receipt = read_retained_output_settlement(owner.store, settlement_ref, missing_ok=True)
+        if (
+            pending.phase != "adopted"
+            or receipt is None
+            or receipt.action != "selected"
+            or receipt.authority_operation_id != pending.authority_operation_id
+            or receipt.authority_settlement_operation_id != pending.settlement_operation_id
+            or receipt.authority_outcome != pending.outcome
+        ):
+            raise InvalidRepositoryStateError(
+                "Retained selection original input world is unavailable; preserve pending recovery."
+            )
+        if pending.parent_world_after is not None and pending.parent_world_after != receipt.parent_world_after:
+            raise InvalidRepositoryStateError(
+                "Retained selection original receipt contradicts recorded output; preserve pending recovery."
+            )
+        pending = replace(
+            pending, parent_world_before=receipt.parent_world_before, parent_world_after=receipt.parent_world_after
+        )
+    assert pending.parent_world_before is not None
+    input_world = manager.read_world(pending.parent_world_before)
+    basis_world = manager.read_world(handoff.parent_basis_world_oid)
+    if _snapshot_head_or_none(input_world, handoff.binding) != _snapshot_head_or_none(basis_world, handoff.binding):
+        raise InvalidRepositoryStateError("Retained selection original input workspace disagrees with fork basis.")
+    file_changes = None
+    if prepared.classification_basis == "exact_tree_diff":
+        file_changes = _retained_selection_authority_file_changes(manager, retained=retained, basis_world=basis_world)
+        if file_changes is None or tuple(change.path for change in file_changes) != prepared.changed_paths:
+            raise InvalidRepositoryStateError(
+                "Retained selection original exact-tree authority evidence is unavailable."
+            )
+    elif prepared.changed_paths != handoff.changed_paths:
+        raise InvalidRepositoryStateError("Retained selection original fallback paths disagree with custody.")
+    requests = _retained_selection_authority_requests(
+        prepared, file_changes=file_changes, parent_world=input_world, retained=retained
+    )
+    by_index: dict[int, dict[str, object]] = {}
+    for record in decision_records:
+        request = record.get("request")
+        index = request.get("candidate_index") if isinstance(request, dict) else None
+        if not isinstance(index, int) or isinstance(index, bool) or index in by_index:
+            raise InvalidRepositoryStateError("Retained selection original decision indices are malformed.")
+        by_index[index] = record
+    if set(by_index) != set(range(len(requests))):
+        raise InvalidRepositoryStateError("Retained selection original decision coverage is incomplete.")
+    decisions = []
+    for index, request in enumerate(requests):
+        record = by_index[index]
+        descriptor = validate_permission_plan_evidence(
+            permission_plan_digest_value=pending.permission_plan_digest,
+            permission_plan_descriptor=pending.permission_plan_descriptor,
+            expected_route=prepared.route,
+            expected_effective_match_digest=cast("str | None", record.get("effective_match_digest")),
+            expected_authority_surface_plan_digest=cast("str | None", record.get("authority_surface_plan_digest")),
+        )
+        outcome = record.get("outcome")
+        if outcome not in {"allowed", "denied", "refused"}:
+            raise InvalidRepositoryStateError("Retained selection original decision outcome is malformed.")
+        decision = make_retained_output_decision_record(
+            request,
+            AuthorityDecision(
+                outcome=cast("AuthorityOutcome", outcome),
+                reason_code=_required_transition_str(record, "reason_code"),
+                matched_grant_ref=cast("str | None", record.get("matched_grant_ref")),
+                monitor_basis=_required_transition_str(record, "monitor_basis"),
+                completeness=_required_transition_str(record, "completeness"),
+            ),
+            decision_index=index,
+            effective_match_digest=cast("str | None", record.get("effective_match_digest")),
+            authority_surface_plan_digest=cast("str | None", record.get("authority_surface_plan_digest")),
+            permission_plan_digest=pending.permission_plan_digest,
+            permission_plan_descriptor=descriptor,
+        )
+        expected_record = decision.to_metadata(
+            cohort_id=prepared.cohort_id,
+            operation_id=pending.authority_operation_id,
+            authority_context=pending.authority_context,
+        )
+        if (
+            any(record.get(key) != value for key, value in expected_record.items())
+            or record.get("authority_context") != pending.authority_context
+        ):
+            raise InvalidRepositoryStateError("Retained selection original decision disagrees with pending authority.")
+        decisions.append(decision)
+    outcome = (
+        "refused"
+        if any(d.outcome == "refused" for d in decisions)
+        else ("denied" if any(d.outcome == "denied" for d in decisions) else "allowed")
+    )
+    if tuple(d.decision_id for d in decisions) != pending.decision_ids or outcome != pending.outcome:
+        raise InvalidRepositoryStateError(
+            "Retained selection pending decision linkage disagrees with original authority."
+        )
+    return pending
+
+
+def recover_retained_selection_authority(
+    owner: VcsCore, pending: PendingAuthoritySettlement, *, parent: ScopeInfo
+) -> PendingAuthoritySettlement:
+    """Classify original selection publication for terminal authority recovery."""
+    manager = owner._world_storage()
+    retained = owner._seal.validated_retained_workspace(pending.scope_name)
+    handoff = retained.loaded.handoff
+    settlement_ref = retained_output_settlement_ref(
+        scope_name=handoff.scope_name,
+        scope_instance_id=handoff.scope_instance_id,
+        binding=handoff.binding,
+        candidate_id=handoff.candidate_id,
+    )
+    pending = _validate_selection_authority_pending(
+        owner, manager, pending=pending, retained=retained, parent=parent, settlement_ref=settlement_ref
+    )
+    assert pending.selection_operation_id is not None
+    result = _recover_published_retained_selection(
+        owner,
+        manager,
+        retained=retained,
+        parent=parent,
+        operation_id=pending.selection_operation_id,
+        settlement_ref=settlement_ref,
+    )
+    if result is None:
+        result = _recover_current_parent_retained_selection(
+            owner, manager, retained=retained, parent=parent, settlement_ref=settlement_ref
+        )
+    if result is not None:
+        return update_pending_authority_settlement(
+            owner,
+            pending,
+            phase="adopted",
+            settlement="selected",
+            commit_outcome="selected",
+            reason_code="selected_after_allowed_decision",
+            parent_world_after=result.parent_world_after,
+        )
+    if pending.phase == "adopted" or pending.parent_world_after is not None:
+        raise InvalidRepositoryStateError(
+            "Adopted retained selection has no matching publication evidence; preserve pending recovery."
+        )
+    return update_pending_authority_settlement(
+        owner,
+        pending,
+        phase="discarded",
+        settlement="not_selected",
+        commit_outcome="commit_failed_non_authority" if pending.outcome == "allowed" else pending.commit_outcome,
+        reason_code="recovered_before_retained_output_selection"
+        if pending.outcome == "allowed"
+        else pending.reason_code,
+    )
+
+
+def retained_selection_authority_recovery_targets(
+    owner: VcsCore, pending: PendingAuthoritySettlement, *, parent: ScopeInfo
+) -> tuple[ReadinessTarget, ...]:
+    """Target only open attempts linked to validated original authority evidence."""
+    manager = owner._world_storage()
+    retained = owner._seal.validated_retained_workspace(pending.scope_name)
+    handoff = retained.loaded.handoff
+    settlement_ref = retained_output_settlement_ref(
+        scope_name=handoff.scope_name,
+        scope_instance_id=handoff.scope_instance_id,
+        binding=handoff.binding,
+        candidate_id=handoff.candidate_id,
+    )
+    pending = _validate_selection_authority_pending(
+        owner, manager, pending=pending, retained=retained, parent=parent, settlement_ref=settlement_ref
+    )
+    assert pending.selection_operation_id is not None
+    return tuple(
+        ReadinessTarget(domain="operation_journal", operation_id=attempt_id, family="open")
+        for attempt_id, _input in _validated_retained_selection_attempts(
+            manager, operation_id=pending.selection_operation_id, parent=parent, pending=pending
+        )
+        if _journal_fields(manager, attempt_id, family="open") is not None
+    )
 
 
 # Per-kind negative-settlement vocabulary for the shared prepare/decide flow (T1 D7): the
@@ -532,6 +908,7 @@ def _prepare_and_decide_retained_selection_authority(
         permission_plan_digest=validated_permission_plan_digest,
         permission_plan_descriptor=validated_permission_plan_descriptor,
         authority_context=authority_context,
+        parent_world_before=parent_world.oid,
     )
     for negative_outcome, commit_outcome in (("refused", refused_outcome), ("denied", denied_outcome)):
         if not any(decision.outcome == negative_outcome for decision in decisions):
@@ -812,6 +1189,9 @@ def _retained_output_authority_pending(
         authority_context=None if context.authority_context is None else dict(context.authority_context),
         permission_plan_digest=context.permission_plan_digest,
         permission_plan_descriptor=dict(context.permission_plan_descriptor),
+        parent_world_before=(
+            context.parent_world_before if context.prepared.transaction_kind == "retained_output_selection" else None
+        ),
         **_settling_operation_kwarg(context.prepared),  # type: ignore[arg-type]
     )
 
@@ -836,6 +1216,46 @@ def record_retained_output_authority_final_settlement(
     authority_context: Mapping[str, object] | None = None,
 ) -> None:
     verb = "application" if application_operation_id is not None else "selection"
+    effect_metadata = retained_output_authority_settlement_metadata(
+        operation_id=authority_operation_id,
+        cohort_id=cohort_id,
+        candidate_digest=candidate_digest,
+        outcome=outcome,
+        settlement=settlement,  # type: ignore[arg-type]
+        commit_outcome=commit_outcome,
+        decision_ids=decision_ids,
+        reason_code=reason_code,
+        selection_operation_id=selection_operation_id,
+        application_operation_id=application_operation_id,
+        permission_plan_digest=permission_plan_digest,
+        permission_plan_descriptor=permission_plan_descriptor,
+        authority_context=authority_context,
+    )
+    if selection_operation_id is not None and owner.store.operation_id_exists(settlement_operation_id):
+        # A durable terminal effect may precede failed pending-file cleanup. Existence only
+        # selects the validation path; exact original evidence authorizes reusing that effect.
+        history = owner.resolve_operation_history(settlement_operation_id, scope=parent)
+        summary = history.summary
+        effects = [
+            commit.metadata
+            for commit in history.commits
+            if commit.metadata.get("type") == "RetainedOutputAuthoritySettlement"
+        ]
+        administrative = {"mg", "type", "substrate", "scope", "timestamp"}
+        if (
+            summary.world_ref != parent.ref
+            or summary.world_id != parent.world_id
+            or summary.kind != "skeleton.authority.retained-output-selection.settlement"
+            or summary.status != "ok"
+            or summary.final_phase != "completed"
+            or summary.effect_count != 1
+            or len(effects) != 1
+            or {key: value for key, value in effects[0].items() if key not in administrative} != effect_metadata
+        ):
+            raise InvalidRepositoryStateError(
+                "Retained selection terminal authority disagrees with original evidence; preserve pending recovery."
+            )
+        return
     record_authority_settlement_effect(
         owner,
         scope=parent,
@@ -847,21 +1267,7 @@ def record_retained_output_authority_final_settlement(
         operation_label=f"skeleton retained-output {verb} authority settlement",
         operation_kind=f"skeleton.authority.retained-output-{verb}.settlement",
         effect_type="RetainedOutputAuthoritySettlement",
-        effect_metadata=retained_output_authority_settlement_metadata(
-            operation_id=authority_operation_id,
-            cohort_id=cohort_id,
-            candidate_digest=candidate_digest,
-            outcome=outcome,
-            settlement=settlement,  # type: ignore[arg-type]
-            commit_outcome=commit_outcome,
-            decision_ids=decision_ids,
-            reason_code=reason_code,
-            selection_operation_id=selection_operation_id,
-            application_operation_id=application_operation_id,
-            permission_plan_digest=permission_plan_digest,
-            permission_plan_descriptor=permission_plan_descriptor,
-            authority_context=authority_context,
-        ),
+        effect_metadata=effect_metadata,
         authority_context=authority_context,
     )
 
@@ -943,7 +1349,11 @@ def _selection_parent_worlds(
     retained: ValidatedRetainedWorkspace,
     archived_retained: tuple[ValidatedRetainedWorkspace, ...],
 ) -> tuple[str, ...]:
-    parents = [parent_world_oid, retained.loaded.handoff.output_world_oid]
+    parents = [
+        parent_world_oid,
+        retained.loaded.handoff.output_world_oid,
+        retained.loaded.handoff.producer_world_oid,
+    ]
     parents.extend(item.loaded.handoff.output_world_oid for item in archived_retained)
     return tuple(dict.fromkeys(parents))
 
@@ -975,6 +1385,7 @@ def _write_retained_selection_settlement(
     authority_operation_id: str | None = None,
     authority_settlement_operation_id: str | None = None,
     authority_outcome: str | None = None,
+    allow_existing: bool = False,
 ) -> RetainedOutputSelectionResult:
     handoff = retained.loaded.handoff
     _validate_retained_selection_world(
@@ -1006,7 +1417,19 @@ def _write_retained_selection_settlement(
         authority_settlement_operation_id=authority_settlement_operation_id,
         authority_outcome=authority_outcome,
     )
-    write_retained_output_settlement(owner.store, settlement)
+    existing = read_retained_output_settlement(owner.store, settlement_ref, missing_ok=True)
+    if allow_existing and existing is not None and existing != settlement:
+        raise InvalidRepositoryStateError(
+            "Retained selection existing receipt contradicts original publication or authority."
+        )
+    owner._refresh_carrier_layer_from_world(
+        scope=parent,
+        world_oid=parent_world_after,
+        binding=handoff.binding,
+        changed_paths=handoff.changed_paths,
+    )
+    if not (allow_existing and existing is not None):
+        write_retained_output_settlement(owner.store, settlement)
     return RetainedOutputSelectionResult(
         scope=retained.entry_scope,
         parent=parent,
@@ -1018,126 +1441,6 @@ def _write_retained_selection_settlement(
         authority_settlement_operation_id=authority_settlement_operation_id,
         authority_outcome=authority_outcome,
     )
-
-
-def _validate_retained_selection_world(
-    manager: WorldStorageManager,
-    *,
-    retained: ValidatedRetainedWorkspace,
-    operation_id: str,
-    parent_world_before: str,
-    parent_world_after: str,
-    archived_retained: tuple[ValidatedRetainedWorkspace, ...] = (),
-) -> None:
-    handoff = retained.loaded.handoff
-    world = manager.read_world(parent_world_after)
-    transition = world.transition
-    if transition.get("operation_id") != operation_id:
-        raise InvalidRepositoryStateError("retained output selection world operation_id disagrees with settlement")
-    if transition.get("semantic_op") != "retained-output-selection":
-        raise InvalidRepositoryStateError("retained output selection world has unexpected semantic operation")
-    if transition.get("handoff_ref") != handoff.handoff_ref:
-        raise InvalidRepositoryStateError("retained output selection world handoff_ref disagrees with settlement")
-    if transition.get("input_world") != parent_world_before:
-        raise InvalidRepositoryStateError("retained output selection world input_world disagrees with settlement")
-    if transition.get("parent_basis_world_oid") != handoff.parent_basis_world_oid:
-        raise InvalidRepositoryStateError("retained output selection world parent basis disagrees with handoff")
-    if parent_world_before not in world.parent_oids:
-        raise InvalidRepositoryStateError("retained output selection world does not name parent input world")
-    if handoff.output_world_oid not in world.parent_oids:
-        raise InvalidRepositoryStateError("retained output selection world does not name retained output world")
-    for archived in archived_retained:
-        archived_handoff = archived.loaded.handoff
-        if archived_handoff.output_world_oid not in world.parent_oids:
-            raise InvalidRepositoryStateError("retained output selection world does not name archived output world")
-    _validate_archived_handoff_refs(world.transition, archived_retained)
-    _validate_handoff_head(
-        handoff,
-        _required_snapshot_head(world, handoff.binding, context="retained output selection"),
-    )
-    selected = world.operation_final.get("selected")
-    if not isinstance(selected, dict) or selected.get(handoff.binding) != handoff.candidate_head:
-        raise InvalidRepositoryStateError("retained output selection final record does not select handoff candidate")
-    _validate_candidate_outcomes(world.operation_final, retained, archived_retained)
-
-
-def _validate_archived_handoff_refs(
-    transition: dict[str, object],
-    archived_retained: tuple[ValidatedRetainedWorkspace, ...],
-) -> None:
-    raw_refs = transition.get("archived_handoff_refs")
-    if not archived_retained:
-        return
-    expected = [archived.loaded.handoff.handoff_ref for archived in archived_retained]
-    if raw_refs != expected:
-        raise InvalidRepositoryStateError("retained output selection world archived handoff refs disagree")
-
-
-def _snapshot_head_or_none(world: Any, binding: str) -> Any | None:
-    try:
-        return world.snapshot.head_for(binding)
-    except KeyError:
-        return None
-
-
-def _validate_candidate_outcomes(
-    operation_final: dict[str, object],
-    retained: ValidatedRetainedWorkspace,
-    archived_retained: tuple[ValidatedRetainedWorkspace, ...],
-) -> None:
-    raw_outcomes = operation_final.get("candidate_outcomes")
-    if not isinstance(raw_outcomes, list):
-        raise InvalidRepositoryStateError("retained output selection final record is missing candidate outcomes")
-    expected = {_expected_candidate_outcome_key(retained, outcome="selected")}
-    expected.update(_expected_candidate_outcome_key(archived, outcome="archived") for archived in archived_retained)
-    actual = {_candidate_outcome_key(raw_outcome) for raw_outcome in raw_outcomes}
-    if archived_retained and actual != expected:
-        raise InvalidRepositoryStateError("retained output selection final record candidate outcomes disagree")
-    if not archived_retained and not expected <= actual:
-        raise InvalidRepositoryStateError("retained output selection final record candidate outcomes disagree")
-
-
-def _expected_candidate_outcome_key(
-    retained: ValidatedRetainedWorkspace,
-    *,
-    outcome: str,
-) -> tuple[str, str, str, str]:
-    handoff = retained.loaded.handoff
-    return (
-        handoff.binding,
-        handoff.candidate_head,
-        outcome,
-        handoff.candidate_id,
-    )
-
-
-def _candidate_outcome_key(raw_outcome: object) -> tuple[str, str, str, str]:
-    if not isinstance(raw_outcome, dict):
-        raise InvalidRepositoryStateError("retained output selection final record has malformed candidate outcome")
-    return (
-        _required_outcome_str(raw_outcome, "binding"),
-        _required_outcome_str(raw_outcome, "candidate"),
-        _required_outcome_str(raw_outcome, "outcome"),
-        _optional_outcome_str(raw_outcome, "candidate_id", default="primary"),
-    )
-
-
-def _required_outcome_str(raw_outcome: dict[object, object], field: str) -> str:
-    value = raw_outcome.get(field)
-    if not isinstance(value, str) or not value:
-        raise InvalidRepositoryStateError(
-            f"retained output selection final record has malformed candidate outcome {field!r}"
-        )
-    return value
-
-
-def _optional_outcome_str(raw_outcome: dict[object, object], field: str, *, default: str) -> str:
-    value = raw_outcome.get(field, default)
-    if not isinstance(value, str) or not value:
-        raise InvalidRepositoryStateError(
-            f"retained output selection final record has malformed candidate outcome {field!r}"
-        )
-    return value
 
 
 def _retained_selection_attempt_ids(finalizer: WorldAuthorityFinalizer, operation_id: str) -> tuple[str, ...]:
@@ -1190,60 +1493,3 @@ def _selection_admission(owner: VcsCore) -> MutationAdmission:
         owner,
         sibling_group_blockers=lambda: refresh_sibling_group_recovery_blockers(owner),
     )
-
-
-def _candidate_set_operation_id(
-    *,
-    handoff: SealCandidateHandoff,
-    settlement_ref: str,
-    archived_retained: tuple[ValidatedRetainedWorkspace, ...],
-) -> str:
-    if not archived_retained:
-        return _settlement_operation_id(handoff=handoff, settlement_ref=settlement_ref)
-    digest = canonical_digest(
-        {
-            "schema": "vcscore/retained-candidate-set-selection-operation-id/v1",
-            "selected": _candidate_set_operation_identity(handoff, outcome="selected"),
-            "archived": [
-                _candidate_set_operation_identity(archived.loaded.handoff, outcome="archived")
-                for archived in archived_retained
-            ],
-            "settlement_ref": settlement_ref,
-        }
-    ).removeprefix("sha256:")
-    return f"select_retained_set_{digest[:32]}"
-
-
-def _candidate_set_operation_identity(handoff: SealCandidateHandoff, *, outcome: str) -> dict[str, str]:
-    return {
-        "outcome": outcome,
-        "parent_ref": handoff.parent_ref,
-        "handoff_ref": handoff.handoff_ref,
-        "scope_ref": handoff.scope_ref,
-        "scope_instance_id": handoff.scope_instance_id,
-        "binding": handoff.binding,
-        "candidate_id": handoff.candidate_id,
-        "candidate_head": handoff.candidate_head,
-        "output_world_oid": handoff.output_world_oid,
-        "parent_basis_world_oid": handoff.parent_basis_world_oid,
-        "store_id": handoff.store_id,
-        "resource_id": handoff.resource_id,
-    }
-
-
-def _settlement_operation_id(*, handoff: SealCandidateHandoff, settlement_ref: str) -> str:
-    digest = canonical_digest(
-        {
-            "schema": "vcscore/retained-output-selection-operation-id/v1",
-            "parent_ref": handoff.parent_ref,
-            "handoff_ref": handoff.handoff_ref,
-            "scope_ref": handoff.scope_ref,
-            "scope_instance_id": handoff.scope_instance_id,
-            "binding": handoff.binding,
-            "candidate_id": handoff.candidate_id,
-            "output_world_oid": handoff.output_world_oid,
-            "parent_basis_world_oid": handoff.parent_basis_world_oid,
-            "settlement_ref": settlement_ref,
-        }
-    ).removeprefix("sha256:")
-    return f"select_retained_{digest[:32]}"

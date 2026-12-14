@@ -122,6 +122,7 @@ class Match:
         if isinstance(value, set | frozenset):
             result = cls.nothing()
             for item in value:
+                # Each set member must be a MatcherForm; recursive of() rejects unsupported members.
                 result = result | cls.of(cast("MatcherForm", item))
             return result
         raise TypeError(f"cannot convert {type(value).__name__} to Match")

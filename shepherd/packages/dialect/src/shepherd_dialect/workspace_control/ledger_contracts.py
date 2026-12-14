@@ -8,8 +8,6 @@ TASK_LEDGER_BINDING = "shepherd.tasks"
 TASK_ARTIFACT_BINDING = "shepherd.task-artifacts"
 RUN_LEDGER_BINDING = "shepherd.runs"
 
-TASK_LEDGER_SCHEMA = "shepherd.workspace_control.tasks.v2"
-TASK_ARTIFACT_SCHEMA = "shepherd.workspace_control.task_artifact.v1"
 RUN_LEDGER_SCHEMA = "shepherd.workspace_control.runs.v2"
 RUN_LEDGER_STORAGE_SHAPE = "keyed-json-tree"
 

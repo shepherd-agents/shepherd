@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from click.testing import CliRunner
+from vcs_core import InvalidRepositoryStateError
 from vcs_core._materialization_run import MaterializationRun, write_materialization_run
 from vcs_core._world_storage_installation import open_existing_default_world_storage
 from vcs_core.cli import main
@@ -516,7 +517,7 @@ def test_status_reports_materialization_recovery(tmp_path: Path) -> None:
     assert "run-status-materialization" in result.output
 
 
-def test_activate_recover_repairs_corrupt_materialization_state(tmp_path: Path) -> None:
+def test_activate_recover_preserves_corrupt_materialization_state(tmp_path: Path) -> None:
     runner = CliRunner()
     _init(runner, tmp_path)
     repo_path = tmp_path / ".vcscore"
@@ -525,13 +526,13 @@ def test_activate_recover_repairs_corrupt_materialization_state(tmp_path: Path) 
 
     result = runner.invoke(main, ["activate", "--recover", "repair", str(tmp_path)])
 
-    assert result.exit_code == 0, result.output
-    assert "Repository validated." in result.output
-    assert not (repo_path / "dirty").exists()
-    assert not (repo_path / "materialization-run.json").exists()
+    assert result.exit_code != 0
+    assert "original versioned run ledger" in result.output
+    assert (repo_path / "dirty").read_text() == "{not json"
+    assert (repo_path / "materialization-run.json").read_text() == "{not json"
 
 
-def test_recover_materialization_cli_clears_run_only_ledger(tmp_path: Path) -> None:
+def test_recover_materialization_cli_preserves_unbound_filesystem_run(tmp_path: Path) -> None:
     runner = CliRunner()
     _init(runner, tmp_path)
     mg = VcsCore.from_config(str(tmp_path))
@@ -547,10 +548,10 @@ def test_recover_materialization_cli_clears_run_only_ledger(tmp_path: Path) -> N
 
     result = runner.invoke(main, ["recover-materialization", "--mode", "repair", str(tmp_path)])
 
-    assert result.exit_code == 0, result.output
-    assert "Materialization recovery completed (repair)." in result.output
-    assert "Cleared materialization run ledger." in result.output
-    assert not (tmp_path / ".vcscore" / "materialization-run.json").exists()
+    assert result.exit_code != 0
+    assert isinstance(result.exception, InvalidRepositoryStateError)
+    assert "Unbound old-format filesystem" in str(result.exception)
+    assert (tmp_path / ".vcscore" / "materialization-run.json").exists()
 
 
 def test_archive_orphaned_operations_cli(tmp_path: Path) -> None:

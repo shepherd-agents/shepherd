@@ -14,6 +14,7 @@ class PatchPathCandidate:
 
     path: str | os.PathLike[str]
     dir_fd: int | None = None
+    follow_symlinks: bool = True
 
 
 @dataclass(frozen=True)
@@ -39,18 +40,26 @@ def resolve_patch_path(candidate: PatchPathCandidateLike) -> Path | None:
 def resolve_patch_path_status(candidate: PatchPathCandidateLike) -> PatchPathResolution:
     """Resolve a patch path candidate while preserving fd-resolution failures."""
     if isinstance(candidate, PatchPathCandidate):
-        return _resolve_path_with_dir_fd(candidate.path, candidate.dir_fd)
+        return _resolve_path_with_dir_fd(candidate.path, candidate.dir_fd, follow_symlinks=candidate.follow_symlinks)
     if not isinstance(candidate, (str, os.PathLike)):
         return PatchPathResolution()
     return _resolve_path_with_dir_fd(candidate, None)
 
 
 def workspace_relative(candidate: PatchPathCandidateLike, workspace: Path) -> str | None:
+    """Classify a fully resolved candidate against an already resolved workspace root.
+
+    ``workspace`` is the manager's activation-time ``Path.resolve()`` result. The
+    candidate is still resolved on every call, and ``.vcscore`` is excluded only
+    after that resolution.
+    """
+    if not workspace.is_absolute():
+        raise ValueError("workspace root must be resolved before path classification")
     resolved = resolve_patch_path(candidate)
     if resolved is None:
         return None
     try:
-        relative = resolved.relative_to(workspace.resolve())
+        relative = resolved.relative_to(workspace)
     except ValueError:
         return None
     if relative.parts and relative.parts[0] == ".vcscore":
@@ -58,17 +67,27 @@ def workspace_relative(candidate: PatchPathCandidateLike, workspace: Path) -> st
     return relative.as_posix()
 
 
-def _resolve_path_with_dir_fd(path_like: str | os.PathLike[str], dir_fd: int | None) -> PatchPathResolution:
+def _resolve_path_with_dir_fd(
+    path_like: str | os.PathLike[str], dir_fd: int | None, *, follow_symlinks: bool = True
+) -> PatchPathResolution:
     raw = os.fspath(path_like)
     path = Path(raw)
     if path.is_absolute():
-        return PatchPathResolution(path=path.resolve())
+        return PatchPathResolution(path=_resolve_leaf(path, follow_symlinks))
     if dir_fd is None or dir_fd == getattr(os, "AT_FDCWD", object()):
-        return PatchPathResolution(path=(Path.cwd() / path).resolve())
+        return PatchPathResolution(path=_resolve_leaf(Path.cwd() / path, follow_symlinks))
     fd_directory = _resolve_fd_directory(dir_fd)
     if fd_directory is None:
         return PatchPathResolution(unknown=True)
-    return PatchPathResolution(path=(fd_directory / path).resolve())
+    return PatchPathResolution(path=_resolve_leaf(fd_directory / path, follow_symlinks))
+
+
+def _resolve_leaf(path: Path, follow_symlinks: bool) -> Path:
+    # unlink/rename address a directory entry. Resolve parent links (including
+    # fd anchors), but never follow the final link into another workspace.
+    if follow_symlinks or path.name in {"", ".", ".."}:
+        return path.resolve()
+    return path.parent.resolve() / path.name
 
 
 def _resolve_fd_directory(dir_fd: int) -> Path | None:

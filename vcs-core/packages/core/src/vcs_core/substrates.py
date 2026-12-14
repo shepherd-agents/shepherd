@@ -12,11 +12,10 @@ import hashlib
 import logging
 import os
 import shutil
-import stat
 import sys
 import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, cast
 
 from vcs_core._capture_reducer import (
     CAPTURE_DIAGNOSTIC_KIND,
@@ -24,7 +23,7 @@ from vcs_core._capture_reducer import (
     covered_capture_paths,
     ordered_capture_events,
 )
-from vcs_core._errors import InvalidRepositoryStateError
+from vcs_core._filesystem_file_handle import _TrackedFileHandle
 from vcs_core._fork_hints import validate_branch_hints
 from vcs_core._fs_capture import (
     FS_CAPTURE_SHELL_COMMAND_FINISH_OP,
@@ -144,8 +143,11 @@ def _bump_scalar_fallback_invocations() -> None:
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    import pygit2
+
     from vcs_core._capture_reducer import CaptureJournalEvent
     from vcs_core._patch_manager import PatchManager
+    from vcs_core._workspace_materialization import FrozenWorkspaceInput
     from vcs_core.materialization import InternalMaterializer
 
 
@@ -240,80 +242,6 @@ def _failed_command_origin_from_metadata(operation_id: str, metadata: dict[str, 
 # ---------------------------------------------------------------------------
 # Built-in substrates
 # ---------------------------------------------------------------------------
-
-
-class _TrackedFileHandle:
-    def __init__(
-        self,
-        handle: Any,
-        *,
-        manager: PatchManager,
-        substrate: FilesystemSubstrate,
-        rel_path: str,
-        resolved_path: Path,
-        always_record: bool,
-    ) -> None:
-        self._handle = handle
-        self._manager = manager
-        self._substrate = substrate
-        self._rel_path = rel_path
-        self._resolved_path = resolved_path
-        self._always_record = always_record
-        self._dirty = False
-        self._recorded = False
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._handle, name)
-
-    def __iter__(self) -> Any:
-        return iter(self._handle)
-
-    def __enter__(self) -> Self:
-        self._handle.__enter__()
-        return self
-
-    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> Any:
-        result = self._handle.__exit__(exc_type, exc_val, exc_tb)
-        self._record_if_needed()
-        return result
-
-    def write(self, data: Any) -> Any:
-        self._dirty = True
-        return self._handle.write(data)
-
-    def writelines(self, lines: Any) -> Any:
-        self._dirty = True
-        return self._handle.writelines(lines)
-
-    def truncate(self, size: int | None = None) -> int:
-        self._dirty = True
-        if size is None:
-            return int(self._handle.truncate())
-        return int(self._handle.truncate(size))
-
-    def close(self) -> None:
-        if not self._handle.closed:
-            self._handle.close()
-        self._record_if_needed()
-
-    def _record_if_needed(self) -> None:
-        if self._recorded or not (self._always_record or self._dirty):
-            return
-        self._recorded = True
-        if not self._resolved_path.exists() or not self._resolved_path.is_file():
-            return
-        with self._manager.guard():
-            content = self._resolved_path.read_bytes()
-            file_stat = self._resolved_path.stat()
-        params: dict[str, Any] = {"path": self._rel_path, "content": content}
-        mode = posix_to_git_mode(file_stat.st_mode)
-        if mode != 0o100644:
-            params["mode"] = mode
-        self._manager.record_performed_event(
-            self._substrate,
-            "write",
-            params,
-        )
 
 
 class MarkerSubstrate:
@@ -548,7 +476,9 @@ class FilesystemSubstrate:
         from vcs_core._workspace_snapshot import render_workspace_snapshot
         from vcs_core.store import GROUND_REF
 
-        snapshot = render_workspace_snapshot(ctx.store, GROUND_REF)
+        snapshot = render_workspace_snapshot(
+            ctx.store, GROUND_REF, selected_source=self._runtime.selected_workspace_tree()
+        )
         base_lowerdir = snapshot.root
         if backend_name == "kernel":
             from vcs_core._kernel_overlay import KernelOverlayBackend
@@ -628,6 +558,29 @@ class FilesystemSubstrate:
                 changes.append(FileState(content, mode).to_workspace_change(path))
         return changes
 
+    def refresh_carrier_layer_files(
+        self,
+        scope_name: str,
+        files: Mapping[str, tuple[bytes, int] | None],
+    ) -> None:
+        """Advance a live carrier layer to an already-published world frontier.
+
+        Retained-output settlement advances the v2 authority ref without merging the
+        scalar Store scope.  A later isolated fork must nevertheless clone the newly
+        selected tree, not the carrier layer that existed before settlement.  The
+        coordinator supplies the exact changed-path bytes from the published world;
+        physical workspace materialization remains a separate operation.
+        """
+        backend = self._backend
+        if backend is None or not backend.has_layer(scope_name):
+            return
+        for path, state in files.items():
+            if state is None:
+                backend.delete_file(scope_name, path)
+                continue
+            content, mode = state
+            backend.write_file(scope_name, path, content, mode=mode)
+
     def materializers(self) -> Sequence[InternalMaterializer]:
         from vcs_core.materialization import _FilesystemMaterializer
 
@@ -637,69 +590,26 @@ class FilesystemSubstrate:
         """Legacy substrate-local push hook kept for the experimental SPI."""
         self.materialize_workspace(scope_id=scope_id)
 
+    @property
+    def _materialization_workspace(self) -> Path:
+        return self._workspace
+
+    @property
+    def _materialization_repository(self) -> pygit2.Repository:
+        return cast("pygit2.Repository", self._store._repo)
+
+    def _materialization_input(self) -> FrozenWorkspaceInput:
+        from vcs_core._workspace_materialization import plan_workspace_input
+
+        return plan_workspace_input(self._store, self._runtime.selected_workspace_tree())
+
     def materialize_workspace(self, scope_id: str | None = None) -> None:
-        """Apply pending filesystem state to the real workspace once.
-
-        For each pending file change, the substrate tree is preferred as the
-        byte source when the ground world's workspace head is tree-backed.
-        Scalar ``Store.read_workspace_file(GROUND_REF, ...)`` is the fallback
-        for digest-only revisions and for any read the substrate tree cannot
-        serve (e.g., no v2 ground world yet). Both surfaces are
-        byte-equivalent under Tranche 2's alternates configuration; the
-        substrate-first read makes the materializer's dependency on scalar
-        coord storage compensable rather than load-bearing.
-        """
+        """Apply an admitted workspace target; durable completion belongs to the coordinator."""
         if scope_id not in (None, "ground"):
-            msg = "Only the ground filesystem state can be materialized."
-            raise RuntimeError(msg)
-        self._preflight_physical_workspace_matches_materialized()
-        byte_source = self._runtime.ground_workspace_byte_source
-        ground_is_tree_backed = self._runtime.ground_workspace_is_tree_backed()
-        for change in self._store.diff().files:
-            path = change.path
-            destination = self._workspace_path(path)
-            if change.status == "deleted":
-                if destination.exists():
-                    destination.unlink()
-                    self._remove_empty_parent_dirs(destination.parent)
-                continue
+            raise RuntimeError("Only the ground filesystem state can be materialized.")
+        from vcs_core._workspace_materialization import apply_workspace
 
-            content: bytes | None
-            mode: int | None
-            v2_read = byte_source(path)
-            if v2_read is not None:
-                content, mode = v2_read
-            else:
-                if ground_is_tree_backed:
-                    # Tranche 1's validator enforces manifest/tree
-                    # correspondence at write time, so a tree-backed ground
-                    # world should contain every diff path in its embedded
-                    # ``workspace/`` tree. Reaching the scalar fallback under
-                    # those conditions signals drift worth investigating.
-                    # Strict mode (Phase E pre-removal gate) raises instead;
-                    # default mode logs and falls back, since scalar still has
-                    # the bytes under the alternates configuration.
-                    if _strict_tree_backed_materialization_enabled():
-                        raise InvalidRepositoryStateError(
-                            f"tree-backed ground world has no substrate-tree "
-                            f"entry for diff path {path!r}; "
-                            f"{STRICT_TREE_BACKED_MATERIALIZATION_ENV} is enabled"
-                        )
-                    _logger.warning(
-                        "filesystem materialization: tree-backed ground world "
-                        "has no substrate-tree entry for diff path %r; falling "
-                        "back to scalar GROUND_REF",
-                        path,
-                    )
-                _bump_scalar_fallback_invocations()
-                content = self._store.read_workspace_file(self._store.GROUND_REF, path)
-                mode = self._store.workspace_file_mode(self._store.GROUND_REF, path)
-            if content is None:
-                msg = f"Pending filesystem change {path!r} has no ground content."
-                raise RuntimeError(msg)
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_bytes(content)
-            destination.chmod(stat.S_IMODE(mode or 0o100644))
+        apply_workspace(self._workspace, self._materialization_input())
 
     def authority(self) -> SubstrateAuthority:
         if self._backend is not None:
@@ -760,14 +670,14 @@ class FilesystemSubstrate:
             PythonPatch(
                 target="os.remove",
                 after_translator=self._translate_remove,
-                path_candidates=self._single_path_candidates,
+                path_candidates=self._entry_path_candidates,
                 requires_scope=True,
                 mutation_intent="external_write",
             ),
             PythonPatch(
                 target="os.unlink",
                 after_translator=self._translate_remove,
-                path_candidates=self._single_path_candidates,
+                path_candidates=self._entry_path_candidates,
                 requires_scope=True,
                 mutation_intent="external_write",
             ),
@@ -788,14 +698,14 @@ class FilesystemSubstrate:
             PythonPatch(
                 target="os.rename",
                 wrap_handler=self._handle_rename,
-                path_candidates=self._source_dest_candidates,
+                path_candidates=self._rename_candidates,
                 requires_scope=True,
                 mutation_intent="external_write",
             ),
             PythonPatch(
                 target="os.replace",
                 wrap_handler=self._handle_rename,
-                path_candidates=self._source_dest_candidates,
+                path_candidates=self._rename_candidates,
                 requires_scope=True,
                 mutation_intent="external_write",
             ),
@@ -1006,40 +916,9 @@ class FilesystemSubstrate:
         return (destination.read_bytes(), posix_to_git_mode(destination.stat().st_mode))
 
     def _preflight_physical_workspace_matches_materialized(self) -> None:
-        from vcs_core._workspace_external import ExternalWorkspace
+        from vcs_core._workspace_materialization import classify_physical
 
-        external_workspace = ExternalWorkspace(self._workspace)
-        diff_paths = {change.path for change in self._store.diff().files}
-        if external_workspace.git_workspace is not None:
-            blockers = external_workspace.git_index_blockers()
-            if blockers:
-                sample = ", ".join(f"{blocker.path} ({blocker.reason})" for blocker in blockers[:5])
-                remainder = len(blockers) - min(len(blockers), 5)
-                suffix = f", and {remainder} more" if remainder > 0 else ""
-                msg = f"Refusing to materialize with {len(blockers)} dirty Git index path(s): {sample}{suffix}."
-                raise RuntimeError(msg)
-
-        for path in sorted(diff_paths):
-            expected_content = self._store.read_workspace_file(self._store.MAT_REF, path)
-            expected_mode = self._store.workspace_file_mode(self._store.MAT_REF, path)
-            desired_content = self._store.read_workspace_file(self._store.GROUND_REF, path)
-            desired_mode = self._store.workspace_file_mode(self._store.GROUND_REF, path)
-
-            exact = external_workspace.read_exact_physical(path)
-            if exact.is_unsupported:
-                msg = f"Refusing to materialize {path!r}: physical path is an unsupported {exact.kind}."
-                raise RuntimeError(msg)
-            physical = exact.file_tuple
-            if _physical_matches(physical, desired_content, desired_mode):
-                continue
-            if expected_content is None:
-                if physical is not None:
-                    msg = f"Refusing to materialize {path!r}: physical file exists but materialized baseline is absent."
-                    raise RuntimeError(msg)
-                continue
-            if not _physical_matches(physical, expected_content, expected_mode):
-                msg = f"Refusing to materialize {path!r}: physical file differs from materialized baseline."
-                raise RuntimeError(msg)
+        classify_physical(self._workspace, self._materialization_input())
 
     def _remove_empty_parent_dirs(self, path: Path) -> None:
         current = path
@@ -1363,6 +1242,16 @@ class FilesystemSubstrate:
         del args
         return (PatchPathCandidate(path, dir_fd=kwargs.get("dir_fd")),) if isinstance(path, (str, os.PathLike)) else ()
 
+    def _entry_path_candidates(
+        self, path: str | Path | object, *args: Any, **kwargs: Any
+    ) -> tuple[PatchPathCandidate, ...]:
+        del args
+        return (
+            (PatchPathCandidate(path, dir_fd=kwargs.get("dir_fd"), follow_symlinks=False),)
+            if isinstance(path, (str, os.PathLike))
+            else ()
+        )
+
     def _source_dest_candidates(
         self, src: object, dst: object, *args: Any, **kwargs: Any
     ) -> tuple[PatchPathCandidate, ...]:
@@ -1373,15 +1262,21 @@ class FilesystemSubstrate:
         ]
         return tuple(candidate for candidate in candidates if candidate is not None)
 
+    def _rename_candidates(
+        self, src: object, dst: object, *args: Any, **kwargs: Any
+    ) -> tuple[PatchPathCandidateLike, ...]:
+        del args
+        return (self._source_candidate(src, **kwargs), self._destination_candidate(dst, **kwargs))
+
     def _source_candidate(self, src: object, **kwargs: Any) -> PatchPathCandidateLike:
         if not isinstance(src, (str, os.PathLike)):
             return src
-        return PatchPathCandidate(src, dir_fd=kwargs.get("src_dir_fd"))
+        return PatchPathCandidate(src, dir_fd=kwargs.get("src_dir_fd"), follow_symlinks=False)
 
     def _destination_candidate(self, dst: object, **kwargs: Any) -> PatchPathCandidateLike:
         if not isinstance(dst, (str, os.PathLike)):
             return dst
-        return PatchPathCandidate(dst, dir_fd=kwargs.get("dst_dir_fd"))
+        return PatchPathCandidate(dst, dir_fd=kwargs.get("dst_dir_fd"), follow_symlinks=False)
 
     def _single_candidate(self, path: str | Path | object, **kwargs: Any) -> PatchPathCandidateLike:
         if not isinstance(path, (str, os.PathLike)):
@@ -1409,7 +1304,8 @@ class FilesystemSubstrate:
         **kwargs: Any,
     ) -> tuple[str, dict[str, Any]] | None:
         del args, _result
-        rel = self._rel(self._single_candidate(path, **kwargs))
+        candidates = self._entry_path_candidates(path, **kwargs)
+        rel = self._rel(candidates[0]) if candidates else None
         if rel is None:
             return None
         return ("delete", {"path": rel})
@@ -1584,6 +1480,11 @@ class FilesystemSubstrate:
     ) -> Any:
         source_candidate = self._source_candidate(src, **kwargs)
         destination_candidate = self._destination_candidate(dst, **kwargs)
+        source = self._resolve_path(source_candidate)
+        if source is not None and (
+            source.is_symlink() or (source.is_dir() and any(path.is_symlink() for path in source.rglob("*")))
+        ):
+            raise ValueError("managed rename cannot record symbolic links in the regular-file workspace model")
         before_src = self._snapshot_tree(source_candidate)
         result = original_fn(src, dst, *args, **kwargs)
         after_dst = self._snapshot_tree(destination_candidate)

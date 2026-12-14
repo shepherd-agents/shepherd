@@ -12,7 +12,8 @@ import json
 import os
 import sys
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import Any
 
 import pytest
 import vcs_core._vcscore_lifecycle as lifecycle
@@ -28,14 +29,12 @@ from vcs_core import (
 )
 from vcs_core._execution_capability import detect_containment_backend
 from vcs_core.runtime_substrate import TaskTraceSubstrateDriver
-from vcs_core.spi import DriverAuthorityRequiredError
 
+from shepherd_dialect.provider_runtime import ExecutionProviderResult
 from shepherd_dialect.run_driver import ShepherdRunDriver
 from shepherd_dialect.workspace_control import (
     RUN_LEDGER_BINDING,
     TASK_LEDGER_BINDING,
-    TASK_LEDGER_SCHEMA,
-    DeclaredTaskDependency,
     May,
     ReadOnly,
     RunOutput,
@@ -55,19 +54,42 @@ from shepherd_dialect.workspace_control import (
     run_workspace_output_world_oid,
 )
 from shepherd_dialect.workspace_control import workspace as workspace_module
-from shepherd_dialect.workspace_control._confined_task_executor import (
-    ConfinedRootTaskProvider,
-    ConfinedTaskExecutionError,
-)
-from shepherd_dialect.workspace_control.authority import _allow_path_prefix_grants
-from shepherd_dialect.workspace_control.drivers import mint_ledger_write_authority
 from shepherd_dialect.workspace_control.gitrepo_handles import same_git_binding_state
+from shepherd_dialect.workspace_control.preparation_attempts import PreparationAttemptError
+from shepherd_dialect.workspace_control.prepared_ingress import TaskRegistrationOutcomeError
+from shepherd_dialect.workspace_control.task_resolution import resolve_task_graph
 
-if TYPE_CHECKING:
-    from pathlib import Path
+pytestmark = [pytest.mark.prepared_native, pytest.mark.workspace_scenario]
 
 
-pytestmark = pytest.mark.workspace_scenario
+class _ControlledAuthorityCandidateProvider:
+    """Create a candidate at the execution seam for private authority evidence."""
+
+    provider_id = "controlled-authority-candidate"
+
+    def __init__(self, text_prefix: str, *, path: str = "candidate.txt") -> None:
+        self.text_prefix = text_prefix
+        self.path = path
+
+    def execute(
+        self,
+        task_body: object,
+        stack: object,
+        context: object,
+        args: object,
+        *,
+        execution: Any,
+        confinement: object,
+    ) -> ExecutionProviderResult:
+        del task_body, stack, context, confinement
+        assert isinstance(args, dict)
+        issue = args.get("issue", "parser")
+        assert isinstance(issue, str)
+        working_path = Path(str(execution.working_path))
+        candidate = working_path / self.path
+        candidate.parent.mkdir(parents=True, exist_ok=True)
+        candidate.write_text(f"{self.text_prefix}: {issue}\n", encoding="utf-8")
+        return ExecutionProviderResult(outcome={"status": "ok"})
 
 
 def _make_workspace(
@@ -121,6 +143,17 @@ def _assert_execution_enforcement(record: RunRecord, **expected: object) -> dict
     return enforcement
 
 
+def _registration_failure_detail(error: TaskRegistrationError) -> str:
+    """Read the reached preflight or worker refusal behind an operation reference."""
+    if not isinstance(error, TaskRegistrationOutcomeError):
+        return str(error)
+    cause = error.__cause__
+    if isinstance(cause, PreparationAttemptError):
+        result = cause.attempt.mechanism_result
+        return result.stderr.decode("utf-8", errors="replace") if result is not None else cause.attempt.diagnostic
+    return str(cause)
+
+
 def _write_task_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str) -> str:
     return _write_module(tmp_path, monkeypatch, "sample_tasks", body, "fix_bug")
 
@@ -166,7 +199,7 @@ def _start_fenced_run(
     old_value = os.environ.get("SHEPHERD_ENABLE_FENCED_RUN_START")
     os.environ["SHEPHERD_ENABLE_FENCED_RUN_START"] = "1"
     try:
-        kwargs.setdefault("placement", "advisory")
+        kwargs.setdefault("placement", "jail")
         return workspace.runs.start(task_ref, **kwargs)
     finally:
         if old_value is None:
@@ -232,38 +265,6 @@ def _seed_selected_workspace(
     return _assert_selected_git_repo_for_workspace(workspace)
 
 
-def test_task_register_publishes_versioned_selected_task_ledger(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    source = _write_task_module(
-        tmp_path,
-        monkeypatch,
-        """
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"fixed: {issue}\\n".encode())
-""",
-    )
-    workspace = _make_workspace(tmp_path / "ws")
-    try:
-        v1 = workspace.tasks.register(source, may_default="ReadOnly", metadata={"owner": "tests"})
-        v2 = workspace.tasks.register(source, may_default="ReadWrite")
-
-        assert v1.task_id == "sample_tasks.fix_bug"
-        assert v1.version == "v1"
-        assert v1.artifact_ref is not None
-        assert v1.artifact_digest == v1.artifact_ref.artifact_digest
-        assert v2.version == "v2"
-        assert v2.status == "active"
-        assert workspace.tasks.get("sample_tasks.fix_bug") == v2
-        assert [item.version for item in workspace.tasks.list()] == ["v1", "v2"]
-        assert [item.status for item in workspace.tasks.list()] == ["superseded", "active"]
-        payload = workspace.mg.read_selected_binding_revision(TASK_LEDGER_BINDING)
-        assert payload is not None
-        assert payload["schema"] == TASK_LEDGER_SCHEMA
-    finally:
-        workspace.close()
-
-
 def test_task_register_rejects_unsupported_may_default_before_ledger_update(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -272,8 +273,8 @@ def test_task_register_rejects_unsupported_may_default_before_ledger_update(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo):
-    return repo
+def fix_bug(repo: GitRepo) -> None:
+    pass
 """,
     )
     workspace = _make_workspace(tmp_path / "ws")
@@ -294,7 +295,7 @@ def test_artifact_backed_task_versions_do_not_execute_live_import_path(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
+def fix_bug(repo: GitRepo, issue: str) -> None:
     raise RuntimeError(f"artifact-v1: {issue}")
 """,
     )
@@ -305,51 +306,14 @@ def fix_bug(repo: GitRepo, issue: str):
             tmp_path,
             monkeypatch,
             """
-def fix_bug(repo: GitRepo, issue: str):
+def fix_bug(repo: GitRepo, issue: str) -> None:
     raise RuntimeError(f"live-v2: {issue}")
 """,
         )
-        workspace.tasks.register(source, may_default="ReadWrite")
+        workspace.tasks.update(v1.task_id, source, base_version=v1.version, may_default="ReadWrite")
 
         with pytest.raises(RunStartError, match="artifact-v1: parser"):
             _start_fenced_run(workspace, f"sample_tasks.fix_bug@{v1.version}", args={"issue": "parser"})
-    finally:
-        workspace.close()
-
-
-def test_sigterm_during_authority_run_is_caught_and_discards_not_orphans(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """End-to-end: a SIGTERM (`kill`/`docker stop`) mid-run on the real workspace-control run
-    path is routed through the clean-discard path by the ``@terminate_as_interrupt()`` decorator
-    on ``_execute_nucleus_runtime_run``, so the run leaves no orphaned operation to wedge the next.
-
-    The body first asserts a SIGTERM handler is actually installed on this path, so if the
-    decorator did not cover it the body fails loudly *instead of* the default SIGTERM disposition
-    killing the test runner.
-    """
-    source = _write_task_module(
-        tmp_path,
-        monkeypatch,
-        """
-import os
-import signal
-
-
-def fix_bug(repo: GitRepo, issue: str):
-    handler = signal.getsignal(signal.SIGTERM)
-    assert handler not in (signal.SIG_DFL, signal.SIG_IGN, None), "no SIGTERM handler on the run path"
-    os.kill(os.getpid(), signal.SIGTERM)  # `kill` / `docker stop`, mid-run
-    return "unreachable"
-""",
-    )
-    workspace = _make_workspace(tmp_path / "ws")
-    try:
-        workspace.tasks.register(source, may_default="ReadWrite")
-        with pytest.raises(KeyboardInterrupt):
-            workspace.runs._start_authority_workspace_run("sample_tasks.fix_bug", args={"issue": "parser"})
-        assert workspace.mg.list_orphaned_operations() == ()  # no wedge for the next run
     finally:
         workspace.close()
 
@@ -362,16 +326,19 @@ def test_private_authority_workspace_run_merges_allowed_candidate(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    repo.write("candidate.txt", f"fixed: {issue}\\n".encode())
-    return "body-completed"
+def fix_bug(repo: GitRepo, issue: str) -> str:
+    raise AssertionError("private authority evidence uses a controlled provider")
 """,
     )
     workspace = _make_workspace(tmp_path / "ws")
     try:
         workspace.tasks.register(source, may_default="ReadWrite")
 
-        record = workspace.runs._start_authority_workspace_run("sample_tasks.fix_bug", args={"issue": "parser"})
+        record = workspace.runs._start_authority_workspace_run(
+            "sample_tasks.fix_bug",
+            args={"issue": "parser"},
+            execution_provider=_ControlledAuthorityCandidateProvider("fixed"),
+        )
 
         assert record.status == "merged"
         assert record.provider == "shepherd.workspace_control.nucleus-authority.v0"
@@ -429,12 +396,8 @@ def test_private_authority_workspace_run_denies_bypassed_readonly_candidate(
         tmp_path,
         monkeypatch,
         """
-from pathlib import Path
-
-
-def fix_bug(repo: GitRepo, issue: str):
-    Path(repo.root, "candidate.txt").write_text(f"bypassed: {issue}\\n", encoding="utf-8")
-    return "body-completed"
+def fix_bug(repo: GitRepo, issue: str) -> str:
+    raise AssertionError("private authority evidence uses a controlled provider")
 """,
     )
     workspace = _make_workspace(tmp_path / "ws")
@@ -442,7 +405,11 @@ def fix_bug(repo: GitRepo, issue: str):
         workspace.tasks.register(source, may_default="ReadOnly")
 
         with pytest.raises(RunStartError, match="authority denied"):
-            workspace.runs._start_authority_workspace_run("sample_tasks.fix_bug", args={"issue": "parser"})
+            workspace.runs._start_authority_workspace_run(
+                "sample_tasks.fix_bug",
+                args={"issue": "parser"},
+                execution_provider=_ControlledAuthorityCandidateProvider("bypassed"),
+            )
 
         record = workspace.runs.show("@latest")
         assert record is not None
@@ -487,9 +454,8 @@ def test_private_authority_workspace_run_recovers_settlement_failure_before_term
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    repo.write("candidate.txt", f"fixed after recovery: {issue}\\n".encode())
-    return "body-completed"
+def fix_bug(repo: GitRepo, issue: str) -> str:
+    raise AssertionError("private authority evidence uses a controlled provider")
 """,
     )
     original_record_settlement = lifecycle._record_authority_final_settlement
@@ -507,7 +473,11 @@ def fix_bug(repo: GitRepo, issue: str):
     try:
         workspace.tasks.register(source, may_default="ReadWrite")
 
-        record = workspace.runs._start_authority_workspace_run("sample_tasks.fix_bug", args={"issue": "parser"})
+        record = workspace.runs._start_authority_workspace_run(
+            "sample_tasks.fix_bug",
+            args={"issue": "parser"},
+            execution_provider=_ControlledAuthorityCandidateProvider("fixed after recovery"),
+        )
 
         assert record.status == "merged"
         assert record.error is None
@@ -547,9 +517,8 @@ def test_private_authority_workspace_run_recovers_pre_adoption_failure_from_fina
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    repo.write("candidate.txt", f"fixed after pre-adoption recovery: {issue}\\n".encode())
-    return "body-completed"
+def fix_bug(repo: GitRepo, issue: str) -> str:
+    raise AssertionError("private authority evidence uses a controlled provider")
 """,
     )
     original_begin = lifecycle._begin_lifecycle_run
@@ -567,7 +536,11 @@ def fix_bug(repo: GitRepo, issue: str):
     try:
         workspace.tasks.register(source, may_default="ReadWrite")
 
-        record = workspace.runs._start_authority_workspace_run("sample_tasks.fix_bug", args={"issue": "parser"})
+        record = workspace.runs._start_authority_workspace_run(
+            "sample_tasks.fix_bug",
+            args={"issue": "parser"},
+            execution_provider=_ControlledAuthorityCandidateProvider("fixed after pre-adoption recovery"),
+        )
 
         assert record.status == "merged"
         assert record.error is None
@@ -595,70 +568,6 @@ def fix_bug(repo: GitRepo, issue: str):
         workspace.close()
 
 
-def test_parent_task_can_register_before_child_then_activate_and_call_child(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    parent_source = _write_module(
-        tmp_path,
-        monkeypatch,
-        "parent_tasks",
-        """
-from shepherd_dialect.workspace_control import current_task_context
-
-
-def fix_bug(repo: GitRepo, issue: str):
-    child_result = current_task_context().call_task("repair", issue=issue)
-    return repo.write("candidate.txt", child_result.encode())
-""",
-        "fix_bug",
-    )
-    workspace = _make_workspace(tmp_path / "ws")
-    try:
-        parent = workspace.tasks.register(
-            parent_source,
-            may_default="ReadWrite",
-            declared_dependencies={"repair": {"task_id": "child_tasks.repair", "selector": "active"}},
-        )
-
-        assert parent.status == "draft"
-        with pytest.raises(RunStartError, match="is draft"):
-            _start_fenced_run(workspace, f"parent_tasks.fix_bug@{parent.version}", args={"issue": "parser"})
-
-        child_source = _write_module(
-            tmp_path,
-            monkeypatch,
-            "child_tasks",
-            """
-def repair(repo: GitRepo, issue: str):
-    return f"child-v1: {issue}\\n"
-""",
-            "repair",
-        )
-        child = workspace.tasks.register(child_source, may_default="ReadWrite")
-        activated_parent = workspace.tasks.activate(f"parent_tasks.fix_bug@{parent.version}")
-
-        assert child.status == "active"
-        assert activated_parent.status == "active"
-        record = _start_fenced_run(
-            workspace,
-            "parent_tasks.fix_bug",
-            args={"issue": "parser"},
-            placement="advisory",
-        )
-
-        assert record.resolved_task_graph is not None
-        assert record.resolved_task_graph.dependencies["repair"].task_id == "child_tasks.repair"
-        assert [resolution.reason for resolution in record.task_resolutions] == ["run_start", "declared_alias"]
-        assert record.task_resolutions[1].declared_alias == "repair"
-        assert record.task_resolutions[1].task_lock.task_id == "child_tasks.repair"
-        output_refs = workspace.runs.outputs(run_ref=record.run_ref)
-        assert output_refs[0].identity.output_name == "workspace"
-        assert output_refs[0].state == "unconsumed"
-    finally:
-        workspace.close()
-
-
 def test_nested_declared_task_aliases_resolve_in_child_namespace(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -668,7 +577,7 @@ def test_nested_declared_task_aliases_resolve_in_child_namespace(
         monkeypatch,
         "grand_tasks",
         """
-def finish(repo: GitRepo):
+def finish(repo: GitRepo) -> str:
     return "grand-ok\\n"
 """,
         "finish",
@@ -678,11 +587,8 @@ def finish(repo: GitRepo):
         monkeypatch,
         "nested_child_tasks",
         """
-from shepherd_dialect.workspace_control import current_task_context
-
-
-def repair(repo: GitRepo):
-    return current_task_context().call_task("finish")
+def repair(repo: GitRepo) -> str:
+    return "child"
 """,
         "repair",
     )
@@ -691,12 +597,8 @@ def repair(repo: GitRepo):
         monkeypatch,
         "nested_parent_tasks",
         """
-from shepherd_dialect.workspace_control import current_task_context
-
-
-def fix_bug(repo: GitRepo):
-    result = current_task_context().call_task("repair")
-    return repo.write("candidate.txt", result.encode())
+def fix_bug(repo: GitRepo) -> str:
+    return "parent"
 """,
         "fix_bug",
     )
@@ -708,403 +610,16 @@ def fix_bug(repo: GitRepo):
             may_default="ReadWrite",
             declared_dependencies={"finish": {"task_id": "grand_tasks.finish", "selector": "active"}},
         )
-        workspace.tasks.register(
+        parent = workspace.tasks.register(
             parent_source,
             may_default="ReadWrite",
             declared_dependencies={"repair": {"task_id": "nested_child_tasks.repair", "selector": "active"}},
         )
 
-        record = _start_fenced_run(workspace, "nested_parent_tasks.fix_bug", placement="advisory")
-
-        assert record.status == "retained"
-        assert [resolution.declared_alias for resolution in record.task_resolutions] == [None, "repair", "finish"]
-        assert [resolution.task_lock.task_id for resolution in record.task_resolutions] == [
-            "nested_parent_tasks.fix_bug",
-            "nested_child_tasks.repair",
-            "grand_tasks.finish",
-        ]
-        assert record.task_resolutions[2].requester_task_id == "nested_child_tasks.repair"
-    finally:
-        workspace.close()
-
-
-def test_task_context_can_dynamically_resolve_and_run_task(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    child_source = _write_module(
-        tmp_path,
-        monkeypatch,
-        "dynamic_child_tasks",
-        """
-def repair(repo: GitRepo, issue: str):
-    return f"dynamic-child: {issue}\\n"
-""",
-        "repair",
-    )
-    parent_source = _write_module(
-        tmp_path,
-        monkeypatch,
-        "dynamic_parent_tasks",
-        """
-from shepherd_dialect.workspace_control import current_task_context
-
-
-def fix_bug(repo: GitRepo, issue: str):
-    context = current_task_context()
-    resolution = context.resolve_task("dynamic_child_tasks.repair", reason="dynamic_lookup")
-    result = context.run_task(resolution, issue=issue)
-    return repo.write("candidate.txt", result.encode())
-""",
-        "fix_bug",
-    )
-    workspace = _make_workspace(tmp_path / "ws")
-    try:
-        workspace.tasks.register(child_source, may_default="ReadWrite")
-        workspace.tasks.register(parent_source, may_default="ReadWrite")
-
-        record = _start_fenced_run(
-            workspace,
-            "dynamic_parent_tasks.fix_bug",
-            args={"issue": "parser"},
-            placement="advisory",
-        )
-
-        assert record.status == "retained"
-        assert [resolution.reason for resolution in record.task_resolutions] == ["run_start", "dynamic_lookup"]
-        assert record.task_resolutions[1].requested_ref == "dynamic_child_tasks.repair"
-        assert record.task_resolutions[1].requester_task_id == "dynamic_parent_tasks.fix_bug"
-        assert record.task_resolutions[1].task_lock.task_id == "dynamic_child_tasks.repair"
-    finally:
-        workspace.close()
-
-
-def test_declared_task_handle_fails_closed_on_in_run_task_library_mutation(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    child_source = _write_module(
-        tmp_path,
-        monkeypatch,
-        "declared_child_tasks",
-        """
-def repair(repo: GitRepo, issue: str):
-    return f"child-v1: {issue}"
-""",
-        "repair",
-    )
-    parent_source = _write_module(
-        tmp_path,
-        monkeypatch,
-        "declared_parent_tasks",
-        """
-from shepherd_dialect.workspace_control import current_task_context
-
-
-def fix_bug(repo: GitRepo, issue: str):
-    ctx = current_task_context()
-    first = ctx.call_task("repair", issue=issue)
-    ctx.tasks.update_source(
-        task_id="declared_child_tasks.repair",
-        base_version="v1",
-        module="declared_child_generated_v2",
-        entrypoint="repair",
-        source_text='def repair(repo: GitRepo, issue: str):\\n return f"child-v2: {issue}"\\n',
-        may_default="ReadWrite",
-    )
-    second = ctx.call_task("repair", issue=issue)
-    return repo.write("candidate.txt", f"{first}|{second}\\n".encode())
-""",
-        "fix_bug",
-    )
-    workspace = _make_workspace(tmp_path / "ws")
-    try:
-        workspace.tasks.register(child_source, may_default="ReadWrite")
-        workspace.tasks.register(
-            parent_source,
-            may_default="ReadWrite",
-            declared_dependencies={"repair": {"task_id": "declared_child_tasks.repair", "selector": "active"}},
-        )
-
-        with pytest.raises(RunStartError, match="task-library mutation during a retained nucleus run"):
-            _start_fenced_run(
-                workspace,
-                "declared_parent_tasks.fix_bug",
-                args={"issue": "parser"},
-                placement="advisory",
-            )
-
-        record = workspace.runs.show("@latest")
-        assert record is not None
-        assert record.status == "failed"
-        assert [resolution.reason for resolution in record.task_resolutions] == ["run_start", "declared_alias"]
-        assert record.task_resolutions[1].task_lock.version == "v1"
-        assert record.task_resolutions[1].metadata["binding_policy"] == "once_per_run"
-        assert record.task_resolutions[1].metadata["alias_path"] == "repair"
-        assert workspace.tasks.get("declared_child_tasks.repair").version == "v1"
-    finally:
-        workspace.close()
-
-
-def test_live_task_handle_fails_closed_on_in_run_generated_versions(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    parent_source = _write_module(
-        tmp_path,
-        monkeypatch,
-        "live_parent_tasks",
-        """
-from shepherd_dialect.workspace_control import current_task_context
-
-
-def fix_bug(repo: GitRepo):
-    ctx = current_task_context()
-    handle = ctx.tasks.handle("generated_repair.repair", policy="live")
-    seen = []
-    for index in range(1, 5):
-        kwargs = dict(
-            task_id="generated_repair.repair",
-            module=f"generated_repair_v{index}",
-            entrypoint="repair",
-            source_text=f'def repair(repo: GitRepo):\\n return "v{index}"\\n',
-            may_default="ReadWrite",
-        )
-        if index == 1:
-            ctx.tasks.register_source(**kwargs)
-        else:
-            ctx.tasks.update_source(base_version=f"v{index - 1}", **kwargs)
-        seen.append(handle())
-    return repo.write("candidate.txt", "|".join(seen).encode())
-""",
-        "fix_bug",
-    )
-    workspace = _make_workspace(tmp_path / "ws")
-    try:
-        workspace.tasks.register(parent_source, may_default="ReadWrite")
-
-        with pytest.raises(RunStartError, match="task-library mutation during a retained nucleus run"):
-            _start_fenced_run(workspace, "live_parent_tasks.fix_bug", placement="advisory")
-
-        record = workspace.runs.show("@latest")
-        assert record is not None
-        assert record.status == "failed"
-        assert workspace.tasks.get("generated_repair.repair") is None
-    finally:
-        workspace.close()
-
-
-def test_pinned_task_handle_fails_closed_on_in_run_task_library_mutation(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    child_source = _write_module(
-        tmp_path,
-        monkeypatch,
-        "pinned_child_tasks",
-        """
-def repair(repo: GitRepo, issue: str):
-    return f"pinned-v1: {issue}"
-""",
-        "repair",
-    )
-    parent_source = _write_module(
-        tmp_path,
-        monkeypatch,
-        "pinned_parent_tasks",
-        """
-from shepherd_dialect.workspace_control import current_task_context
-
-
-def fix_bug(repo: GitRepo, issue: str):
-    ctx = current_task_context()
-    resolution = ctx.resolve_task("pinned_child_tasks.repair", reason="dynamic_lookup")
-    handle = ctx.tasks.pinned(resolution)
-    ctx.tasks.update_source(
-        task_id="pinned_child_tasks.repair",
-        base_version="v1",
-        module="pinned_child_generated_v2",
-        entrypoint="repair",
-        source_text='def repair(repo: GitRepo, issue: str):\\n return f"pinned-v2: {issue}"\\n',
-        may_default="ReadWrite",
-    )
-    result = handle(issue=issue)
-    return repo.write("candidate.txt", f"{result}\\n".encode())
-""",
-        "fix_bug",
-    )
-    workspace = _make_workspace(tmp_path / "ws")
-    try:
-        workspace.tasks.register(child_source, may_default="ReadWrite")
-        workspace.tasks.register(parent_source, may_default="ReadWrite")
-
-        with pytest.raises(RunStartError, match="task-library mutation during a retained nucleus run"):
-            _start_fenced_run(
-                workspace,
-                "pinned_parent_tasks.fix_bug",
-                args={"issue": "parser"},
-                placement="advisory",
-            )
-
-        record = workspace.runs.show("@latest")
-        assert record is not None
-        assert record.status == "failed"
-        original_resolution = record.task_resolutions[1]
-        assert [resolution.reason for resolution in record.task_resolutions] == ["run_start", "dynamic_lookup"]
-        assert original_resolution.task_lock.version == "v1"
-        assert workspace.tasks.get("pinned_child_tasks.repair").version == "v1"
-    finally:
-        workspace.close()
-
-
-def test_in_run_register_source_fails_closed_without_executing_generated_top_level_code(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    marker = tmp_path / "generated-registration-marker.txt"
-    generated_source = (
-        "from pathlib import Path\n"
-        "from shepherd_runtime.nucleus import GitRepo\n"
-        f"Path({str(marker)!r}).write_text('registered', encoding='utf-8')\n"
-        "def repair(repo: GitRepo):\n"
-        " return 'executed'\n"
-    )
-    parent_source = _write_module(
-        tmp_path,
-        monkeypatch,
-        "generated_register_parent_tasks",
-        f"""
-from pathlib import Path
-from shepherd_dialect.workspace_control import current_task_context
-
-
-MARKER = {str(marker)!r}
-
-
-def fix_bug(repo: GitRepo):
-    ctx = current_task_context()
-    ctx.tasks.register_source(
-        task_id="generated_no_exec.repair",
-        module="generated_no_exec_v1",
-        entrypoint="repair",
-        source_text={generated_source!r},
-        may_default="ReadWrite",
-    )
-    existed_after_registration = Path(MARKER).exists()
-    if existed_after_registration:
-        raise RuntimeError("generated source executed during registration")
-    result = ctx.tasks.handle("generated_no_exec.repair", policy="live")()
-    existed_after_call = Path(MARKER).exists()
-    return repo.write(
-        "candidate.txt",
-        f"after_registration={{existed_after_registration}};after_call={{existed_after_call}};result={{result}}".encode(),
-    )
-""",
-        "fix_bug",
-    )
-    workspace = _make_workspace(tmp_path / "ws")
-    try:
-        workspace.tasks.register(parent_source, may_default="ReadWrite")
-
-        with pytest.raises(RunStartError, match="task-library mutation during a retained nucleus run"):
-            _start_fenced_run(workspace, "generated_register_parent_tasks.fix_bug", placement="advisory")
-
-        record = workspace.runs.show("@latest")
-        assert record is not None
-        assert record.status == "failed"
-        assert not marker.exists()
-        assert workspace.tasks.get("generated_no_exec.repair") is None
-    finally:
-        workspace.close()
-
-
-def test_update_source_derives_from_active_base_and_rejects_stale_base(tmp_path: Path) -> None:
-    workspace = _make_workspace(tmp_path / "ws")
-    try:
-        v1 = workspace.tasks.register_source(
-            task_id="source_update.repair",
-            module="source_update_v1",
-            entrypoint="repair",
-            source_text='from shepherd_runtime.nucleus import GitRepo\n\ndef repair(repo: GitRepo):\n return "v1"\n',
-            may_default="ReadWrite",
-        )
-        v2 = workspace.tasks.update_source(
-            "source_update.repair",
-            base_version=v1.version,
-            module="source_update_v2",
-            entrypoint="repair",
-            source_text='from shepherd_runtime.nucleus import GitRepo\n\ndef repair(repo: GitRepo):\n return "v2"\n',
-            may_default="ReadWrite",
-        )
-
-        assert v2.version == "v2"
-        assert v2.base_version == "v1"
-        assert workspace.tasks.get("source_update.repair") == v2
-
-        with pytest.raises(TaskRegistrationError, match="stale base_version"):
-            workspace.tasks.update_source(
-                "source_update.repair",
-                base_version=v1.version,
-                module="source_update_v3",
-                entrypoint="repair",
-                source_text="from shepherd_runtime.nucleus import GitRepo\n\n"
-                'def repair(repo: GitRepo):\n return "v3"\n',
-                may_default="ReadWrite",
-            )
-    finally:
-        workspace.close()
-
-
-def test_lock_only_pinned_handle_records_exact_lock_without_task_ledger_head(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    child_source = _write_module(
-        tmp_path,
-        monkeypatch,
-        "lock_only_child_tasks",
-        """
-def repair(repo: GitRepo, issue: str):
-    return f"lock-only-v1: {issue}"
-""",
-        "repair",
-    )
-    parent_source = _write_module(
-        tmp_path,
-        monkeypatch,
-        "lock_only_parent_tasks",
-        """
-from shepherd_dialect.workspace_control import current_task_context
-
-
-def fix_bug(repo: GitRepo, issue: str):
-    ctx = current_task_context()
-    resolution = ctx.resolve_task("lock_only_child_tasks.repair", reason="dynamic_lookup")
-    handle = ctx.tasks.pinned(resolution.task_lock)
-    result = handle(issue=issue)
-    return repo.write("candidate.txt", f"{result}\\n".encode())
-""",
-        "fix_bug",
-    )
-    workspace = _make_workspace(tmp_path / "ws")
-    try:
-        workspace.tasks.register(child_source, may_default="ReadWrite")
-        workspace.tasks.register(parent_source, may_default="ReadWrite")
-
-        record = _start_fenced_run(
-            workspace,
-            "lock_only_parent_tasks.fix_bug",
-            args={"issue": "parser"},
-            placement="advisory",
-        )
-
-        pinned_resolution = record.task_resolutions[-1]
-        assert pinned_resolution.reason == "pinned"
-        assert pinned_resolution.task_ledger_head is None
-        assert pinned_resolution.metadata["binding_policy"] == "pinned"
-        assert pinned_resolution.metadata["resolution_kind"] == "exact_lock"
-        assert "source_resolution_id" not in pinned_resolution.metadata
-        assert pinned_resolution.task_lock.task_id == "lock_only_child_tasks.repair"
+        task_payload, _ = workspace_module._selected_task_ledger_payload_with_head(workspace.mg)
+        graph = resolve_task_graph(task_payload, parent)
+        assert graph.dependencies["repair"].task_id == "nested_child_tasks.repair"
+        assert graph.dependencies["repair.finish"].task_id == "grand_tasks.finish"
     finally:
         workspace.close()
 
@@ -1122,15 +637,17 @@ def test_single_file_task_registration_rejects_local_sibling_import(
 import helper
 
 
-def fix_bug(repo: GitRepo):
+def fix_bug(repo: GitRepo) -> str:
     return helper.VALUE
 """,
         "fix_bug",
     )
     workspace = _make_workspace(tmp_path / "ws")
     try:
-        with pytest.raises(TaskRegistrationError, match="explicit task bundle"):
+        with pytest.raises(TaskRegistrationError) as refusal:
             workspace.tasks.register(source, may_default="ReadWrite")
+        assert "ModuleNotFoundError: No module named 'helper'" in _registration_failure_detail(refusal.value)
+        assert workspace.tasks.list() == ()
     finally:
         workspace.close()
 
@@ -1149,7 +666,7 @@ import pkg_tasks.helper
 from shepherd_runtime.nucleus import GitRepo
 
 
-def fix_bug(repo: GitRepo):
+def fix_bug(repo: GitRepo) -> str:
     return pkg_tasks.helper.VALUE
 """,
         encoding="utf-8",
@@ -1159,54 +676,51 @@ def fix_bug(repo: GitRepo):
     monkeypatch.syspath_prepend(str(tmp_path))
     workspace = _make_workspace(tmp_path / "ws")
     try:
-        with pytest.raises(TaskRegistrationError, match="explicit task bundle"):
+        with pytest.raises(TaskRegistrationError) as refusal:
             workspace.tasks.register("pkg_tasks.task:fix_bug", may_default="ReadWrite")
+        assert "ModuleNotFoundError: No module named 'pkg_tasks.helper'" in _registration_failure_detail(refusal.value)
+        assert workspace.tasks.list() == ()
     finally:
         workspace.close()
 
 
-def test_dependency_preflight_rejects_task_index_cache_drift(tmp_path: Path) -> None:
+def test_dependency_revision_can_change_without_rewriting_artifact_identity(tmp_path: Path) -> None:
     workspace = _make_workspace(tmp_path / "ws")
     try:
+        parent_source = (
+            'from shepherd_runtime.nucleus import GitRepo\n\ndef run(repo: GitRepo) -> str:\n return "parent"\n'
+        )
         child = workspace.tasks.register_source(
             task_id="drift_child.repair",
             module="drift_child",
             entrypoint="repair",
-            source_text='from shepherd_runtime.nucleus import GitRepo\n\ndef repair(repo: GitRepo):\n return "child"\n',
+            source_text='from shepherd_runtime.nucleus import GitRepo\n\ndef repair(repo: GitRepo) -> str:\n return "child"\n',
             may_default="ReadWrite",
         )
         parent = workspace.tasks.register_source(
             task_id="drift_parent.run",
             module="drift_parent",
             entrypoint="run",
-            source_text='from shepherd_runtime.nucleus import GitRepo\n\ndef run(repo: GitRepo):\n return "parent"\n',
+            source_text=parent_source,
             may_default="ReadWrite",
         )
-        drifted_parent = replace(
-            parent,
-            declared_dependencies={
-                "repair": DeclaredTaskDependency(task_id=child.task_id, selector="active"),
-            },
-        )
-        selected = workspace.mg.read_selected_binding_revision_with_head(TASK_LEDGER_BINDING)
-        assert selected is not None
-        workspace.mg.exec(
-            TASK_LEDGER_BINDING,
-            "publish",
-            scope=workspace.mg.ground,
-            payload={
-                "schema": TASK_LEDGER_SCHEMA,
-                "tasks": {
-                    child.task_id: [child.to_json()],
-                    parent.task_id: [drifted_parent.to_json()],
-                },
-            },
-            expected_head=selected.head,
-            authority=mint_ledger_write_authority(),
+        revised_parent = workspace.tasks.update_source(
+            parent.task_id,
+            base_version=parent.version,
+            module="drift_parent",
+            entrypoint="run",
+            source_text=parent_source,
+            may_default="ReadWrite",
+            declared_dependencies={"repair": {"task_id": child.task_id, "selector": "active"}},
         )
 
-        with pytest.raises(RunStartError, match="dependency cache disagrees"):
-            _start_fenced_run(workspace, "drift_parent.run")
+        task_payload = workspace.mg.read_selected_binding_revision(TASK_LEDGER_BINDING)
+        assert task_payload is not None
+        graph = resolve_task_graph(task_payload, revised_parent)
+        assert graph.root.artifact_digest == parent.artifact_digest
+        assert graph.root.task_revision_digest == revised_parent.revision.digest
+        assert revised_parent.revision.digest != parent.revision.digest
+        assert graph.dependencies["repair"].task_id == child.task_id
     finally:
         workspace.close()
 
@@ -1218,63 +732,29 @@ def test_run_start_rejects_cyclic_task_dependency_graph(tmp_path: Path) -> None:
             task_id="cycle.a",
             module="cycle_a",
             entrypoint="run",
-            source_text="from shepherd_runtime.nucleus import GitRepo\n\ndef run(repo: GitRepo):\n return None\n",
+            source_text="from shepherd_runtime.nucleus import GitRepo\n\ndef run(repo: GitRepo) -> None:\n pass\n",
             may_default="ReadWrite",
-            declared_dependencies={"b": {"task_id": "cycle.b", "selector": "active"}},
         )
         task_b = workspace.tasks.register_source(
             task_id="cycle.b",
             module="cycle_b",
             entrypoint="run",
-            source_text="from shepherd_runtime.nucleus import GitRepo\n\ndef run(repo: GitRepo):\n return None\n",
+            source_text="from shepherd_runtime.nucleus import GitRepo\n\ndef run(repo: GitRepo) -> None:\n pass\n",
             may_default="ReadWrite",
             declared_dependencies={"a": {"task_id": "cycle.a", "selector": "active"}},
         )
-        selected = workspace.mg.read_selected_binding_revision_with_head(TASK_LEDGER_BINDING)
-        assert selected is not None
-        workspace.mg.exec(
-            TASK_LEDGER_BINDING,
-            "publish",
-            scope=workspace.mg.ground,
-            payload={
-                "schema": TASK_LEDGER_SCHEMA,
-                "tasks": {
-                    task_a.task_id: [replace(task_a, status="active").to_json()],
-                    task_b.task_id: [replace(task_b, status="active").to_json()],
-                },
-            },
-            expected_head=selected.head,
-            authority=mint_ledger_write_authority(),
+        workspace.tasks.update_source(
+            task_a.task_id,
+            base_version=task_a.version,
+            module="cycle_a",
+            entrypoint="run",
+            source_text="from shepherd_runtime.nucleus import GitRepo\n\ndef run(repo: GitRepo) -> None:\n pass\n",
+            may_default="ReadWrite",
+            declared_dependencies={"b": {"task_id": task_b.task_id, "selector": "active"}},
         )
 
         with pytest.raises(RunStartError, match="dependency cycle"):
             _start_fenced_run(workspace, "cycle.a")
-    finally:
-        workspace.close()
-
-
-def test_task_update_rejects_missing_or_stale_base_version(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    source = _write_task_module(
-        tmp_path,
-        monkeypatch,
-        """
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"fixed: {issue}\\n".encode())
-""",
-    )
-    workspace = _make_workspace(tmp_path / "ws")
-    try:
-        v1 = workspace.tasks.register(source, may_default="ReadOnly")
-
-        with pytest.raises(TaskRegistrationError, match="missing base_version"):
-            workspace.tasks.update("sample_tasks.fix_bug", source, base_version="v404")
-
-        v2 = workspace.tasks.update("sample_tasks.fix_bug", source, base_version=v1.version)
-        assert v2.version == "v2"
-        assert workspace.tasks.get("sample_tasks.fix_bug") == v2
-
-        with pytest.raises(TaskRegistrationError, match="stale base_version"):
-            workspace.tasks.update("sample_tasks.fix_bug", source, base_version=v1.version)
     finally:
         workspace.close()
 
@@ -1287,8 +767,8 @@ def test_task_update_validates_run_produced_source_identity(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"fixed: {issue}\\n".encode())
+def fix_bug(repo: GitRepo, issue: str) -> None:
+    repo.write("candidate.txt", f"fixed: {issue}\\n".encode())
 """,
     )
     workspace = _make_workspace(tmp_path / "ws")
@@ -1337,7 +817,7 @@ def fix_bug(repo: GitRepo, issue: str):
             base_version=v1.version,
             produced_by_run=record.run_ref,
             source_identity=valid_source_identity,
-            derived_from=(record.run_ref,),
+            derived_from=(f"{v1.task_id}@{v1.version}",),
         )
 
         assert v2.version == "v2"
@@ -1355,8 +835,8 @@ def test_task_update_rejects_run_without_published_workspace_output(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"fixed: {issue}\\n".encode())
+def fix_bug(repo: GitRepo, issue: str) -> None:
+    repo.write("candidate.txt", f"fixed: {issue}\\n".encode())
 """,
     )
     workspace = _make_workspace(tmp_path / "ws")
@@ -1368,7 +848,7 @@ def fix_bug(repo: GitRepo, issue: str):
             run_ref="run-merged-without-output",
             task_id="sample_tasks.improve_task",
             task_version="v1",
-            task_schema_digest="sha256:meta-task",
+            task_revision_digest="sha256:meta-task",
             args_digest="sha256:args",
             may_profile="ReadWrite",
             provider="test",
@@ -1385,7 +865,7 @@ def fix_bug(repo: GitRepo, issue: str):
             run_ref="run-retained-unpublished",
             task_id="sample_tasks.improve_task",
             task_version="v1",
-            task_schema_digest="sha256:meta-task",
+            task_revision_digest="sha256:meta-task",
             args_digest="sha256:args",
             may_profile="ReadWrite",
             provider="test",
@@ -1430,21 +910,6 @@ def fix_bug(repo: GitRepo, issue: str):
         workspace.close()
 
 
-def test_raw_ledger_publish_requires_workspace_control_authority(tmp_path: Path) -> None:
-    workspace = _make_workspace(tmp_path / "ws")
-    try:
-        with pytest.raises(DriverAuthorityRequiredError, match="orchestration authority"):
-            workspace.mg.exec(
-                TASK_LEDGER_BINDING,
-                "publish",
-                scope=workspace.mg.ground,
-                payload={"schema": TASK_LEDGER_SCHEMA, "tasks": {}},
-                authority={},
-            )
-    finally:
-        workspace.close()
-
-
 @pytest.mark.slow
 def test_workspace_control_cli_reopens_real_workspace_for_reads(
     tmp_path: Path,
@@ -1458,8 +923,8 @@ def test_workspace_control_cli_reopens_real_workspace_for_reads(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
+def fix_bug(repo: GitRepo, issue: str) -> None:
+    repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
 """,
     )
     root = tmp_path / "ws"
@@ -1491,7 +956,7 @@ def fix_bug(repo: GitRepo, issue: str):
     assert resolve_result.exit_code == 0, resolve_result.output
     resolved = json.loads(resolve_result.output)
     assert resolved["reason"] == "cli"
-    assert resolved["task_lock"]["task_id"] == "sample_tasks.fix_bug"
+    assert resolved["task_lock"]["node"]["task_id"] == "sample_tasks.fix_bug"
 
     run_result = runner.invoke(cli.main, ["run", "show", "@latest", "--json"])
     assert run_result.exit_code == 0, run_result.output
@@ -1573,8 +1038,8 @@ def test_workspace_control_cli_release_and_discard_settle_run_outputs_once(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
+def fix_bug(repo: GitRepo, issue: str) -> None:
+    repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
 """,
     )
     root = tmp_path / "ws"
@@ -1586,7 +1051,7 @@ def fix_bug(repo: GitRepo, issue: str):
             "sample_tasks.fix_bug",
             repo=workspace.git_repo(),
             args={"issue": command},
-            placement="advisory",
+            placement="jail",
         )
         run_ref = run.ref.id
         ledger_before = json.loads(json.dumps(workspace.mg.read_selected_binding_revision(RUN_LEDGER_BINDING)))
@@ -1638,8 +1103,8 @@ def test_workspace_control_cli_select_settles_output_and_advances_selected_bindi
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
+def fix_bug(repo: GitRepo, issue: str) -> None:
+    repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
 """,
     )
     root = tmp_path / "ws"
@@ -1647,7 +1112,7 @@ def fix_bug(repo: GitRepo, issue: str):
     try:
         workspace.tasks.register(source, may_default="ReadWrite")
         repo = _seed_selected_workspace(workspace)
-        run = workspace.run("sample_tasks.fix_bug", repo=repo, args={"issue": "selected"}, placement="advisory")
+        run = workspace.run("sample_tasks.fix_bug", repo=repo, args={"issue": "selected"}, placement="jail")
         run_ref = run.ref.id
         output_repo = _assert_readonly_git_repo_for_output(run.output())
         ledger_before = json.loads(json.dumps(workspace.mg.read_selected_binding_revision(RUN_LEDGER_BINDING)))
@@ -1694,8 +1159,8 @@ def test_workspace_control_cli_settlement_requires_exact_run_and_named_output(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
+def fix_bug(repo: GitRepo, issue: str) -> None:
+    repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
 """,
     )
     root = tmp_path / "ws"
@@ -1703,7 +1168,7 @@ def fix_bug(repo: GitRepo, issue: str):
     try:
         workspace.tasks.register(source, may_default="ReadWrite")
         repo = _seed_selected_workspace(workspace)
-        run = workspace.run("sample_tasks.fix_bug", repo=repo, args={"issue": "guard"}, placement="advisory")
+        run = workspace.run("sample_tasks.fix_bug", repo=repo, args={"issue": "guard"}, placement="jail")
         run_ref = run.ref.id
     finally:
         workspace.close()
@@ -1743,8 +1208,8 @@ def test_workspace_control_cli_parent_run_attachment_fails_closed(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
+def fix_bug(repo: GitRepo, issue: str) -> None:
+    repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
 """,
     )
     root = tmp_path / "ws"
@@ -1780,8 +1245,8 @@ def test_workspace_defaults_trace_store_to_documented_sqlite_path(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
+def fix_bug(repo: GitRepo, issue: str) -> None:
+    repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
 """,
     )
     root = tmp_path / "ws"
@@ -1809,8 +1274,8 @@ def test_workspace_reopen_resolves_outputs_from_persisted_default_sqlite(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
+def fix_bug(repo: GitRepo, issue: str) -> None:
+    repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
 """,
     )
     root = tmp_path / "ws"
@@ -1848,8 +1313,8 @@ def test_runs_outputs_fails_closed_when_trace_descriptor_unresolvable(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
+def fix_bug(repo: GitRepo, issue: str) -> None:
+    repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
 """,
     )
     root = tmp_path / "ws"
@@ -1883,8 +1348,8 @@ def test_runs_publish_retained_workspace_output_repairs_missing_trace_descriptor
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
+def fix_bug(repo: GitRepo, issue: str) -> None:
+    repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
 """,
     )
     root = tmp_path / "ws"
@@ -1933,35 +1398,22 @@ def test_workspace_select_run_output_consumes_once_and_reflects_state(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
+def fix_bug(repo: GitRepo, issue: str) -> None:
+    repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
 """,
     )
     workspace = _make_workspace(tmp_path / "ws")
     try:
         workspace.tasks.register(source, may_default="ReadWrite")
         repo = _seed_selected_workspace(workspace)
-        run = workspace.run("sample_tasks.fix_bug", repo=repo, args={"issue": "parser"}, placement="advisory")
+        run = workspace.run("sample_tasks.fix_bug", repo=repo, args={"issue": "parser"}, placement="jail")
         record = run.record
         assert record.authority_context is not None
         assert record.authority_context.task_default_may == "ReadWrite"
         assert record.authority_context.requested_may is None
         assert record.authority_context.effective_may == record.may_profile
-        _assert_execution_enforcement(
-            record,
-            mode="in_process",
-            requested_monitor=None,
-            established_monitor=None,
-            monitor_refusal=None,
-            profile="Permissive",
-            provider="in-process",
-        )
-        assert record.execution_evidence.execution_descriptor == {
-            "mode": "in_process",
-            "enforcement": "advisory",
-            "profile": "Permissive",
-            "provider": "in-process",
-        }
+        assert record.task_executions[0].executor_kind == "confined_process"
+        assert record.execution_evidence.resolved_placement == "jail"
         assert record.authority_context.grant_clamp["effective_digest"] == (
             record.authority_context.effective_grant_digest
         )
@@ -2061,7 +1513,7 @@ def test_public_workspace_run_explicit_readonly_uses_confined_process_for_raw_wr
         """
 from pathlib import Path
 
-def fix_bug(repo: GitRepo):
+def fix_bug(repo: GitRepo) -> str:
     Path("raw-write.txt").write_text("must be denied by the jail\\n", encoding="utf-8")
     return "unreachable"
 """,
@@ -2072,7 +1524,7 @@ def fix_bug(repo: GitRepo):
         selected_before = _seed_selected_workspace(workspace).basis
         repo = workspace.git_repo()
 
-        with pytest.raises(RunStartError, match=r"confined workspace task refused.*PermissionError"):
+        with pytest.raises(RunStartError, match=r"prepared task refused \(PermissionError\)"):
             workspace.run("sample_tasks.fix_bug", repo=repo, may="ReadOnly")
 
         record = workspace.runs.show("@latest")
@@ -2118,8 +1570,8 @@ def test_readonly_workspace_run_fails_before_producing_mutating_output(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo):
-    return repo.write("candidate.txt", b"readonly must not write\\n")
+def fix_bug(repo: GitRepo) -> None:
+    repo.write("candidate.txt", b"readonly must not write\\n")
 """,
     )
     workspace = _make_workspace(tmp_path / "ws")
@@ -2154,15 +1606,17 @@ def test_public_may_readonly_gitrepo_grant_narrows_workspace_run_repo(
 from shepherd_runtime.nucleus import GitRepo
 from shepherd_dialect.workspace_control import May, ReadOnly
 
-def fix_bug(repo: May[GitRepo, ReadOnly]):
-    return repo.write("candidate.txt", b"not allowed by parameter grant\\n")
+def fix_bug(repo: May[GitRepo, ReadOnly]) -> None:
+    repo.write("candidate.txt", b"not allowed by parameter grant\\n")
 """,
     )
     workspace = _make_workspace(tmp_path / "ws")
     try:
         task = workspace.tasks.register(source, may_default="ReadWrite")
-        (repo_param,) = [parameter for parameter in task.signature_schema["parameters"] if parameter["name"] == "repo"]
-        assert repo_param["gitrepo_grant"]["grant_ref"] == "signature:repo"
+        (repo_param,) = [
+            parameter for parameter in task.contract.to_json()["parameters"] if parameter["name"] == "repo"
+        ]
+        assert repo_param["grant"]["grant_ref"] == "signature:repo"
         repo = _seed_selected_workspace(workspace)
 
         message = "write is not permitted" if detect_containment_backend() is not None else "no jail-capable"
@@ -2198,15 +1652,17 @@ from __future__ import annotations
 from shepherd_runtime.nucleus import GitRepo
 from shepherd_dialect.workspace_control import May, ReadOnly
 
-def fix_bug(repo: May[GitRepo, ReadOnly]):
-    return repo.write("candidate.txt", b"not allowed by postponed parameter grant\\n")
+def fix_bug(repo: May[GitRepo, ReadOnly]) -> None:
+    repo.write("candidate.txt", b"not allowed by postponed parameter grant\\n")
 """,
     )
     workspace = _make_workspace(tmp_path / "ws")
     try:
         task = workspace.tasks.register(source, may_default="ReadWrite")
-        (repo_param,) = [parameter for parameter in task.signature_schema["parameters"] if parameter["name"] == "repo"]
-        assert repo_param["gitrepo_grant"]["grant_ref"] == "signature:repo"
+        (repo_param,) = [
+            parameter for parameter in task.contract.to_json()["parameters"] if parameter["name"] == "repo"
+        ]
+        assert repo_param["grant"]["grant_ref"] == "signature:repo"
         repo = _seed_selected_workspace(workspace)
 
         message = "write is not permitted" if detect_containment_backend() is not None else "no jail-capable"
@@ -2227,312 +1683,6 @@ def fix_bug(repo: May[GitRepo, ReadOnly]):
         workspace.close()
 
 
-@pytest.mark.parametrize(
-    ("future_import", "grant_expr", "message"),
-    [
-        ("", "UnknownGrant", "unsupported GitRepo May grant"),
-        ("from __future__ import annotations\n\n", "UnknownGrant", "unsupported GitRepo May grant"),
-        ("", "ReadOnly, ReadWrite", "exactly one GitRepo grant"),
-        ("from __future__ import annotations\n\n", "ReadOnly, ReadWrite", "exactly one GitRepo grant"),
-    ],
-)
-def test_callable_public_may_gitrepo_grant_rejects_unsupported_metadata(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    future_import: str,
-    grant_expr: str,
-    message: str,
-) -> None:
-    source = _write_task_module(
-        tmp_path,
-        monkeypatch,
-        f"""
-{future_import}from shepherd_runtime.nucleus import GitRepo
-from shepherd_dialect.workspace_control import May, ReadOnly, ReadWrite
-
-UnknownGrant = object()
-
-def fix_bug(repo: May[GitRepo, {grant_expr}]):
-    return None
-""",
-    )
-    workspace = _make_workspace(tmp_path / "ws")
-    try:
-        with pytest.raises(TaskRegistrationError, match=message):
-            workspace.tasks.register(source, may_default="ReadWrite")
-    finally:
-        workspace.close()
-
-
-def test_generated_source_public_may_gitrepo_grant_lowers_to_descriptor(tmp_path: Path) -> None:
-    workspace = _make_workspace(tmp_path / "ws")
-    try:
-        # Path-scoped grants are fenced out of the public seam; the adoption-boundary lane
-        # compiles them through the private escape (here, the generated-source / AST route).
-        with _allow_path_prefix_grants():
-            task = workspace.tasks.register_source(
-                task_id="generated.fix_bug",
-                module="generated_tasks",
-                entrypoint="fix_bug",
-                source_text='def fix_bug(repo: May[GitRepo, GitRepoPath("src/app")]):\n'
-                ' return repo.write("src/app/main.py", b"generated\\n")\n',
-                may_default="ReadWrite",
-            )
-
-        (repo_param,) = [parameter for parameter in task.signature_schema["parameters"] if parameter["name"] == "repo"]
-        assert repo_param["gitrepo_grant"]["clauses"] == [
-            {
-                "binding_ref": "workspace",
-                "path_prefix": "src/app",
-                "mutates": True,
-            }
-        ]
-    finally:
-        workspace.close()
-
-
-def test_generated_source_path_gitrepo_grant_refused_at_ast_seam_by_default(tmp_path: Path) -> None:
-    # P-030 v0.2 fence: the generated-source (AST) route refuses a path-scoped grant unless the
-    # private escape is active. This is the second acceptance seam — a runtime-only fence would
-    # silently re-open the generated-source lane.
-    workspace = _make_workspace(tmp_path / "ws")
-    try:
-        with pytest.raises(TaskRegistrationError, match=r"not part of the P-030 v0\.2 claim"):
-            workspace.tasks.register_source(
-                task_id="generated.fix_bug",
-                module="generated_tasks",
-                entrypoint="fix_bug",
-                source_text='def fix_bug(repo: May[GitRepo, GitRepoPath("src/app")]):\n return None\n',
-                may_default="ReadWrite",
-            )
-    finally:
-        workspace.close()
-
-
-def test_generated_source_public_may_gitrepo_grant_rejects_unknown_grant(tmp_path: Path) -> None:
-    workspace = _make_workspace(tmp_path / "ws")
-    try:
-        with pytest.raises(TaskRegistrationError, match="unsupported GitRepo May grant"):
-            workspace.tasks.register_source(
-                task_id="generated.fix_bug",
-                module="generated_tasks",
-                entrypoint="fix_bug",
-                source_text="def fix_bug(repo: May[GitRepo, UnknownGrant]):\n return None\n",
-                may_default="ReadWrite",
-            )
-    finally:
-        workspace.close()
-
-
-def test_public_may_path_gitrepo_grant_authorizes_retained_output_selection(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    source = _write_task_module(
-        tmp_path,
-        monkeypatch,
-        """
-from shepherd_runtime.nucleus import GitRepo
-from shepherd_dialect.workspace_control import May
-from shepherd_dialect.workspace_control.authority import GitRepoPath
-
-def fix_bug(repo: May[GitRepo, GitRepoPath("src/app")]):
-    return repo.write("src/app/main.py", b"allowed by grant\\n")
-""",
-    )
-    workspace = _make_workspace(tmp_path / "ws")
-    try:
-        with _allow_path_prefix_grants():
-            workspace.tasks.register(source, may_default="ReadWrite")
-        repo = _seed_selected_workspace(workspace)
-        run = workspace.run("sample_tasks.fix_bug", repo=repo, placement="advisory")
-        output = run.output()
-        launch_policy = run.record.launch_context.settlement_policy
-        assert launch_policy is not None
-        launch_authority_context = launch_policy["authority_context"]
-        assert isinstance(launch_authority_context, dict)
-        assert launch_authority_context["schema"] == "shepherd.workspace-control.authority-context.v1"
-        assert launch_authority_context["transaction_kind"] == "retained_output_selection"
-        assert launch_authority_context["shepherd"]["run_ref"] == run.run_ref
-
-        selection = workspace.select(output)
-
-        assert selection.authority_operation_id is not None
-        authority_history = workspace.mg.resolve_operation_history(
-            selection.authority_operation_id,
-            scope=workspace.mg.ground,
-        )
-        authority_decision = next(
-            effect
-            for effect in _authority_effects(authority_history)
-            if effect["type"] == "RetainedOutputAuthorityDecision"
-        )
-        authority_prepared = next(
-            effect
-            for effect in _authority_effects(authority_history)
-            if effect["type"] == "PreparedRetainedOutputSelection"
-        )
-        assert authority_prepared["authority_context"] == launch_authority_context
-        assert authority_decision["authority_context"] == launch_authority_context
-        assert authority_decision["reason_code"] == "gitrepo_grant_retained_output_selection_match"
-        assert authority_decision["matched_grant_ref"].startswith("workspace-effective:ReadWrite:")
-        assert authority_decision["monitor_basis"] == "carrier_check_at_commit"
-        assert authority_decision["permission_plan_digest"]
-        assert authority_decision["completeness"] == "complete"
-        assert selection.authority_settlement_operation_id is not None
-        settlement_history = workspace.mg.resolve_operation_history(
-            selection.authority_settlement_operation_id,
-            scope=workspace.mg.ground,
-        )
-        authority_settlement = next(
-            effect
-            for effect in _authority_effects(settlement_history)
-            if effect["type"] == "RetainedOutputAuthoritySettlement"
-        )
-        assert authority_settlement["authority_context"] == launch_authority_context
-        assert authority_settlement["permission_plan_digest"] == authority_decision["permission_plan_digest"]
-        assert authority_settlement["permission_plan_descriptor"] == authority_decision["permission_plan_descriptor"]
-        assert output.refresh().state == "selected"
-        output_repo = _assert_readonly_git_repo_for_output(output)
-        _assert_selected_git_repo_for_workspace(workspace, expected_head_basis=output_repo.basis)
-        assert output.read_file("src/app/main.py") == (b"allowed by grant\n", 0o100644)
-    finally:
-        workspace.close()
-
-
-def test_public_may_path_gitrepo_grant_denies_retained_output_selection_outside_grant(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    source = _write_task_module(
-        tmp_path,
-        monkeypatch,
-        """
-from shepherd_runtime.nucleus import GitRepo
-from shepherd_dialect.workspace_control import May
-from shepherd_dialect.workspace_control.authority import GitRepoPath
-
-def fix_bug(repo: May[GitRepo, GitRepoPath("src/app")]):
-    return repo.write("docs/forbidden.txt", b"outside grant\\n")
-""",
-    )
-    workspace = _make_workspace(tmp_path / "ws")
-    try:
-        with _allow_path_prefix_grants():
-            workspace.tasks.register(source, may_default="ReadWrite")
-        repo = _seed_selected_workspace(workspace)
-        run = workspace.run("sample_tasks.fix_bug", repo=repo, placement="advisory")
-        output = run.output()
-
-        with pytest.raises(
-            WorkspaceControlError,
-            match="gitrepo_grant_retained_output_selection_mutates_outside_effective_grant",
-        ):
-            workspace.select(output)
-
-        assert output.refresh().state == "unconsumed"
-        assert workspace.mg.store.read_workspace_file(workspace.mg.ground.ref, "docs/forbidden.txt") is None
-    finally:
-        workspace.close()
-
-
-def test_retained_output_select_uses_run_authority_across_task_update(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # An unconsumed retained output is a legitimate state, so updating the task
-    # definition while it is pending succeeds. Crucially, `select` still settles
-    # against the authority the RUN recorded (v1's narrow `GitRepoPath("src/app")`
-    # grant), not the task's current definition — so a run that wrote outside its
-    # recorded grant stays unselectable even after the task is widened to
-    # `ReadWrite`.
-    workspace = _make_workspace(tmp_path / "ws")
-    try:
-        with _allow_path_prefix_grants():
-            v1 = workspace.tasks.register_source(
-                task_id="generated.fix_bug",
-                module="generated_tasks",
-                entrypoint="fix_bug",
-                source_text="""
-from shepherd_runtime.nucleus import GitRepo
-from shepherd_dialect.workspace_control import May
-from shepherd_dialect.workspace_control.authority import GitRepoPath
-
-def fix_bug(repo: May[GitRepo, GitRepoPath("src/app")]):
-    return repo.write("docs/forbidden.txt", b"outside original grant\\n")
-""",
-                may_default="ReadWrite",
-            )
-        repo = _seed_selected_workspace(workspace)
-        run = workspace.run("generated.fix_bug", repo=repo, placement="advisory")
-        output = run.output()
-
-        # Retained-legitimate: the pending output does not block the task update.
-        workspace.tasks.update_source(
-            "generated.fix_bug",
-            base_version=v1.version,
-            module="generated_tasks",
-            entrypoint="fix_bug",
-            source_text="""
-from shepherd_runtime.nucleus import GitRepo
-from shepherd_dialect.workspace_control import May, ReadWrite
-
-def fix_bug(repo: May[GitRepo, ReadWrite]):
-    return repo.write("docs/forbidden.txt", b"allowed by updated grant\\n")
-""",
-            may_default="ReadWrite",
-        )
-        assert workspace.tasks.get("generated.fix_bug").version != v1.version
-
-        # Select still uses the RUN's recorded (narrow) authority, not the widened task.
-
-        with pytest.raises(
-            WorkspaceControlError,
-            match="gitrepo_grant_retained_output_selection_mutates_outside_effective_grant",
-        ):
-            workspace.select(output)
-
-        assert output.refresh().state == "unconsumed"
-        assert workspace.mg.store.read_workspace_file(workspace.mg.ground.ref, "docs/forbidden.txt") is None
-    finally:
-        workspace.close()
-
-
-def test_public_may_path_gitrepo_grant_denies_direct_authority_launch_outside_grant(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    source = _write_task_module(
-        tmp_path,
-        monkeypatch,
-        """
-from shepherd_runtime.nucleus import GitRepo
-from shepherd_dialect.workspace_control import May
-from shepherd_dialect.workspace_control.authority import GitRepoPath
-
-def fix_bug(repo: May[GitRepo, GitRepoPath("src/app")]):
-    return repo.write("docs/forbidden.txt", b"outside grant\\n")
-""",
-    )
-    workspace = _make_workspace(tmp_path / "ws")
-    try:
-        with _allow_path_prefix_grants():
-            workspace.tasks.register(source, may_default="ReadWrite")
-        _seed_selected_workspace(workspace)
-
-        with pytest.raises(RunStartError, match="filesystem_merge_mutates_outside_effective_match"):
-            workspace.runs._start_authority_workspace_run("sample_tasks.fix_bug")
-
-        record = workspace.runs.show("@latest")
-        assert record is not None
-        assert record.provider == "shepherd.workspace_control.nucleus-authority.v0"
-        assert record.status == "failed"
-        assert record.operation_refs.authority_operation
-        assert workspace.mg.store.read_workspace_file(workspace.mg.ground.ref, "docs/forbidden.txt") is None
-    finally:
-        workspace.close()
-
-
 def test_workspace_run_output_settlement_reflects_after_reopen(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2541,8 +1691,8 @@ def test_workspace_run_output_settlement_reflects_after_reopen(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
+def fix_bug(repo: GitRepo, issue: str) -> None:
+    repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
 """,
     )
     root = tmp_path / "ws"
@@ -2550,7 +1700,7 @@ def fix_bug(repo: GitRepo, issue: str):
     try:
         workspace.tasks.register(source, may_default="ReadWrite")
         repo = _seed_selected_workspace(workspace)
-        run = workspace.run("sample_tasks.fix_bug", repo=repo, args={"issue": "parser"}, placement="advisory")
+        run = workspace.run("sample_tasks.fix_bug", repo=repo, args={"issue": "parser"}, placement="jail")
         record = run.record
         output = run.output()
         git_repo = _assert_readonly_git_repo_for_output(output)
@@ -2580,8 +1730,8 @@ def test_workspace_run_output_git_repo_hydrates_after_reopen_unconsumed(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
+def fix_bug(repo: GitRepo, issue: str) -> None:
+    repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
 """,
     )
     root = tmp_path / "ws"
@@ -2621,8 +1771,8 @@ def test_workspace_run_output_git_repo_hydrates_after_reopen_receipt_only_settle
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
+def fix_bug(repo: GitRepo, issue: str) -> None:
+    repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
 """,
     )
     root = tmp_path / "ws"
@@ -2650,16 +1800,6 @@ def fix_bug(repo: GitRepo, issue: str):
         reopened.close()
 
 
-def test_workspace_git_repo_acquisition_fails_closed_without_selected_workspace_world(tmp_path: Path) -> None:
-    root = tmp_path / "ws"
-    workspace = _make_workspace(root)
-    try:
-        with pytest.raises(WorkspaceControlError, match="current workspace world"):
-            workspace.git_repo()
-    finally:
-        workspace.close()
-
-
 def test_workspace_git_repo_acquisition_hydrates_selected_workspace_basis_after_reopen(
     tmp_path: Path,
 ) -> None:
@@ -2685,15 +1825,15 @@ def test_workspace_git_repo_acquisition_reflects_selected_retained_output(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
+def fix_bug(repo: GitRepo, issue: str) -> None:
+    repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
 """,
     )
     workspace = _make_workspace(tmp_path / "ws")
     try:
         workspace.tasks.register(source, may_default="ReadWrite")
         repo = _seed_selected_workspace(workspace)
-        run = workspace.run("sample_tasks.fix_bug", repo=repo, args={"issue": "parser"}, placement="advisory")
+        run = workspace.run("sample_tasks.fix_bug", repo=repo, args={"issue": "parser"}, placement="jail")
         output = run.output()
         output_repo = _assert_readonly_git_repo_for_output(output)
 
@@ -2738,8 +1878,8 @@ def test_workspace_git_repo_acquisition_release_and_discard_do_not_create_select
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
+def fix_bug(repo: GitRepo, issue: str) -> None:
+    repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
 """,
     )
     root = tmp_path / "ws"
@@ -2770,8 +1910,8 @@ def test_workspace_run_facade_accepts_same_state_gitrepo_with_different_world_pr
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
+def fix_bug(repo: GitRepo, issue: str) -> None:
+    repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
 """,
     )
     workspace = _make_workspace(tmp_path / "ws")
@@ -2793,7 +1933,7 @@ def fix_bug(repo: GitRepo, issue: str):
             "sample_tasks.fix_bug",
             repo=copied_with_different_world,
             args={"issue": "parser"},
-            placement="advisory",
+            placement="jail",
         )
 
         assert run.output().read_file("candidate.txt") == (b"selected candidate: parser\n", 0o100644)
@@ -2865,8 +2005,8 @@ def test_workspace_git_repo_acquisition_release_and_discard_preserve_selected_bi
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
+def fix_bug(repo: GitRepo, issue: str) -> None:
+    repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
 """,
     )
     workspace = _make_workspace(tmp_path / "ws")
@@ -2878,7 +2018,7 @@ def fix_bug(repo: GitRepo, issue: str):
             "sample_tasks.fix_bug",
             repo=selected_before,
             args={"issue": "candidate"},
-            placement="advisory",
+            placement="jail",
         )
         candidate_output = candidate_run.output()
         settlement = getattr(workspace, method_name)(candidate_output)
@@ -2892,27 +2032,9 @@ def fix_bug(repo: GitRepo, issue: str):
             "sample_tasks.fix_bug",
             repo=selected_before,
             args={"issue": "followup"},
-            placement="advisory",
+            placement="jail",
         )
         assert followup_run.output().read_file("candidate.txt") == (b"selected candidate: followup\n", 0o100644)
-    finally:
-        workspace.close()
-
-
-def test_workspace_git_repo_acquisition_does_not_enable_run_start_execution_flags(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    workspace = _make_workspace(tmp_path / "ws")
-    try:
-        for name in ("SHEPHERD2_SKELETON", "VCS_CORE_NESTED_OPERATIONS"):
-            monkeypatch.delenv(name, raising=False)
-
-        with pytest.raises(WorkspaceControlError, match="current workspace world"):
-            workspace.git_repo()
-
-        for name in ("SHEPHERD2_SKELETON", "VCS_CORE_NESTED_OPERATIONS"):
-            assert os.environ.get(name) is None
     finally:
         workspace.close()
 
@@ -2926,8 +2048,8 @@ def test_workspace_run_facade_supports_select_reacquire_run_select_loop(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
+def fix_bug(repo: GitRepo, issue: str) -> None:
+    repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
 """,
     )
     workspace = _make_workspace(tmp_path / "ws")
@@ -2939,7 +2061,7 @@ def fix_bug(repo: GitRepo, issue: str):
         assert isinstance(workspace.ref, WorkspaceRef)
 
         repo1_copy = _copy_git_repo(repo1)
-        run1 = workspace.run(task_ref, repo=repo1_copy, args={"issue": "first"}, placement="advisory")
+        run1 = workspace.run(task_ref, repo=repo1_copy, args={"issue": "first"}, placement="jail")
         short_run_selector = run1.run_ref[:8]
         assert run1.ref == RunRef(id=run1.run_ref)
         assert workspace.runs.show(short_run_selector) == run1.record
@@ -2970,10 +2092,10 @@ def fix_bug(repo: GitRepo, issue: str):
         assert same_git_binding_state(repo2.basis, candidate1.basis)
         assert not same_git_binding_state(repo1.basis, repo2.basis)
         with pytest.raises(WorkspaceControlError, match="current selected workspace binding state"):
-            workspace.run(task_ref, repo=repo1, args={"issue": "stale"}, placement="advisory")
+            workspace.run(task_ref, repo=repo1, args={"issue": "stale"}, placement="jail")
 
         repo2_copy = _copy_git_repo(repo2)
-        run2 = workspace.run(task_ref, repo=repo2_copy, args={"issue": "second"}, placement="advisory")
+        run2 = workspace.run(task_ref, repo=repo2_copy, args={"issue": "second"}, placement="jail")
         output2 = run2.output()
         candidate2 = output2.as_readonly_git_repo()
 
@@ -3003,8 +2125,8 @@ def test_workspace_run_facade_uses_nucleus_retained_producer_without_bridge(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
+def fix_bug(repo: GitRepo, issue: str) -> None:
+    repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
 """,
     )
     workspace = _make_workspace(tmp_path / "ws")
@@ -3012,7 +2134,7 @@ def fix_bug(repo: GitRepo, issue: str):
         workspace.tasks.register(source, may_default="ReadWrite")
         repo = _seed_selected_workspace(workspace)
 
-        run = workspace.run("sample_tasks.fix_bug", repo=repo, args={"issue": "nucleus"}, placement="advisory")
+        run = workspace.run("sample_tasks.fix_bug", repo=repo, args={"issue": "nucleus"}, placement="jail")
         output = run.output()
 
         assert run.record.provider == "shepherd.workspace_control.nucleus.v0"
@@ -3048,7 +2170,7 @@ def test_workspace_run_facade_records_failed_root_execution(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
+def fix_bug(repo: GitRepo, issue: str) -> None:
     raise RuntimeError(f"cannot fix {issue}")
 """,
     )
@@ -3058,7 +2180,7 @@ def fix_bug(repo: GitRepo, issue: str):
         repo = _seed_selected_workspace(workspace)
 
         with pytest.raises(RunStartError, match="cannot fix parser"):
-            workspace.run("sample_tasks.fix_bug", repo=repo, args={"issue": "parser"}, placement="advisory")
+            workspace.run("sample_tasks.fix_bug", repo=repo, args={"issue": "parser"}, placement="jail")
 
         record = workspace.runs.show("@latest")
         assert record is not None
@@ -3074,12 +2196,12 @@ def fix_bug(repo: GitRepo, issue: str):
         execution = record.task_executions[0]
         assert execution.call_kind == "root_run"
         assert execution.status == "failed"
-        assert record.execution_evidence.requested_placement == "advisory"
-        assert record.execution_evidence.resolved_placement == "advisory"
-        assert record.enforcement == "advisory"
-        assert record.execution_evidence.enforcement_basis == "explicit_advisory"
-        assert execution.executor_kind == "in_process"
-        assert execution.executor_policy == "trusted_bridge"
+        assert record.execution_evidence.requested_placement == "jail"
+        assert record.execution_evidence.resolved_placement == "jail"
+        assert record.enforcement == "jail"
+        assert record.execution_evidence.enforcement_basis == "launch_confined_attempted"
+        assert execution.executor_kind == "confined_process"
+        assert execution.executor_policy == "artifact_subprocess_syscall_jail"
         assert execution.task_lock.task_id == "sample_tasks.fix_bug"
         assert execution.resolution_id == record.task_resolutions[0].resolution_id
         assert execution.error is not None
@@ -3099,8 +2221,8 @@ def test_workspace_run_facade_lowers_readonly_may_to_non_writable_repo(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo):
-    return repo.write("candidate.txt", b"not allowed\\n")
+def fix_bug(repo: GitRepo) -> None:
+    repo.write("candidate.txt", b"not allowed\\n")
 """,
     )
     workspace = _make_workspace(tmp_path / "ws")
@@ -3108,7 +2230,7 @@ def fix_bug(repo: GitRepo):
         workspace.tasks.register(source, may_default="ReadWrite")
         repo = _seed_selected_workspace(workspace)
 
-        message = "authority='readonly'" if detect_containment_backend() is not None else "no jail-capable"
+        message = "write is not permitted" if detect_containment_backend() is not None else "no jail-capable"
         with pytest.raises(RunStartError, match=message):
             workspace.run("sample_tasks.fix_bug", repo=repo, may="ReadOnly")
 
@@ -3127,8 +2249,8 @@ def test_workspace_run_task_default_readonly_uses_confined_process(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo):
-    return repo.write("candidate.txt", b"not allowed by task default\\n")
+def fix_bug(repo: GitRepo) -> None:
+    repo.write("candidate.txt", b"not allowed by task default\\n")
 """,
     )
     workspace = _make_workspace(tmp_path / "ws")
@@ -3170,8 +2292,8 @@ def test_workspace_run_signature_readonly_gitrepo_grant_uses_confined_process(
 from shepherd_runtime.nucleus import GitRepo
 from shepherd_dialect.workspace_control import May, ReadOnly
 
-def fix_bug(repo: May[GitRepo, ReadOnly]):
-    return repo.write("candidate.txt", b"not allowed by signature grant\\n")
+def fix_bug(repo: May[GitRepo, ReadOnly]) -> None:
+    repo.write("candidate.txt", b"not allowed by signature grant\\n")
 """,
     )
     workspace = _make_workspace(tmp_path / "ws")
@@ -3204,51 +2326,6 @@ def fix_bug(repo: May[GitRepo, ReadOnly]):
 
 
 @pytest.mark.workspace_native_jail
-def test_workspace_run_signature_readwrite_cannot_widen_task_default_readonly(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    source = _write_task_module(
-        tmp_path,
-        monkeypatch,
-        """
-from shepherd_runtime.nucleus import GitRepo
-from shepherd_dialect.workspace_control import May, ReadWrite
-
-def fix_bug(repo: May[GitRepo, ReadWrite]):
-    return repo.write("candidate.txt", b"not allowed by readonly task default\\n")
-""",
-    )
-    workspace = _make_workspace(tmp_path / "ws")
-    try:
-        workspace.tasks.register(source, may_default="ReadOnly")
-        repo = _seed_selected_workspace(workspace)
-
-        message = "write is not permitted" if detect_containment_backend() is not None else "no jail-capable"
-        with pytest.raises(RunStartError, match=message):
-            workspace.run("sample_tasks.fix_bug", repo=repo)
-
-        record = workspace.runs.show("@latest")
-        assert record is not None
-        assert record.status == "failed"
-        assert record.may_profile == "ReadOnly"
-        enforcement = _assert_execution_enforcement(
-            record,
-            mode="confined_process",
-            requested_monitor="syscall_jail",
-            profile="ReadOnly",
-            provider="workspace-control-confined-task",
-        )
-        assert enforcement["authority_basis"] == "effective_gitrepo_readonly"
-        assert record.task_executions
-        assert record.task_executions[0].executor_kind == "confined_process"
-        assert workspace.mg.store.read_workspace_file(workspace.mg.ground.ref, "candidate.txt") is None
-        assert workspace.runs.outputs() == ()
-    finally:
-        workspace.close()
-
-
-@pytest.mark.workspace_native_jail
 def test_workspace_run_signature_readwrite_cannot_widen_call_site_readonly(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3260,8 +2337,8 @@ def test_workspace_run_signature_readwrite_cannot_widen_call_site_readonly(
 from shepherd_runtime.nucleus import GitRepo
 from shepherd_dialect.workspace_control import May, ReadWrite
 
-def fix_bug(repo: May[GitRepo, ReadWrite]):
-    return repo.write("candidate.txt", b"not allowed by readonly call-site grant\\n")
+def fix_bug(repo: May[GitRepo, ReadWrite]) -> None:
+    repo.write("candidate.txt", b"not allowed by readonly call-site grant\\n")
 """,
     )
     workspace = _make_workspace(tmp_path / "ws")
@@ -3304,8 +2381,8 @@ def test_workspace_run_readonly_noop_succeeds_under_confined_process(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    return {"issue": issue, "repo": repo}
+def fix_bug(repo: GitRepo, issue: str) -> dict[str, str]:
+    return {"issue": issue}
 """,
     )
     workspace = _make_workspace(tmp_path / "ws")
@@ -3345,7 +2422,7 @@ def test_workspace_run_readonly_confined_process_records_no_jail_refusal(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo):
+def fix_bug(repo: GitRepo) -> str:
     return "unreachable"
 """,
     )
@@ -3380,89 +2457,6 @@ def fix_bug(repo: GitRepo):
         workspace.close()
 
 
-def test_confined_provider_rejects_non_relative_artifact_paths_before_launch() -> None:
-    class LaunchProbe:
-        def launch_confined(self, command: list[str], confinement: object) -> object:
-            del command, confinement
-            raise AssertionError("prelaunch artifact validation must run before launch_confined")
-
-    provider = ConfinedRootTaskProvider(
-        artifact_payload={
-            "entrypoint": {"module": "sample_tasks", "qualname": "fix_bug"},
-            "files": [
-                {
-                    "path": "../escape.py",
-                    "content_encoding": "utf-8",
-                    "content": "from shepherd_runtime.nucleus import GitRepo\n\n"
-                    "def fix_bug(repo: GitRepo):\n return None\n",
-                }
-            ],
-        },
-        kwargs={},
-        repo_authority="readonly",
-    )
-
-    with pytest.raises(ConfinedTaskExecutionError, match="relative POSIX") as exc_info:
-        provider.execute(None, None, None, {}, execution=LaunchProbe(), confinement=object())
-
-    assert exc_info.value.phase == "prelaunch_refused"
-    assert exc_info.value.monitor_established is False
-
-
-@pytest.mark.workspace_native_jail
-def test_workspace_run_readonly_confined_process_records_prelaunch_refusal(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    source = _write_task_module(
-        tmp_path,
-        monkeypatch,
-        """
-def fix_bug(repo: GitRepo):
-    return "unreachable"
-""",
-    )
-    workspace = _make_workspace(tmp_path / "ws")
-    try:
-        workspace.tasks.register(source, may_default="ReadWrite")
-        repo = _seed_selected_workspace(workspace)
-        original_read_task_artifact = workspace_module._read_task_artifact
-
-        def forged_task_artifact(mg: object, ref: object) -> dict[str, object]:
-            payload = dict(original_read_task_artifact(mg, ref))  # type: ignore[arg-type]
-            files = [dict(file) for file in payload["files"]]  # type: ignore[index]
-            files[0]["path"] = "../escape.py"
-            payload["files"] = files
-            return payload
-
-        monkeypatch.setattr(workspace_module, "_read_task_artifact", forged_task_artifact)
-
-        with pytest.raises(RunStartError, match="relative POSIX"):
-            workspace.run("sample_tasks.fix_bug", repo=repo, may="ReadOnly")
-
-        record = workspace.runs.show("@latest")
-        assert record is not None
-        assert record.status == "failed"
-        enforcement = _assert_execution_enforcement(
-            record,
-            mode="confined_process",
-            requested_monitor="syscall_jail",
-            established_monitor=None,
-            monitor_refusal=None,
-            body_refusal=None,
-            provider="workspace-control-confined-task",
-        )
-        prelaunch_refusal = enforcement["prelaunch_refusal"]
-        assert isinstance(prelaunch_refusal, dict)
-        assert prelaunch_refusal["type"] == "RuntimeError"
-        assert "relative POSIX" in prelaunch_refusal["message"]
-        assert record.task_executions
-        assert record.task_executions[0].executor_kind == "confined_process"
-        assert workspace.runs.outputs() == ()
-    finally:
-        workspace.close()
-
-
 def test_workspace_run_facade_rejects_unsupported_may_before_run_record(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3471,8 +2465,8 @@ def test_workspace_run_facade_rejects_unsupported_may_before_run_record(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo):
-    return repo
+def fix_bug(repo: GitRepo) -> None:
+    pass
 """,
     )
     workspace = _make_workspace(tmp_path / "ws")
@@ -3496,8 +2490,8 @@ def test_workspace_run_facade_rejects_widening_may_before_run_record(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo):
-    return repo
+def fix_bug(repo: GitRepo) -> None:
+    pass
 """,
     )
     workspace = _make_workspace(tmp_path / "ws")
@@ -3521,8 +2515,8 @@ def test_workspace_run_output_settlement_resolves_non_ground_parent_scope(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
+def fix_bug(repo: GitRepo, issue: str) -> None:
+    repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
 """,
     )
     workspace = _make_workspace(tmp_path / "ws")
@@ -3566,8 +2560,8 @@ def test_workspace_receipt_only_run_output_settlement_reflects_state(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
+def fix_bug(repo: GitRepo, issue: str) -> None:
+    repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
 """,
     )
     workspace = _make_workspace(tmp_path / "ws")
@@ -3603,8 +2597,8 @@ def test_workspace_run_output_settlement_fails_closed_for_forged_or_stale_output
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
+def fix_bug(repo: GitRepo, issue: str) -> None:
+    repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
 """,
     )
     workspace = _make_workspace(tmp_path / "ws")
@@ -3704,8 +2698,8 @@ def test_output_resolution_does_not_read_the_trace_carrier_behaviorally(
         tmp_path,
         monkeypatch,
         """
-def fix_bug(repo: GitRepo, issue: str):
-    return repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
+def fix_bug(repo: GitRepo, issue: str) -> None:
+    repo.write("candidate.txt", f"selected candidate: {issue}\\n".encode())
 """,
     )
     root = tmp_path / "ws"

@@ -4,8 +4,9 @@
 Tree-backed substrate revisions embed the workspace bytes as a Git tree at
 ``workspace/``. After Tranche 2 wired the capture/scan/adopt/overlay paths to
 produce tree-backed revisions, Tranche 3 has the filesystem substrate prefer
-that tree as the byte source for materialization, falling back to the scalar
-coord workspace for digest-only revisions or when no v2 ground world exists.
+that tree as the byte source. Materialization now resolves and validates the
+whole selected input before retaining a versioned original target. Missing
+selected objects refuse in every mode; only supported initial inputs use scalar.
 
 These tests cover:
 
@@ -231,180 +232,170 @@ def test_vcscore_byte_source_returns_none_for_digest_only_ground_world(tmp_path)
     assert mg._read_v2_workspace_file_for_materialization("anything") is None
 
 
-# --- end-to-end: substrate tree wins over scalar when both differ ---
+# --- materialization resolves the real selected input before retaining its target ---
 
 
-def test_filesystem_substrate_prefers_byte_source_over_scalar_ground(tmp_path) -> None:
-    """When ``ground_workspace_byte_source`` returns content for a path, the
-    filesystem substrate materializes that content - even if the scalar
-    workspace happens to hold different bytes for the same path. This is the
-    load-bearing assertion for Tranche 3: substrate tree is preferred.
-
-    The test substitutes the byte source on a built VcsCore via
-    ``dataclasses.replace`` and re-binds the filesystem substrate so the
-    assertion isolates the new code path without depending on a full v2
-    publication. The production wiring is exercised by the regression suite
-    around capture-shadow materialization.
-    """
-    from dataclasses import replace
-
-    from vcs_core._substrate_runtime import RuntimeBoundSubstrate
-
+def _selected_workspace(root: Path) -> VcsCore:
     from ..support.builders import make_marker_filesystem_vcscore
 
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    mg = make_marker_filesystem_vcscore(workspace, activate=True)
+    root.mkdir()
+    initial = make_marker_filesystem_vcscore(root, activate=True)
     try:
-        # Emit a scalar workspace change via the standard substrate API.
-        mg.exec("filesystem", "write", scope=mg.ground, path="shared.txt", content=b"from-scalar\n")
-        # Replace the byte source so it returns substrate content for shared.txt.
-        new_binding = replace(
-            mg._runtime,
-            ground_workspace_byte_source=lambda path: (b"from-substrate\n", 0o100644) if path == "shared.txt" else None,
-        )
-        mg._runtime = new_binding
-        for sub in mg.lifecycle_substrates:
-            if isinstance(sub, RuntimeBoundSubstrate):
-                sub.bind_runtime(new_binding)
+        initial.exec("filesystem", "write", scope=initial.ground, path="shared.txt", content=b"from-scalar\n")
+        initial.push()
+    finally:
+        initial.deactivate()
+    mg = make_marker_filesystem_vcscore(root, activate=True)
+    writer = mg.fork(mg.ground, "writer", hints={"isolated": True})
+    mg.exec("filesystem", "write", scope=writer, path="shared.txt", content=b"from-substrate\n")
+    mg.seal(writer)
+    mg.select_retained_output(writer.name, parent=mg.ground)
+    assert mg.store.read_workspace_file(mg.ground.ref, "shared.txt") == b"from-scalar\n"
+    return mg
 
+
+@pytest.mark.parametrize("strict", [None, "true"])
+def test_materialization_prefers_real_selected_tree_over_scalar_ground(tmp_path, monkeypatch, strict) -> None:
+    from vcs_core.substrates import STRICT_TREE_BACKED_MATERIALIZATION_ENV
+
+    if strict is None:
+        monkeypatch.delenv(STRICT_TREE_BACKED_MATERIALIZATION_ENV, raising=False)
+    else:
+        monkeypatch.setenv(STRICT_TREE_BACKED_MATERIALIZATION_ENV, strict)
+    root = tmp_path / "workspace"
+    mg = _selected_workspace(root)
+    selected_world = mg.world_oid(mg.ground)
+    try:
         mg.push()
-
-        materialized = (workspace / "shared.txt").read_bytes()
-        assert materialized == b"from-substrate\n", (
-            "filesystem substrate must prefer ground_workspace_byte_source over scalar GROUND_REF"
-        )
+        assert (root / "shared.txt").read_bytes() == b"from-substrate\n"
+        assert mg.world_oid(mg.ground) == selected_world
+        assert mg.store.read_workspace_file(mg.ground.ref, "shared.txt") == b"from-scalar\n"
+        assert mg.push().total_operations == 0
     finally:
         mg.deactivate()
 
 
-# --- diagnostic warning when tree-backed ground has a substrate-tree miss ---
-#
-# Tranche 1's manifest/tree correspondence validator should make this state
-# unreachable in production: a tree-backed revision must contain every present
-# manifest entry as a tree blob. The warning is observability, not enforcement.
-# It catches drift if a future code path produces an inconsistent tree-backed
-# manifest, without failing the materialization (scalar still has the bytes
-# under alternates).
+@pytest.mark.parametrize("strict", [None, "true"])
+@pytest.mark.parametrize("missing", ["blob", "workspace-tree", "metadata"])
+def test_missing_selected_objects_refuse_materialization_without_scalar_fallback(
+    tmp_path, monkeypatch, strict, missing
+) -> None:
+    from vcs_core import InvalidRepositoryStateError
+    from vcs_core.substrates import STRICT_TREE_BACKED_MATERIALIZATION_ENV
+    from vcs_core.testing import SUBSTRATE_REVISION_METADATA_PATH, read_checkpoint, read_materialization_run
+
+    from ..support.builders import make_marker_filesystem_vcscore
+
+    if strict is None:
+        monkeypatch.delenv(STRICT_TREE_BACKED_MATERIALIZATION_ENV, raising=False)
+    else:
+        monkeypatch.setenv(STRICT_TREE_BACKED_MATERIALIZATION_ENV, strict)
+    root = tmp_path / "workspace"
+    mg = _selected_workspace(root)
+    try:
+        source = mg._selected_workspace_tree()
+        assert source is not None
+        revision = source.repo[pygit2.Oid(hex=source.head)]
+        tree = source.repo[pygit2.Oid(hex=source.tree_oid)]
+        oid = {
+            "blob": str(tree["shared.txt"].id),
+            "workspace-tree": source.tree_oid,
+            "metadata": str(revision.tree[SUBSTRATE_REVISION_METADATA_PATH].id),
+        }[missing]
+        checkpoint = read_checkpoint(mg.store._repo)[0]
+        scalar_cursor = str(mg.store._repo.references[Store.MAT_REF].target)
+        selected_world = mg.world_oid(mg.ground)
+    finally:
+        mg.deactivate()
+    objects = list((root / ".vcscore").rglob(f"objects/{oid[:2]}/{oid[2:]}"))
+    assert objects, "remove actual selected objects, including copies reached through alternates"
+    for path in objects:
+        path.unlink()
+    # Reopen every ODB handle so cached objects cannot satisfy the refusal oracle.
+    fresh = make_marker_filesystem_vcscore(root, activate=False)
+    diagnostic = (
+        "tree-backed substrate revision references unknown tree"
+        if missing == "workspace-tree"
+        else "Cannot reconstruct selected workspace"
+    )
+    with pytest.raises(InvalidRepositoryStateError, match=diagnostic):
+        fresh.push()
+    assert (root / "shared.txt").read_bytes() == b"from-scalar\n"
+    assert read_checkpoint(fresh.store._repo)[0] == checkpoint
+    assert str(fresh.store._repo.references[Store.MAT_REF].target) == scalar_cursor
+    assert fresh.world_oid() == selected_world
+    assert read_materialization_run(fresh.store.repo_path) is None
 
 
 def _substitute_runtime(mg, **overrides) -> None:
-    """Replace VcsCore._runtime in-place and re-bind filesystem substrates.
-
-    Test-only helper for exercising materialization under different runtime
-    bindings without rebuilding the full VcsCore.
-    """
+    """Rebind the experimental runtime construction hooks for a bounded control."""
     from dataclasses import replace
 
     from vcs_core._substrate_runtime import RuntimeBoundSubstrate
 
-    new_binding = replace(mg._runtime, **overrides)
-    mg._runtime = new_binding
-    for sub in mg.lifecycle_substrates:
-        if isinstance(sub, RuntimeBoundSubstrate):
-            sub.bind_runtime(new_binding)
+    binding = replace(mg._runtime, **overrides)
+    mg._runtime = binding
+    for substrate in mg.lifecycle_substrates:
+        if isinstance(substrate, RuntimeBoundSubstrate):
+            substrate.bind_runtime(binding)
 
 
-def test_materialization_warns_on_tree_backed_substrate_miss(tmp_path, caplog, monkeypatch) -> None:
-    """Tree-backed ground + byte-source returns None for a diff path -> WARN.
-
-    Tranche 1's validator enforces manifest/tree correspondence at write time,
-    so reaching the scalar fallback under a tree-backed selection signals
-    drift. The warning is the only signal; the materialization still succeeds
-    via scalar (alternates make the bytes byte-equivalent on both surfaces).
-    """
-    import logging
-
+@pytest.mark.parametrize("strict", [None, "true"])
+def test_supported_initial_scalar_input_materializes(tmp_path, monkeypatch, strict) -> None:
     from vcs_core.substrates import STRICT_TREE_BACKED_MATERIALIZATION_ENV
 
     from ..support.builders import make_marker_filesystem_vcscore
 
-    # Pin default mode for this test: it specifically asserts the warning
-    # path. Strict mode promotes the warning into a raise (covered separately
-    # in ``test_strict_mode_raises_on_tree_backed_substrate_miss``).
-    monkeypatch.delenv(STRICT_TREE_BACKED_MATERIALIZATION_ENV, raising=False)
-
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    mg = make_marker_filesystem_vcscore(workspace, activate=True)
+    if strict is None:
+        monkeypatch.delenv(STRICT_TREE_BACKED_MATERIALIZATION_ENV, raising=False)
+    else:
+        monkeypatch.setenv(STRICT_TREE_BACKED_MATERIALIZATION_ENV, strict)
+    root = tmp_path / "workspace"
+    root.mkdir()
+    mg = make_marker_filesystem_vcscore(root, activate=True)
     try:
-        mg.exec("filesystem", "write", scope=mg.ground, path="missing.txt", content=b"scalar\n")
-        # Tree-backed ground, but the byte source returns None for this path -
-        # simulating a manifest/tree inconsistency the validator would normally
-        # have caught. The materializer falls back to scalar AND warns.
+        mg.exec("filesystem", "write", scope=mg.ground, path="initial.txt", content=b"initial\n")
+        # None is the explicit supported initial-input branch. It is never a
+        # response to corrupt selected state; that refusal is exercised above.
+        _substitute_runtime(mg, selected_workspace_tree=lambda: None)
+        mg.push()
+        assert (root / "initial.txt").read_bytes() == b"initial\n"
+        assert mg.push().total_operations == 0
+    finally:
+        mg.deactivate()
+
+
+def test_legacy_per_file_hooks_cannot_override_selected_authority(tmp_path) -> None:
+    root = tmp_path / "workspace"
+    mg = _selected_workspace(root)
+    try:
         _substitute_runtime(
             mg,
-            ground_workspace_byte_source=lambda _path: None,
-            ground_workspace_is_tree_backed=lambda: True,
+            ground_workspace_byte_source=lambda _path: (b"wrong-input", 0o100644),
+            ground_workspace_is_tree_backed=lambda: False,
         )
-        with caplog.at_level(logging.WARNING, logger="vcs_core.substrates"):
-            mg.push()
-
-        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-        assert any("no substrate-tree entry for diff path 'missing.txt'" in r.getMessage() for r in warnings), (
-            f"expected substrate-tree-miss warning for missing.txt, got: {[r.getMessage() for r in warnings]}"
-        )
-        # The materialization still succeeds via scalar fallback.
-        assert (workspace / "missing.txt").read_bytes() == b"scalar\n"
+        mg.push()
+        assert (root / "shared.txt").read_bytes() == b"from-substrate\n"
     finally:
         mg.deactivate()
 
 
-def test_materialization_does_not_warn_for_digest_only_ground(tmp_path, caplog) -> None:
-    """Digest-only ground (or pre-v2 install) -> no warning on scalar fallback.
+def test_selected_tree_does_not_enter_legacy_scalar_fallback(tmp_path) -> None:
+    from vcs_core.substrates import reset_scalar_fallback_invocations, scalar_fallback_invocations
 
-    Falling back to scalar is the expected, normal behavior for digest-only
-    revisions and pre-v2 installs. The warning would be noise here, which
-    would defeat the signal value for the real tree-backed-drift case.
-    """
-    import logging
-
-    from ..support.builders import make_marker_filesystem_vcscore
-
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    mg = make_marker_filesystem_vcscore(workspace, activate=True)
+    reset_scalar_fallback_invocations()
+    root = tmp_path / "workspace"
+    mg = _selected_workspace(root)
     try:
-        mg.exec("filesystem", "write", scope=mg.ground, path="normal.txt", content=b"scalar\n")
-        # Default runtime: no v2 byte source, ground reports not-tree-backed.
-        # This is the pre-v2-install state in a fresh VcsCore.
-        with caplog.at_level(logging.WARNING, logger="vcs_core.substrates"):
-            mg.push()
-
-        substrate_warnings = [
-            r
-            for r in caplog.records
-            if r.levelno == logging.WARNING and "substrate-tree entry for diff path" in r.getMessage()
-        ]
-        assert not substrate_warnings, (
-            f"digest-only/no-v2 fallback must not emit substrate-tree warnings, "
-            f"got: {[r.getMessage() for r in substrate_warnings]}"
-        )
-        assert (workspace / "normal.txt").read_bytes() == b"scalar\n"
+        mg.push()
+        assert (root / "shared.txt").read_bytes() == b"from-substrate\n"
+        assert scalar_fallback_invocations() == 0
     finally:
         mg.deactivate()
 
 
-def test_ground_workspace_is_tree_backed_returns_false_without_world_storage(tmp_path) -> None:
-    """Pre-v2 VcsCore: the tree-backed query returns False, matching the
-    byte-source's ``None`` return."""
-    repo_path = tmp_path / ".vcscore"
-    store = Store(str(repo_path))
-    store.create_root_commit()
-    mg = VcsCore(str(tmp_path), store=store)
-    assert mg._ground_workspace_is_tree_backed() is False
-    assert mg._read_v2_workspace_file_for_materialization("anything") is None
-
-
-# --- strict-mode gate (Phase E pre-removal) ---
-#
-# The strict-mode env var promotes the substrate-tree-miss warning into a
-# raise. CI runs under strict mode to catch drift before scalar removal.
-
-
-def test_strict_mode_helper_reads_env_var(monkeypatch) -> None:
-    """The strict-mode helper reads the env var and accepts only ``1``/``true``
-    (case-insensitive) as truthy."""
+def test_legacy_strict_mode_helper_reads_env_var(monkeypatch) -> None:
+    """Pin the remaining helper's parsing, independently of the selected-input gate."""
     from vcs_core.substrates import (
         STRICT_TREE_BACKED_MATERIALIZATION_ENV,
         _strict_tree_backed_materialization_enabled,
@@ -412,220 +403,17 @@ def test_strict_mode_helper_reads_env_var(monkeypatch) -> None:
 
     monkeypatch.delenv(STRICT_TREE_BACKED_MATERIALIZATION_ENV, raising=False)
     assert _strict_tree_backed_materialization_enabled() is False
-
-    for truthy in ("1", "true", "TRUE", "True", "  true  "):
-        monkeypatch.setenv(STRICT_TREE_BACKED_MATERIALIZATION_ENV, truthy)
-        assert _strict_tree_backed_materialization_enabled() is True, f"expected {truthy!r} to enable strict mode"
-
-    for falsey in ("0", "false", "no", "off", "", "yes", "anything"):
-        monkeypatch.setenv(STRICT_TREE_BACKED_MATERIALIZATION_ENV, falsey)
-        assert _strict_tree_backed_materialization_enabled() is False, (
-            f"expected {falsey!r} to leave strict mode disabled"
-        )
+    for value in ("1", "true", "TRUE", "True", "  true  "):
+        monkeypatch.setenv(STRICT_TREE_BACKED_MATERIALIZATION_ENV, value)
+        assert _strict_tree_backed_materialization_enabled() is True
+    for value in ("0", "false", "no", "off", "", "yes", "anything"):
+        monkeypatch.setenv(STRICT_TREE_BACKED_MATERIALIZATION_ENV, value)
+        assert _strict_tree_backed_materialization_enabled() is False
 
 
-def test_strict_mode_raises_on_tree_backed_substrate_miss(tmp_path, monkeypatch) -> None:
-    """With strict mode enabled, a tree-backed ground + byte-source miss raises
-    ``InvalidRepositoryStateError`` instead of falling back silently.
-
-    This is the Phase E pre-removal gate: CI runs under strict mode so any
-    drift that would have produced a warning becomes a hard failure.
-    """
-    from vcs_core import InvalidRepositoryStateError
-    from vcs_core.substrates import STRICT_TREE_BACKED_MATERIALIZATION_ENV
-
-    from ..support.builders import make_marker_filesystem_vcscore
-
-    monkeypatch.setenv(STRICT_TREE_BACKED_MATERIALIZATION_ENV, "true")
-
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    mg = make_marker_filesystem_vcscore(workspace, activate=True)
-    try:
-        mg.exec("filesystem", "write", scope=mg.ground, path="missing.txt", content=b"scalar\n")
-        _substitute_runtime(
-            mg,
-            ground_workspace_byte_source=lambda _path: None,
-            ground_workspace_is_tree_backed=lambda: True,
-        )
-        with pytest.raises(
-            InvalidRepositoryStateError,
-            match=r"tree-backed ground world has no substrate-tree entry "
-            r"for diff path 'missing.txt'",
-        ):
-            mg.push()
-    finally:
-        mg.deactivate()
-
-
-def test_strict_mode_silent_when_byte_source_serves(tmp_path, monkeypatch, caplog) -> None:
-    """With strict mode enabled and the byte source serving the path, the
-    materialization succeeds cleanly with no warning and no raise."""
-    import logging
-
-    from vcs_core.substrates import STRICT_TREE_BACKED_MATERIALIZATION_ENV
-
-    from ..support.builders import make_marker_filesystem_vcscore
-
-    monkeypatch.setenv(STRICT_TREE_BACKED_MATERIALIZATION_ENV, "1")
-
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    mg = make_marker_filesystem_vcscore(workspace, activate=True)
-    try:
-        mg.exec("filesystem", "write", scope=mg.ground, path="served.txt", content=b"from-substrate\n")
-        # Byte source serves the path; strict mode should not trigger.
-        _substitute_runtime(
-            mg,
-            ground_workspace_byte_source=lambda path: (b"from-substrate\n", 0o100644) if path == "served.txt" else None,
-            ground_workspace_is_tree_backed=lambda: True,
-        )
-        with caplog.at_level(logging.WARNING, logger="vcs_core.substrates"):
-            mg.push()
-        warnings = [
-            r
-            for r in caplog.records
-            if r.levelno == logging.WARNING and "substrate-tree entry for diff path" in r.getMessage()
-        ]
-        assert not warnings, f"strict mode + served byte source must not warn, got: {warnings}"
-        assert (workspace / "served.txt").read_bytes() == b"from-substrate\n"
-    finally:
-        mg.deactivate()
-
-
-def test_strict_mode_does_not_raise_for_digest_only_ground(tmp_path, monkeypatch) -> None:
-    """Strict mode only constrains tree-backed grounds. A digest-only or
-    pre-v2 ground falling back to scalar is the expected, normal behavior and
-    must not raise even under strict mode."""
-    from vcs_core.substrates import STRICT_TREE_BACKED_MATERIALIZATION_ENV
-
-    from ..support.builders import make_marker_filesystem_vcscore
-
-    monkeypatch.setenv(STRICT_TREE_BACKED_MATERIALIZATION_ENV, "true")
-
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    mg = make_marker_filesystem_vcscore(workspace, activate=True)
-    try:
-        mg.exec("filesystem", "write", scope=mg.ground, path="normal.txt", content=b"scalar\n")
-        # Default runtime: not tree-backed. Materialization must succeed cleanly.
-        mg.push()
-        assert (workspace / "normal.txt").read_bytes() == b"scalar\n"
-    finally:
-        mg.deactivate()
-
-
-# --- scalar-fallback counter (Phase E "fallback never fires" instrumentation) ---
-#
-# These tests cover the test-observable counter that the v2-sole-authority
-# acceptance gate (PLAN-authority-flip.md step 3) uses to assert the
-# materializer did not reach into scalar. The counter is incremented in the
-# same ``else`` branch that produces the warning / raise; strict mode
-# short-circuits before the bump.
-
-
-def test_scalar_fallback_counter_does_not_increment_when_byte_source_serves(tmp_path, monkeypatch) -> None:
-    """When the substrate byte source serves the path, the counter stays at 0."""
-    from vcs_core.substrates import (
-        STRICT_TREE_BACKED_MATERIALIZATION_ENV,
-        reset_scalar_fallback_invocations,
-        scalar_fallback_invocations,
-    )
-
-    from ..support.builders import make_marker_filesystem_vcscore
-
-    monkeypatch.delenv(STRICT_TREE_BACKED_MATERIALIZATION_ENV, raising=False)
-    reset_scalar_fallback_invocations()
-
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    mg = make_marker_filesystem_vcscore(workspace, activate=True)
-    try:
-        mg.exec("filesystem", "write", scope=mg.ground, path="served.txt", content=b"from-substrate\n")
-        _substitute_runtime(
-            mg,
-            ground_workspace_byte_source=lambda path: (b"from-substrate\n", 0o100644) if path == "served.txt" else None,
-            ground_workspace_is_tree_backed=lambda: True,
-        )
-        mg.push()
-        assert scalar_fallback_invocations() == 0, "byte source served every path; counter must stay at 0"
-    finally:
-        mg.deactivate()
-
-
-# Note on the missing "digest-only ground" counter test.
-#
-# A natural fourth case would be "digest-only/pre-v2 ground -> scalar fallback
-# fires -> counter increments." It is omitted because the standard test
-# fixture (``make_marker_filesystem_vcscore`` + ``activate=True``) already
-# wires the v2 byte source via ``VcsCore._read_v2_workspace_file_for_materialization``
-# and reports ``ground_workspace_is_tree_backed()`` as True from the start.
-# So even on a fresh fixture, byte_source serves the path and the counter
-# stays at 0 (which is the *desired* post-Phase-E behavior). Exercising a
-# genuine digest-only fallback through this builder would require substituting
-# the runtime back to the BuiltInRuntimeBinding default (byte_source returns
-# None unconditionally), at which point the case is structurally the same as
-# ``test_scalar_fallback_counter_increments_on_tree_backed_drift`` below.
-
-
-def test_scalar_fallback_counter_increments_on_tree_backed_drift(tmp_path, monkeypatch) -> None:
-    """Tree-backed ground + byte-source miss (non-strict) -> warning + scalar
-    fallback + counter increment. This is the silent-drift case the counter is
-    designed to catch when strict mode is off."""
-    from vcs_core.substrates import (
-        STRICT_TREE_BACKED_MATERIALIZATION_ENV,
-        reset_scalar_fallback_invocations,
-        scalar_fallback_invocations,
-    )
-
-    from ..support.builders import make_marker_filesystem_vcscore
-
-    monkeypatch.delenv(STRICT_TREE_BACKED_MATERIALIZATION_ENV, raising=False)
-    reset_scalar_fallback_invocations()
-
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    mg = make_marker_filesystem_vcscore(workspace, activate=True)
-    try:
-        mg.exec("filesystem", "write", scope=mg.ground, path="missing.txt", content=b"scalar\n")
-        _substitute_runtime(
-            mg,
-            ground_workspace_byte_source=lambda _path: None,
-            ground_workspace_is_tree_backed=lambda: True,
-        )
-        mg.push()
-        assert scalar_fallback_invocations() >= 1, "tree-backed drift fell back to scalar but counter did not increment"
-    finally:
-        mg.deactivate()
-
-
-def test_scalar_fallback_counter_does_not_increment_when_strict_mode_raises(tmp_path, monkeypatch) -> None:
-    """Strict mode raises before the bump call, so the counter stays at 0
-    even though the materializer reached the fallback branch."""
-    from vcs_core import InvalidRepositoryStateError
-    from vcs_core.substrates import (
-        STRICT_TREE_BACKED_MATERIALIZATION_ENV,
-        reset_scalar_fallback_invocations,
-        scalar_fallback_invocations,
-    )
-
-    from ..support.builders import make_marker_filesystem_vcscore
-
-    monkeypatch.setenv(STRICT_TREE_BACKED_MATERIALIZATION_ENV, "true")
-    reset_scalar_fallback_invocations()
-
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    mg = make_marker_filesystem_vcscore(workspace, activate=True)
-    try:
-        mg.exec("filesystem", "write", scope=mg.ground, path="missing.txt", content=b"scalar\n")
-        _substitute_runtime(
-            mg,
-            ground_workspace_byte_source=lambda _path: None,
-            ground_workspace_is_tree_backed=lambda: True,
-        )
-        with pytest.raises(InvalidRepositoryStateError):
-            mg.push()
-        assert scalar_fallback_invocations() == 0, "strict mode raised but the counter was bumped anyway"
-    finally:
-        mg.deactivate()
+def test_ground_workspace_is_tree_backed_returns_false_without_world_storage(tmp_path) -> None:
+    store = Store(str(tmp_path / ".vcscore"))
+    store.create_root_commit()
+    mg = VcsCore(str(tmp_path), store=store)
+    assert mg._ground_workspace_is_tree_backed() is False
+    assert mg._read_v2_workspace_file_for_materialization("anything") is None

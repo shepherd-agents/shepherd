@@ -31,7 +31,7 @@ __version__ = "0.3.0"
 # =============================================================================
 
 # Configuration helpers (used by shepherd-contexts and runtime)
-from shepherd_core._infer import Infer, _InferMarker
+from shepherd_core._infer import Infer, Input, InputMarker, _InferMarker
 
 # Schema utilities (canonical name: type_to_json_schema)
 from shepherd_core._shared.schema import type_to_json_schema
@@ -280,6 +280,8 @@ __all__ = [  # noqa: RUF022
     "FileRead",
     # Autoconfig
     "Infer",
+    "Input",
+    "InputMarker",
     "_InferMarker",
     "build_inference_model",
     "extract_infer_fields",

@@ -3,12 +3,16 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import subprocess
+import sys
 from dataclasses import replace
 
 import pygit2
 import pytest
 from vcs_core import EvidenceRef, InvalidRepositoryStateError, canonical_bytes, canonical_digest
-from vcs_core._substrate_store import SubstrateStore
+from vcs_core._substrate_store import SubstrateStore, _validate_plan_entries
 from vcs_core._transition_kernel_records import (
     EvidenceRecord,
     LogicalTransition,
@@ -34,6 +38,108 @@ def _identity(
     resource_id: str = "fs:repo-main",
 ) -> SubstrateStoreIdentity:
     return SubstrateStoreIdentity(store_id=store_id, kind=kind, resource_id=resource_id)
+
+
+def raw_revision_tree(tmp_path):
+    """Actual mixed Git namespace, including root files and repeated parent visits."""
+    repo = pygit2.init_repository(str(tmp_path / "raw.git"), bare=True)
+    files = {"root.bin": b"root", "a/one": b"one", "b/two": b"two", "a/three": b"three"}
+    changes = list(files.items())
+    changes.append(("row.json", b'{"value":1}'))
+    tree = repo[build_tree(repo, None, changes)]
+    raw_entries = tuple(
+        {
+            "path": path,
+            "encoding": "raw",
+            "payload_digest": "sha256:" + hashlib.sha256(raw).hexdigest(),
+            "size": len(raw),
+        }
+        for path, raw in files.items()
+    )
+    entries = (
+        *raw_entries,
+        {"path": "row.json", "payload_digest": canonical_digest({"value": 1})},
+        {"path": "absent", "state": "deleted"},
+    )
+    plan = PreparedRevisionPlan(
+        binding="test",
+        store_id="store",
+        transition_digest="sha256:" + "0" * 64,
+        base_heads=(),
+        expected_parent_heads=(),
+        content_digest="sha256:" + "0" * 64,
+        materialization_class="noop",
+        entries=entries,
+        entry_ordering="sequence",
+    )
+    return repo, tree, plan
+
+
+def test_raw_reads_are_scoped_to_each_tree_and_repository(tmp_path):
+    repo, tree, plan = raw_revision_tree(tmp_path)
+    _validate_plan_entries(repo, tree, plan, payload={})
+    changed = repo[build_tree(repo, tree.id, [("a/one", b"bad")])]
+    with pytest.raises(InvalidRepositoryStateError, match="digest"):
+        _validate_plan_entries(repo, changed, plan, payload={})
+    _validate_plan_entries(repo, tree, plan, payload={})
+    other, other_tree, other_plan = raw_revision_tree(tmp_path / "other")
+    _validate_plan_entries(other, other_tree, other_plan, payload={})
+
+
+@pytest.mark.parametrize("path", ["/root.bin", "a//one", "a/./one", "a/../root.bin"])
+def test_raw_parent_splitting_does_not_normalize_invalid_paths(tmp_path, path):
+    repo, tree, plan = raw_revision_tree(tmp_path)
+    entry = {**plan.entries[0], "path": path}
+    with pytest.raises(InvalidRepositoryStateError):
+        _validate_plan_entries(repo, tree, replace(plan, entries=(entry,)), payload={})
+
+
+@pytest.mark.parametrize("change", ["missing", "size", "bytes", "executable", "symlink", "tree", "parent_blob"])
+def test_raw_reads_refuse_changed_stored_objects(tmp_path, change):
+    repo, tree, plan = raw_revision_tree(tmp_path)
+    # Bypass producer validation to exercise actual malformed stored objects.
+    top = repo.TreeBuilder(tree)
+    parent = repo.TreeBuilder(repo[tree["a"].id])
+    if change == "parent_blob":
+        top.insert("a", repo.create_blob(b"one"), pygit2.GIT_FILEMODE_BLOB)
+    else:
+        if change == "missing":
+            parent.remove("one")
+        else:
+            mode = {
+                "executable": pygit2.GIT_FILEMODE_BLOB_EXECUTABLE,
+                "symlink": pygit2.GIT_FILEMODE_LINK,
+                "tree": pygit2.GIT_FILEMODE_TREE,
+            }.get(change, pygit2.GIT_FILEMODE_BLOB)
+            raw = {"size": b"longer", "bytes": b"bad"}.get(change, b"one")
+            oid = repo.TreeBuilder().write() if change == "tree" else repo.create_blob(raw)
+            parent.insert("one", oid, mode)
+        top.insert("a", parent.write(), pygit2.GIT_FILEMODE_TREE)
+    changed = repo[top.write()]
+    with pytest.raises((InvalidRepositoryStateError, TypeError, KeyError)):
+        _validate_plan_entries(repo, changed, plan, payload={})
+
+
+def test_raw_byte_corruption_refuses_in_a_fresh_reader(tmp_path):
+    repo, tree, plan = raw_revision_tree(tmp_path)
+    changed = build_tree(repo, tree.id, [("a/one", b"bad")])
+    record = tmp_path / "read.json"
+    record.write_text(
+        json.dumps({"repo": repo.path, "good": str(tree.id), "bad": str(changed), "plan": plan.to_json()})
+    )
+    code = """
+import json,sys,pygit2
+from vcs_core import InvalidRepositoryStateError
+from vcs_core._substrate_store import _validate_plan_entries
+from vcs_core._transition_kernel_records import PreparedRevisionPlan
+data=json.load(open(sys.argv[1])); repo=pygit2.Repository(data['repo'])
+plan=PreparedRevisionPlan.from_json(data['plan'])
+_validate_plan_entries(repo,repo[pygit2.Oid(hex=data['good'])],plan,payload={})
+try: _validate_plan_entries(repo,repo[pygit2.Oid(hex=data['bad'])],plan,payload={})
+except InvalidRepositoryStateError: print('refused')
+else: raise AssertionError('accepted changed bytes')
+"""
+    assert subprocess.check_output([sys.executable, "-c", code, str(record)], timeout=20).strip() == b"refused"
 
 
 def test_substrate_store_persists_identity_and_rejects_mismatch(tmp_path) -> None:
@@ -414,6 +520,35 @@ def test_keyed_json_tree_content_digest_names_resulting_state(tmp_path) -> None:
         "data/runs/by-ref/ru/run-0001.json",
         "data/runs/by-ref/ru/run-0002.json",
     }
+
+
+def test_keyed_content_preserves_empty_root_in_initial_and_deleted_revisions(tmp_path) -> None:
+    store = SubstrateStore.open_or_init(tmp_path / "empty.git", _identity())
+    manifest = {"schema": "empty-content"}
+    initial, _ = _create_keyed_revision(
+        store, operation_id="empty", manifest=manifest, content=KeyedJsonTreeDraft(manifest, None, ())
+    )
+    populated, _ = _create_keyed_revision(
+        store,
+        operation_id="populated",
+        manifest=manifest,
+        content=KeyedJsonTreeDraft(manifest, initial, (KeyedJsonPut("one", "one.json", {"value": 1}),)),
+        parents=(initial,),
+    )
+    deleted, _ = _create_keyed_revision(
+        store,
+        operation_id="deleted",
+        manifest=manifest,
+        content=KeyedJsonTreeDraft(manifest, populated, (), deletes=("one.json",)),
+        parents=(populated,),
+    )
+    for head in (initial, deleted):
+        assert store.read_revision_metadata(head).byte_authority == "structured-tree"
+        assert store.read_revision_payload(head) == manifest
+        root = store.repo[pygit2.Oid(hex=head)].tree["data"]
+        assert isinstance(store.repo[root.id], pygit2.Tree)
+        assert len(store.repo[root.id]) == 0
+    assert store.read_revision_metadata(initial).content_digest == store.read_revision_metadata(deleted).content_digest
 
 
 def test_keyed_json_tree_entry_reads_reject_torn_content_tree(tmp_path) -> None:
@@ -1238,3 +1373,15 @@ def _read_blob_bytes(store: SubstrateStore, tree: pygit2.Tree, path: str) -> byt
     if not isinstance(obj, pygit2.Blob):
         raise TypeError(f"{path!r} did not resolve to a blob")
     return bytes(obj.data)
+
+
+def test_keyed_json_put_refuses_a_non_object_payload_before_any_write() -> None:
+    """Under decision D7 the writing store never reads a put back, so the shape is refused up front."""
+    from vcs_core import InvalidRepositoryStateError
+
+    KeyedJsonPut("one", "one.json", {"value": 1})
+    for payload in ([1], "text", 1, None):
+        with pytest.raises(InvalidRepositoryStateError, match="JSON object"):
+            KeyedJsonPut("one", "one.json", payload)  # type: ignore[arg-type]
+    with pytest.raises(InvalidRepositoryStateError, match="string key and path"):
+        KeyedJsonPut(1, "one.json", {})  # type: ignore[arg-type]

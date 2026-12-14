@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 import pytest
 from pydantic import BaseModel
@@ -13,8 +13,11 @@ from shepherd_runtime.task.output import TaskRefReconstructionPolicy
 from shepherd_tests import MockProvider
 from shepherd_transform.source import extract_task_source, reconstruct_task_class
 
-if TYPE_CHECKING:
-    from pathlib import Path
+
+@pytest.fixture(autouse=True)
+def isolated_persistence_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+
 
 # --- Test Tasks ---
 

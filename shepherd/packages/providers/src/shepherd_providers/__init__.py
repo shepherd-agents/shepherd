@@ -67,7 +67,7 @@ def __dir__() -> list[str]:
 
 
 __all__ = [
-    # Providers (lazy-loaded)
+    # Provider classes resolve on demand.
     "ClaudeProvider",
     "OpenAIProvider",
     "OpenCodeProvider",

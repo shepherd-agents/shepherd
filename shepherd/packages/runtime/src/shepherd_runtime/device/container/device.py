@@ -697,7 +697,7 @@ class ContainerDevice:
             # Emit ContainerExecutionCompleted for parent tracking (Change 7)
             # This enables get_latest_sandbox_for_context() to find parent sandboxes
             # for overlay layering in subsequent container tasks.
-            # See: PLAN-workspace-patch-layering.md
+            # Historical layering rationale lives in PLAN-workspace-patch-layering.md.
             has_workspace_changes = False
             if fuse_mode:
                 has_workspace_changes = True
@@ -724,7 +724,7 @@ class ContainerDevice:
 
             return EffectBundle(
                 context_effects=context_effects,
-                lifecycle_effects=lifecycle_effects,  # type: ignore[arg-type]
+                lifecycle_effects=lifecycle_effects,
                 execution_metadata={
                     "sandbox_id": sandbox.sandbox_id,
                     "overlay_count": len(sandbox.overlays),

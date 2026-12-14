@@ -19,6 +19,9 @@ from vcs_core._materialization_run import (
 from vcs_core._mutation_admission import MutationAdmission
 from vcs_core._workspace_external_state import assert_workspace_admissible
 from vcs_core.materialization import (
+    InternalCompletionProvider,
+    InternalRunRestorationProvider,
+    InternalWorkspacePathProvider,
     MaterializationAssessment,
     MaterializationPlanningStore,
     apply_materialization,
@@ -159,8 +162,13 @@ class FileMaterializationState:
         write_dirty_flag(self.repo_path, session_id)
 
     def clear(self) -> None:
-        clear_materialization_run(self.repo_path)
+        run = self.read_run()
         clear_dirty_flag(self.repo_path)
+        if run is not None and any(unit_id.startswith("filesystem:workspace:") for unit_id in run.planned_unit_ids):
+            from vcs_core._workspace_materialization import release_run_retention
+
+            release_run_retention(self.repo_path, run.run_id)
+        clear_materialization_run(self.repo_path)
 
 
 @dataclass(frozen=True)
@@ -176,6 +184,8 @@ class MaterializationDependencies:
     patch_guard: Callable[[], AbstractContextManager[None]]
     ground: GroundScopeAccess
     is_external_workspace_path_admitted: Callable[[Path], bool] = field(default=lambda _path: False)
+    coordination_cursors: Callable[[], tuple[str, str] | None] = field(default=lambda: None)
+    advance_coordination_target: Callable[[str, str], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -222,22 +232,7 @@ class MaterializationCoordinator:
             materializers = self._build_materializers()
 
             run = self._create_run(planned)
-            run_dir = self._run_directory(run.run_id)
-            unit_state = prepare_run_artifacts(
-                planned,
-                materializers=materializers,
-                run_directory=run_dir,
-            )
-            if unit_state:
-                run = MaterializationRun(
-                    session_id=run.session_id,
-                    run_id=run.run_id,
-                    timestamp=run.timestamp,
-                    planned_unit_ids=run.planned_unit_ids,
-                    completed_unit_ids=run.completed_unit_ids,
-                    unit_state=unit_state,
-                )
-            self._write_run(run)
+            run = self._prepare_run(run, planned, materializers)
             self._write_dirty_flag()
 
             apply_materialization(
@@ -245,7 +240,7 @@ class MaterializationCoordinator:
                 materializers=materializers,
                 on_units_completed=self._mark_units_completed,
             )
-            self._deps.store.advance_materialized()
+            self._finalize_run(run, planned, materializers)
             self.clear_materialization_state()
         return planned.plan
 
@@ -259,20 +254,28 @@ class MaterializationCoordinator:
 
     def _assess_push(self, *, preflight_mode: PreflightMode) -> MaterializationAssessment:
         self._deps.admission.require_push_allowed()
-        assert_workspace_admissible(
-            self._deps.store,
-            self._deps.workspace,
-            action="materialize",
-            is_path_admitted=self._deps.is_external_workspace_path_admitted,
-        )
-
         with self._guard():
             materializers = self._build_materializers()
-            return assess_materialization(
+            assessment = assess_materialization(
                 self._deps.store,
                 materializers=materializers,
                 preflight_mode=preflight_mode,
             )
+            checked_paths = frozenset(
+                path
+                for materializer in materializers
+                if isinstance(materializer, InternalWorkspacePathProvider)
+                for path in materializer.admitted_workspace_paths()
+            )
+            assert_workspace_admissible(
+                self._deps.store,
+                self._deps.workspace,
+                action="materialize",
+                is_path_admitted=lambda path: (
+                    path in checked_paths or self._deps.is_external_workspace_path_admitted(path)
+                ),
+            )
+            return assessment
 
     def reset_to_materialized(self) -> int:
         self._deps.admission.require_reset_allowed()
@@ -284,6 +287,21 @@ class MaterializationCoordinator:
         if not state.required:
             return _recovery_report(recovery_mode, state)
 
+        if state.run.validity != "valid" or state.run.run is None:
+            raise InvalidRepositoryStateError(
+                "Cannot recover materialization without its original versioned run ledger; "
+                "preserve old or corrupt pre-1.0 artifacts for inspection."
+            )
+        run = state.run.run
+        if "filesystem:workspace" in run.planned_unit_ids:
+            raise InvalidRepositoryStateError("Unbound old-format filesystem materialization run cannot be recovered.")
+        if any(unit_id.startswith("filesystem:workspace:") for unit_id in run.planned_unit_ids):
+            if recovery_mode == "force":
+                raise InvalidRepositoryStateError(
+                    "Force cannot safely abandon an incomplete filesystem materialization run; original evidence is retained."
+                )
+            return self._recover_frozen_workspace(run, state, mode=recovery_mode)
+
         if recovery_mode == "verify":
             return self._recover_materialization_verify(state, mode=recovery_mode)
 
@@ -292,7 +310,7 @@ class MaterializationCoordinator:
         changed_refs: tuple[str, ...] = ()
         if state.dirty_present:
             if recovery_mode == "repair":
-                self._deps.store.advance_materialized()
+                self._advance_recorded_coordination(run)
                 advanced_materialized = True
                 changed_refs = ("refs/vcscore/materialized",)
             elif recovery_mode == "force":
@@ -369,7 +387,7 @@ class MaterializationCoordinator:
                 run_state=run.unit_state,
                 run_directory=self._run_directory(run.run_id),
             )
-            self._deps.store.advance_materialized()
+            self._advance_recorded_coordination(run)
             self.clear_materialization_state()
         finally:
             if temporary_ground:
@@ -385,11 +403,131 @@ class MaterializationCoordinator:
         return self._deps.materializer_source.build()
 
     def _create_run(self, planned: PlannedMaterialization) -> MaterializationRun:
+        cursors = self._deps.coordination_cursors()
         return MaterializationRun(
             session_id=self._deps.session_id,
             run_id=uuid.uuid4().hex[:12],
             timestamp=time.time(),
             planned_unit_ids=tuple(unit.unit_id for unit in planned.units),
+            scalar_baseline_oid=None if cursors is None else cursors[0],
+            scalar_target_oid=None if cursors is None else cursors[1],
+        )
+
+    def _prepare_run(
+        self, run: MaterializationRun, planned: PlannedMaterialization, materializers: Sequence[InternalMaterializer]
+    ) -> MaterializationRun:
+        from dataclasses import replace
+
+        run_dir = self._run_directory(run.run_id)
+        if run_dir.exists() or run_dir.is_symlink():
+            raise InvalidRepositoryStateError("New materialization run collides with existing recovery artifacts.")
+        if isinstance(self._deps.state, FileMaterializationState) and any(
+            unit.unit_id.startswith("filesystem:workspace:") for unit in planned.units
+        ):
+            from vcs_core._workspace_materialization import preflight_run_retention
+
+            # This check precedes the unpublished-artifact cleanup region: unknown
+            # refs from an earlier run are never owned by this preparation attempt.
+            preflight_run_retention(self._deps.state.repo_path, run_id=run.run_id)
+        try:
+            unit_state = prepare_run_artifacts(planned, materializers=materializers, run_directory=run_dir)
+            run = replace(run, unit_state=unit_state)
+            self._write_run(run)
+        except BaseException as exc:
+            # A write that published before reporting failure is an admitted recovery obligation.
+            # Only artifacts from this fresh, unpublished run may be retired here.
+            try:
+                if self._read_run() is None and isinstance(self._deps.state, FileMaterializationState):
+                    if any(unit.unit_id.startswith("filesystem:workspace:") for unit in planned.units):
+                        from vcs_core._workspace_materialization import release_run_retention
+
+                        release_run_retention(self._deps.state.repo_path, run.run_id)
+                    if run_dir.exists():
+                        import shutil
+
+                        shutil.rmtree(run_dir)
+            except BaseException as cleanup:  # noqa: BLE001 -- preserve the primary interrupt and cleanup diagnostic
+                exc.add_note(f"Unpublished materialization cleanup failed: {cleanup!r}")
+            raise
+        return run
+
+    def _finalize_run(
+        self, run: MaterializationRun, planned: PlannedMaterialization, materializers: Sequence[InternalMaterializer]
+    ) -> None:
+        for materializer in materializers:
+            if not isinstance(materializer, InternalCompletionProvider):
+                continue
+            units = tuple(unit for unit in planned.units if unit.materializer_key == materializer.materializer_key)
+            if units:
+                states = {unit.unit_id: run.unit_state[unit.unit_id] for unit in units}
+                for unit in units:
+                    if unit.unit_id.startswith("filesystem:workspace:") and (
+                        states[unit.unit_id].get("scalar_baseline_oid") != run.scalar_baseline_oid
+                        or states[unit.unit_id].get("scalar_target_oid") != run.scalar_target_oid
+                    ):
+                        raise InvalidRepositoryStateError(
+                            "Run coordination cursors disagree with its frozen workspace target."
+                        )
+                from vcs_core.materialization import verify_materialization
+
+                verify_materialization(
+                    type(planned)(units=units, plan=planned.plan),
+                    materializers=(materializer,),
+                    run_state=states,
+                    run_directory=self._run_directory(run.run_id),
+                )
+                materializer.complete_units(run_state=states)
+        self._advance_recorded_coordination(run)
+
+    def _advance_recorded_coordination(self, run: MaterializationRun) -> None:
+        if run.scalar_baseline_oid is not None and run.scalar_target_oid is not None:
+            if self._deps.advance_coordination_target is None:
+                raise InvalidRepositoryStateError("Materialization has no exact coordination completion capability.")
+            self._deps.advance_coordination_target(run.scalar_target_oid, run.scalar_baseline_oid)
+        else:
+            self._deps.store.advance_materialized()
+
+    def _recover_frozen_workspace(
+        self, run: MaterializationRun, state: MaterializationRecoveryState, *, mode: Literal["repair", "verify"]
+    ) -> MaterializationRecoveryReport:
+        if len(run.planned_unit_ids) != 1:
+            raise NotImplementedError(
+                "Mixed-substrate recovery requires original-input restoration for every planned unit."
+            )
+        original_state = run.unit_state.get(run.planned_unit_ids[0])
+        if original_state is None or (
+            original_state.get("scalar_baseline_oid") != run.scalar_baseline_oid
+            or original_state.get("scalar_target_oid") != run.scalar_target_oid
+            or original_state.get("retention_prefix") != f"refs/vcscore/materialization-runs/{run.run_id}"
+        ):
+            raise InvalidRepositoryStateError("Run coordination cursors disagree with its frozen workspace target.")
+        with self._guard():
+            materializers = self._build_materializers()
+            materializer = next((item for item in materializers if item.materializer_key == "builtin:filesystem"), None)
+            if materializer is None or not isinstance(materializer, InternalRunRestorationProvider):
+                raise NotImplementedError("Original filesystem materialization owner is unavailable.")
+            units = tuple(
+                materializer.restore_units(run_state=run.unit_state, run_directory=self._run_directory(run.run_id))
+            )
+            if tuple(unit.unit_id for unit in units) != run.planned_unit_ids:
+                raise InvalidRepositoryStateError("Restored materialization units disagree with the original run.")
+            from vcs_core.materialization import PlannedMaterialization
+            from vcs_core.types import MaterializationPlan
+
+            planned = PlannedMaterialization(units=units, plan=MaterializationPlan(phases=[], commits_ahead=0))
+            if mode == "repair":
+                apply_materialization(
+                    planned, materializers=(materializer,), on_units_completed=self._mark_units_completed
+                )
+            self._finalize_run(run, planned, (materializer,))
+            self.clear_materialization_state()
+        return _recovery_report(
+            mode,
+            state,
+            advanced_materialized=True,
+            cleared_dirty=state.dirty_present,
+            cleared_run=True,
+            changed_refs=("refs/vcscore/materialized-workspace", "refs/vcscore/materialized"),
         )
 
     def _run_directory(self, run_id: str) -> Path:

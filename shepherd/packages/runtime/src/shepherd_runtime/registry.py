@@ -88,6 +88,7 @@ def get_provider(name: str) -> type[Provider]:
     if name not in eps:
         available = list(eps.keys())
         raise KeyError(f"Provider '{name}' not found. Available: {available}")
+    # The providers entry-point group contracts export Provider classes; entry-point load is untyped.
     return cast("type[Provider]", eps[name].load())
 
 
@@ -97,6 +98,7 @@ def get_context(name: str) -> type[ExecutionContext]:
     if name not in eps:
         available = list(eps.keys())
         raise KeyError(f"Context '{name}' not found. Available: {available}")
+    # The contexts entry-point group contracts export ExecutionContext classes; load is untyped.
     return cast("type[ExecutionContext]", eps[name].load())
 
 

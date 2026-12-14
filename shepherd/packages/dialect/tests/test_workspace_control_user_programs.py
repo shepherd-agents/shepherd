@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-pytestmark = pytest.mark.workspace_scenario
+pytestmark = [pytest.mark.prepared_native, pytest.mark.workspace_scenario]
 
 
 def _make_workspace(root: Path) -> ShepherdWorkspace:
@@ -62,10 +62,9 @@ def _write_candidate_task_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 from shepherd_runtime.nucleus import GitRepo
 
 
-def propose(repo: GitRepo, label: str, score: int, accepted: bool = False):
+def propose(repo: GitRepo, label: str, score: int, accepted: bool = False) -> None:
     status = "accepted" if accepted else "rejected"
     repo.write("candidate.txt", f"{score}:{label}:{status}\\n".encode())
-    return {"label": label, "score": score, "accepted": accepted}
 """,
         encoding="utf-8",
     )
@@ -87,9 +86,8 @@ def _write_path_candidate_task_module(tmp_path: Path, monkeypatch: pytest.Monkey
 from shepherd_runtime.nucleus import GitRepo
 
 
-def propose_path(repo: GitRepo, label: str, score: int):
+def propose_path(repo: GitRepo, label: str, score: int) -> None:
     repo.write(f"{label}.txt", f"{score}:{label}\\n".encode())
-    return {"label": label, "score": score}
 """,
         encoding="utf-8",
     )
@@ -161,7 +159,7 @@ def test_best_of_n_is_plain_user_code_over_run_outputs(
         task = workspace.tasks.task("sample_tasks.propose")
 
         runs = [
-            task.run(repo=_copy_git_repo(repo), args={"label": label, "score": score}, placement="advisory")
+            task.run(repo=_copy_git_repo(repo), args={"label": label, "score": score}, placement="jail")
             for label, score in (("alpha", 10), ("winner", 99), ("omega", 20))
         ]
         outputs = [run.output() for run in runs]
@@ -215,7 +213,7 @@ def test_retry_until_acceptable_is_plain_user_code_over_explicit_settlement(
         rejected = task.run(
             repo=_copy_git_repo(repo),
             args={"label": "first", "score": 10, "accepted": False},
-            placement="advisory",
+            placement="jail",
         )
         rejected_output = rejected.output()
         assert _candidate_text(rejected_output) == "10:first:rejected\n"
@@ -231,7 +229,7 @@ def test_retry_until_acceptable_is_plain_user_code_over_explicit_settlement(
         accepted = task.run(
             repo=_copy_git_repo(repo),
             args={"label": "second", "score": 90, "accepted": True},
-            placement="advisory",
+            placement="jail",
         )
         accepted_output = accepted.output()
         accepted_repo = _assert_readonly_git_repo(accepted_output)
@@ -242,12 +240,12 @@ def test_retry_until_acceptable_is_plain_user_code_over_explicit_settlement(
         assert selection.settlement.action == "selected"
         fresh_repo = _assert_selected_git_repo(workspace, expected_head_basis=accepted_repo.basis)
         with pytest.raises(WorkspaceControlError, match="current selected workspace binding state"):
-            task.run(repo=repo, args={"label": "stale", "score": 1, "accepted": True}, placement="advisory")
+            task.run(repo=repo, args={"label": "stale", "score": 1, "accepted": True}, placement="jail")
 
         followup = task.run(
             repo=_copy_git_repo(fresh_repo),
             args={"label": "after-select", "score": 100, "accepted": True},
-            placement="advisory",
+            placement="jail",
         )
         assert _candidate_text(followup.output()) == "100:after-select:accepted\n"
     finally:
@@ -276,7 +274,7 @@ def test_best_of_n_applies_a_disjoint_loser_onto_the_selected_winner(
 
         # Parallel candidates forked from one basis, each writing a disjoint path.
         runs = [
-            task.run(repo=_copy_git_repo(repo), args={"label": label, "score": score}, placement="advisory")
+            task.run(repo=_copy_git_repo(repo), args={"label": label, "score": score}, placement="jail")
             for label, score in (("alpha", 10), ("winner", 99), ("keep", 42))
         ]
         outputs = [run.output() for run in runs]

@@ -52,6 +52,7 @@ class TestDeviceRegistry:
         assert device.capabilities.isolation_level == "none"
         assert device.capabilities.effect_capture == "git"
 
+    @pytest.mark.container
     def test_get_device_container(self):
         """Test getting the built-in container device."""
         device = get_device("container")
@@ -156,6 +157,7 @@ class TestDeviceContextVar:
         """Test that the default context var value is None."""
         assert get_current_device() is None
 
+    @pytest.mark.container
     def test_context_var_thread_local(self):
         """Test that context var is thread-local."""
         import threading
@@ -347,6 +349,14 @@ class TestDeviceContextCleanup:
             # Sandbox should be removed from tracking even if cleanup fails
             assert "failing-sandbox" not in sandboxes
 
+    @pytest.mark.skip(reason="Device nesting is now prohibited - see test_device_context_nested_raises_error")
+    def test_device_context_cleans_nested_device_sandboxes_independently(self):
+        """Nested Device contexts should clean their own sandboxes.
+
+        NOTE: This test is skipped because Device nesting is now prohibited.
+        The test_device_context_nested_raises_error test verifies this behavior.
+        """
+
     def test_device_context_uses_discard_if_no_cleanup(self):
         """Device context should use discard() if cleanup() is not available."""
         from shepherd_runtime.scope import Scope
@@ -369,6 +379,7 @@ class TestDeviceContextCleanup:
 class TestDeviceContextWithOptions:
     """Tests for Device context manager with kwargs."""
 
+    @pytest.mark.container
     def test_device_with_debug_creates_new_instance(self):
         """Device with debug=True should create a new device instance."""
         from shepherd_runtime.device.container import ContainerDevice

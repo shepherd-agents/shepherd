@@ -297,7 +297,7 @@ class ShepherdRunDriver(BaseSubstrateDriver):
         # `may_resolution` is still resolved and recorded below as run provenance.
         may_resolution = _resolve_enforced_may(params)
         binding_grants = params.get("binding_grants")
-        if binding_grants:
+        if binding_grants is not None:
             permission_plan = install_permission_plan(
                 _rebased_binding_grants(binding_grants, execution.working_path), execution.working_path
             )

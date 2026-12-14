@@ -13,15 +13,27 @@ import sys
 
 import shepherd as sp
 
+TASK_ID = "quickstart.update_readme"
+UPDATE_README_SOURCE = '''
+import shepherd as sp
 
-# A bodyless task: the docstring is the contract Claude fulfils under the jail.
-@sp.task
 def update_readme(repo: sp.GitRepo, goal: str, output_path: str = "README.md") -> None:
     """Use Claude to make the README clearer for a first-time developer.
 
     Keep the edit small. Preserve existing factual claims. Write the proposed
     README to output_path inside the retained workspace output.
     """
+'''
+
+
+def register_task(workspace: sp.ShepherdWorkspace) -> object:
+    """Register the exact source used by the live demo."""
+    return workspace.tasks.register_source(
+        task_id=TASK_ID,
+        module="quickstart_claude_readme",
+        source_text=UPDATE_README_SOURCE,
+        entrypoint="update_readme",
+    )
 
 
 def _live_ready() -> tuple[bool, str]:
@@ -31,7 +43,6 @@ def _live_ready() -> tuple[bool, str]:
         return False, "`claude` is not on PATH"
     auth = claude_auth_status()
     if not auth.ok:
-        # Honest about an expired/absent login instead of launching a doomed run.
         return False, auth.detail
     try:
         from shepherd_dialect import native_jail_available
@@ -50,9 +61,9 @@ def main() -> None:
         return
 
     with sp.open(".") as workspace:
-        workspace.tasks.register(update_readme)
+        register_task(workspace)
         run = workspace.run(
-            update_readme,
+            TASK_ID,
             repo=workspace.git_repo(),
             goal="tighten the quickstart section",
             placement="jail",

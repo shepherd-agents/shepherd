@@ -34,7 +34,7 @@ PATH_TASK_SOURCE = """
 from shepherd_runtime.nucleus import GitRepo
 
 
-def write_path(repo: GitRepo, path: str, text: str):
+def write_path(repo: GitRepo, path: str, text: str) -> dict[str, str]:
     repo.write(path, text.encode())
     return {"path": path}
 """
@@ -58,7 +58,7 @@ def main() -> None:
         repo = seed_selected_workspace(workspace)
         task = workspace.tasks.task(PATH_TASK_ID)
 
-        # placement="auto": jailed on a jail-capable host, advisory in the dev column (see enforcement).
+        # placement="auto" requires a jail; an incapable host refuses before publication.
         docs_run = task.run(repo=copy_git_repo(repo), path="docs.md", text="docs edit", placement="auto")
         code_run = task.run(repo=copy_git_repo(repo), path="code.py", text="code edit", placement="auto")
         docs_out, code_out = docs_run.output(), code_run.output()

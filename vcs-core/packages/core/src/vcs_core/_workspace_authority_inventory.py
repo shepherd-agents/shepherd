@@ -204,6 +204,7 @@ def _record_fields(pending: WorkspaceAuthorityPending) -> dict[str, object]:
         "scope_world_id": pending.scope_world_id,
         "expected_input_world_oid": pending.expected_input_world_oid,
         "scalar_source_commit": pending.scalar_source_commit,
+        "workspace_tree_oid": pending.workspace_tree_oid,
         "workspace_output_binding": pending.workspace_output_binding,
         "phase": pending.phase,
         "advance_materialized": pending.advance_materialized,

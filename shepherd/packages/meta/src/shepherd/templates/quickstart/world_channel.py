@@ -14,20 +14,27 @@ import sys
 
 import shepherd as sp
 
+# Submit source bytes for confined preparation; do not import the declaration in
+# the host. This keeps the generated demo a standalone file. The repo annotation
+# remains the whole writable grant, and the static provider supplies execution.
+TASK_SOURCE = """from shepherd import GitRepo
 
-# A task is a signature + docstring: the contract a sandboxed agent fulfils. The
-# grant on `repo` is the whole permission surface — nothing else authorizes the write.
-@sp.task
-def write_note(repo: sp.GitRepo, topic: str, output_path: str, output_text: str) -> None:
-    """Write one quickstart note into a retained workspace output."""
+def write_note(repo: GitRepo, topic: str, output_path: str, output_text: str) -> None:
+    '''Write one quickstart note into a retained workspace output.'''
+"""
 
 
 def main() -> None:
     """Run a deterministic retained-output workspace demo."""
     with sp.open(".") as workspace:
-        workspace.tasks.register(write_note)
+        task = workspace.tasks.register_source(
+            task_id="quickstart.write_note",
+            module="quickstart_task",
+            source_text=TASK_SOURCE,
+            entrypoint="write_note",
+        )
         run = workspace.run(
-            write_note,
+            task.task_id,
             repo=workspace.git_repo(),
             topic="quickstart",
             output_path="SHEPHERD_QUICKSTART.txt",

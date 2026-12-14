@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 
 from vcs_core.spi import ExecutionAuthorityRequired
 
+from shepherd_dialect._codex_payload import codex_provider_result_from_payload
 from shepherd_dialect.provider_capabilities import (
     BASH,
     CANONICAL_WORKSPACE_TOOL_NAMES,
@@ -60,6 +61,7 @@ __all__ = [
     "ClaudeHeadlessProvider",
     "CodexAgentProvider",
     "DeterministicFakeProvider",
+    "codex_provider_result_from_payload",
 ]
 
 
@@ -72,6 +74,7 @@ class CodexProviderError(RuntimeError):
 
 
 _CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials"
+_HOST_LOGIN_FOUND = frozenset({"configured_config_found", "default_config_found", "keychain_found"})
 
 
 def claude_auth_mode() -> str | None:
@@ -89,12 +92,9 @@ def claude_auth_mode() -> str | None:
 
 @dataclass(frozen=True)
 class _HostLoginLookup:
-    """The result of looking for a host ``claude`` login, with a non-secret trail.
+    """Host login bytes and a diagnostic trail of ``(source_class, status)``.
 
-    ``blob`` is the credential bytes (or ``None``); ``attempts`` records each source
-    tried as ``(source_class, status)`` — never a path, never credential bytes — so
-    a failed resolution can say *which* source class failed and roughly how
-    (missing vs unreadable vs keychain-denied/timeout) without leaking secrets.
+    Attempts name coarse failure classes, never host paths or credential bytes.
     """
 
     blob: bytes | None
@@ -104,20 +104,14 @@ class _HostLoginLookup:
     def source(self) -> str | None:
         """The source class the credential was found in, if any."""
         for source, status in self.attempts:
-            if status.endswith("_found"):
+            if status in _HOST_LOGIN_FOUND:
                 return source
         return None
 
 
 @dataclass(frozen=True)
 class _ClaudeAuthResolution:
-    """How the jailed Claude lane would authenticate, with a diagnostic trail.
-
-    Extends the ``(mode, blob)`` pair the run path consumes with a non-secret
-    ``status`` and source ``attempts`` so ``doctor``/``probe`` can explain a
-    ``mode is None`` verdict (seeding disabled? keychain denied? nothing found?)
-    instead of a flat "no credentials".
-    """
+    """Jailed authentication choice and non-secret doctor/probe failure diagnostics."""
 
     mode: str | None
     blob: bytes | None = None
@@ -143,26 +137,28 @@ def _resolve_claude_auth_diagnostic() -> _ClaudeAuthResolution:
         return _ClaudeAuthResolution(None, None, None, "seeding_disabled", seeding_disabled=True)
     lookup = _read_host_claude_login()
     if lookup.blob is not None:
-        won = next((s for s in lookup.attempts if s[1].endswith("_found")), ("host_login", "found"))
+        won = next((s for s in lookup.attempts if s[1] in _HOST_LOGIN_FOUND), ("host_login", "found"))
         return _ClaudeAuthResolution("subscription_login", lookup.blob, won[0], won[1], attempts=lookup.attempts)
     status = lookup.attempts[-1][1] if lookup.attempts else "no_credentials"
     return _ClaudeAuthResolution(None, None, None, status, attempts=lookup.attempts)
 
 
 def _read_host_claude_login() -> _HostLoginLookup:
-    """Return the host ``claude`` CLI's login credentials + a source trail. Never raises.
+    """Find host credentials for reseeding the jail's empty scratch config. Never raises.
 
-    The jail redirects ``CLAUDE_CONFIG_DIR`` into an empty scratch, which strips the
-    CLI's sign-in state; these credentials are re-seeded into that scratch so a
-    subscription login works exactly like an env-carried key. Locations are Claude
-    Code internals and may shift across CLI versions — every source here fails soft
-    (a keyless resolution then makes the public headless provider refuse before
-    launch, unless ``SHEPHERD_ALLOW_KEYLESS_CLAUDE`` is set), but each attempt is
-    recorded (source class + coarse status, never a path or bytes) so a keyless
-    verdict can name *why*. Ambiguous platform signals collapse to ``keychain_failed``
-    rather than guessing ``security`` exit-code trivia.
+    CLI-internal locations can change; source failures become coarse diagnostics without
+    paths or bytes. Headless launch refuses keyless input unless explicitly allowed.
+    Ambiguous platform failures collapse to ``keychain_failed``.
     """
     attempts: list[tuple[str, str]] = []
+    expired_default: bytes | None = None
+
+    def unresolved() -> _HostLoginLookup:
+        # Preserve the expired-login diagnosis when keychain lookup cannot improve it.
+        if expired_default is not None:
+            attempts.append(("default_config", "default_config_found"))
+        return _HostLoginLookup(expired_default, tuple(attempts))
+
     config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
     file_sources: list[tuple[str, Path]] = []
     if config_dir:
@@ -172,6 +168,13 @@ def _read_host_claude_login() -> _HostLoginLookup:
         try:
             if candidate.is_file():
                 blob = candidate.read_bytes()
+                # A browser login on macOS refreshes the keychain but can leave an old
+                # default file behind. Only that expired fallback may yield to the
+                # keychain; an explicitly configured credential remains authoritative.
+                if source == "default_config" and sys.platform == "darwin" and _claude_blob_expiry(blob) is True:
+                    expired_default = blob
+                    attempts.append((source, "default_config_expired"))
+                    continue
                 attempts.append((source, f"{source}_found"))
                 return _HostLoginLookup(blob, tuple(attempts))
             attempts.append((source, f"{source}_missing"))
@@ -180,7 +183,7 @@ def _read_host_claude_login() -> _HostLoginLookup:
 
     if sys.platform != "darwin":
         attempts.append(("macos_keychain", "unsupported_platform"))
-        return _HostLoginLookup(None, tuple(attempts))
+        return unresolved()
     try:
         proc = subprocess.run(
             ["security", "find-generic-password", "-s", _CLAUDE_KEYCHAIN_SERVICE, "-w"],
@@ -190,11 +193,14 @@ def _read_host_claude_login() -> _HostLoginLookup:
         )
     except subprocess.TimeoutExpired:
         attempts.append(("macos_keychain", "keychain_timeout"))
-        return _HostLoginLookup(None, tuple(attempts))
+        return unresolved()
     except Exception:  # noqa: BLE001 — collapse ambiguous `security` failures, don't guess
         attempts.append(("macos_keychain", "keychain_failed"))
-        return _HostLoginLookup(None, tuple(attempts))
+        return unresolved()
     if proc.returncode == 0 and proc.stdout.strip():
+        if expired_default is not None and _claude_blob_expiry(proc.stdout.strip()) is True:
+            attempts.append(("macos_keychain", "keychain_expired"))
+            return unresolved()
         attempts.append(("macos_keychain", "keychain_found"))
         return _HostLoginLookup(bytes(proc.stdout.strip()), tuple(attempts))
     # `security` exits 44 for "not found"; any other nonzero is a denial/other
@@ -202,15 +208,13 @@ def _read_host_claude_login() -> _HostLoginLookup:
     # useful cut; anything ambiguous collapses to keychain_failed.
     status = "keychain_not_found" if proc.returncode == 44 else "keychain_failed"
     attempts.append(("macos_keychain", status))
-    return _HostLoginLookup(None, tuple(attempts))
+    return unresolved()
 
 
 def _claude_blob_expiry(blob: bytes | None) -> bool | None:
-    """Whether a subscription login blob's access token is expired.
+    """Return expired/valid/unknown for ``claudeAiOauth.expiresAt`` in milliseconds.
 
-    ``True`` = expired, ``False`` = still valid, ``None`` = not determinable
-    (missing field / unrecognized shape). Never raises. The blob is Claude Code's
-    ``.credentials.json`` / keychain payload: ``{"claudeAiOauth": {"expiresAt": <ms>}}``.
+    Missing or unrecognized file/keychain payloads return ``None``; never raises.
     """
     if not blob:
         return None
@@ -237,12 +241,8 @@ class ClaudeAuthStatus:
 def claude_auth_status() -> ClaudeAuthStatus:
     """Offline verdict on whether the jailed Claude lane can authenticate.
 
-    Cheap and network-free. Env credentials pass; an absent login fails; a
-    subscription login is inspected for token expiry — an expired access token
-    cannot be refreshed under the jail (keychain write-back is blocked), so it is
-    a hard fail. A valid-looking login is reported ``ok`` but *unverified*:
-    ``probe_claude_auth`` is the authoritative check. This is what makes a green
-    ``doctor`` honest rather than merely "a blob is readable".
+    Environment credentials pass; absent or expired logins fail because the jail cannot
+    refresh tokens. A valid-looking login is ``ok`` but unverified until the live probe.
     """
     resolution = _resolve_claude_auth_diagnostic()
     mode, blob = resolution.mode, resolution.blob
@@ -1714,183 +1714,3 @@ def _tool_output(value: object) -> str:
 
 def _number(value: object, default: float) -> float:
     return float(value) if isinstance(value, (int, float)) else default
-
-
-def codex_provider_result_from_payload(
-    raw: Mapping[str, Any],
-    *,
-    provider_id: str,
-    invocation_id: str,
-    model: str,
-    sequence_start: int = 0,
-) -> ProviderInvocationResult:
-    """Convert a recorded Codex SDK payload to native provider events."""
-    final_response = str(raw.get("finalResponse") or raw.get("final_response") or "")
-    # Presence-based key fallback (2132 Bug-2): `or`-chaining made a present-but-empty
-    # camelCase payload fall through to the snake_case key. The present key wins;
-    # non-mapping values still coerce to {} via the guard below.
-    structured_output = raw.get("structuredOutput")
-    if structured_output is None:
-        structured_output = raw.get("structured_output")
-    structured_output = dict(structured_output) if isinstance(structured_output, Mapping) else {}
-    usage = raw.get("usage") if isinstance(raw.get("usage"), Mapping) else {}
-    items = raw.get("items") if isinstance(raw.get("items"), list) else []
-    codex_items = [dict(item) for item in items if isinstance(item, Mapping)]
-    events = _codex_items_to_provider_events(
-        codex_items,
-        provider_id=provider_id,
-        invocation_id=invocation_id,
-        model=model,
-        sequence_start=sequence_start,
-    )
-    next_sequence = sequence_start + len(events)
-    if final_response or usage:
-        events = (
-            *events,
-            ProviderEvent(
-                kind=MODEL_CALL,
-                provider_id=provider_id,
-                invocation_id=invocation_id,
-                sequence=next_sequence,
-                event_id=f"{invocation_id}:model-call:{next_sequence}",
-                model=model,
-                payload={
-                    "usage": dict(usage),
-                    "item_count": len(codex_items),
-                    **redacted_text_payload(final_response, field="output_text"),
-                },
-            ),
-        )
-        next_sequence += 1
-    if final_response:
-        events = (
-            *events,
-            ProviderEvent(
-                kind=MODEL_TURN,
-                provider_id=provider_id,
-                invocation_id=invocation_id,
-                sequence=next_sequence,
-                event_id=f"{invocation_id}:model-turn:{next_sequence}",
-                model=model,
-                payload=redacted_text_payload(final_response, field="text"),
-            ),
-        )
-    return ProviderInvocationResult(
-        output_text=final_response,
-        structured_output=structured_output,
-        session_id=str(raw.get("threadId") or raw.get("thread_id") or "") or None,
-        usage=dict(usage),
-        events=events,
-        metadata={
-            "model": model,
-            "item_count": len(codex_items),
-            "sandbox_mode": str(raw.get("sandboxMode") or raw.get("sandbox_mode") or ""),
-            "network_access_enabled": bool(raw.get("networkAccessEnabled", False)),
-        },
-    )
-
-
-def _codex_items_to_provider_events(
-    items: list[dict[str, Any]],
-    *,
-    provider_id: str,
-    invocation_id: str,
-    model: str,
-    sequence_start: int,
-) -> tuple[ProviderEvent, ...]:
-    events: list[ProviderEvent] = []
-    sequence = sequence_start
-    for index, item in enumerate(items, start=1):
-        tool = _codex_tool_from_item(item, fallback_id=f"codex-item-{index}")
-        if tool is None:
-            continue
-        tool_call_id, tool_name, params, success, output = tool
-        events.append(
-            ProviderEvent(
-                kind=TOOL_CALL_STARTED,
-                provider_id=provider_id,
-                invocation_id=invocation_id,
-                sequence=sequence,
-                event_id=f"{invocation_id}:tool-start:{sequence}",
-                model=model,
-                tool_call_id=tool_call_id,
-                payload={
-                    **canonical_tool_payload(tool_name),
-                    "params_digest": digest_jsonable(params),
-                },
-            )
-        )
-        sequence += 1
-        events.append(
-            ProviderEvent(
-                kind=TOOL_CALL_COMPLETED,
-                provider_id=provider_id,
-                invocation_id=invocation_id,
-                sequence=sequence,
-                event_id=f"{invocation_id}:tool-complete:{sequence}",
-                model=model,
-                tool_call_id=tool_call_id,
-                payload={
-                    **canonical_tool_payload(tool_name),
-                    "success": success,
-                    **redacted_text_payload(output, field="output"),
-                },
-            )
-        )
-        sequence += 1
-    return tuple(events)
-
-
-def _codex_tool_from_item(
-    item: Mapping[str, Any],
-    *,
-    fallback_id: str,
-) -> tuple[str, str, dict[str, Any], bool, str] | None:
-    item_type = item.get("type")
-    tool_call_id = str(item.get("id") or fallback_id)
-    if item_type == "command_execution":
-        status = str(item.get("status") or "")
-        exit_code = item.get("exit_code")
-        return (
-            tool_call_id,
-            "Bash",
-            {"command": str(item.get("command") or "")},
-            status == "completed" and (exit_code is None or exit_code == 0),
-            str(item.get("aggregated_output") or ""),
-        )
-    if item_type == "mcp_tool_call":
-        server = str(item.get("server") or "mcp")
-        tool = str(item.get("tool") or "tool")
-        error = item.get("error")
-        return (
-            tool_call_id,
-            f"mcp__{server}__{tool}",
-            {"arguments": item.get("arguments")},
-            item.get("status") == "completed" and error is None,
-            _json_output(item.get("result") if error is None else error),
-        )
-    if item_type == "web_search":
-        return (
-            tool_call_id,
-            "WebSearch",
-            {"query": str(item.get("query") or "")},
-            True,
-            "",
-        )
-    if item_type == "file_change":
-        changes = item.get("changes") if isinstance(item.get("changes"), list) else []
-        return (
-            tool_call_id,
-            "FileChange",
-            {"changes": changes},
-            item.get("status") == "completed",
-            _json_output({"changes": changes, "status": item.get("status")}),
-        )
-    return None
-
-
-def _json_output(value: object) -> str:
-    try:
-        return json.dumps(value, sort_keys=True, default=repr)
-    except TypeError:
-        return repr(value)

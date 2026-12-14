@@ -82,6 +82,13 @@
     ],
     "module": "vcs_core._binding_contracts"
   },
+  "BindingSnapshotCleanupError": {
+    "bases": [
+      "VcsCoreError",
+      "RuntimeError"
+    ],
+    "module": "vcs_core._binding_snapshot"
+  },
   "CapabilityContractViolation": {
     "bases": [
       "SubstrateContractError"
@@ -239,6 +246,13 @@
   "LifecycleRecoveryRequiredError": {
     "bases": [
       "VcsCoreError"
+    ],
+    "module": "vcs_core._errors"
+  },
+  "MalformedRevisionHeadError": {
+    "bases": [
+      "VcsCoreError",
+      "ValueError"
     ],
     "module": "vcs_core._errors"
   },
@@ -427,6 +441,13 @@
     "bases": [
       "VcsCoreError",
       "ValueError"
+    ],
+    "module": "vcs_core._errors"
+  },
+  "UnknownRevisionHeadError": {
+    "bases": [
+      "VcsCoreError",
+      "KeyError"
     ],
     "module": "vcs_core._errors"
   },

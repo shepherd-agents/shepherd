@@ -131,7 +131,7 @@ class ExecutionKey:
 
         bindings = list(scope.all_bindings())
         context_bindings = [b._binding if hasattr(b, "_binding") else b for b in bindings]
-        contexts_hash = _compute_contexts_hash(context_bindings, policy)  # type: ignore[arg-type]
+        contexts_hash = _compute_contexts_hash(context_bindings, policy)
 
         try:
             provider = scope.get_provider()
