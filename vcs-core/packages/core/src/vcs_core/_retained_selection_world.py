@@ -1,18 +1,21 @@
-"""Immutable world evidence and operation identity for retained selection."""
+"""World evidence and operation identity for retained selection and application."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
 from vcs_core._errors import InvalidRepositoryStateError
+from vcs_core._operation_journal_inventory import probe_operation_journal
 from vcs_core._vcscore_seal import _required_snapshot_head, _validate_handoff_head
+from vcs_core._world_authority_finalizer import MAX_AUTHORITY_RETRY_ATTEMPTS, WorldAuthorityFinalizer
 from vcs_core._world_types import canonical_digest
 
 if TYPE_CHECKING:
+    from vcs_core._authority import PendingAuthoritySettlement
     from vcs_core._vcscore_seal import ValidatedRetainedWorkspace
     from vcs_core._world_storage_manager import WorldStorageManager
     from vcs_core._world_types import SubstrateHead, WorldCommit
-    from vcs_core.types import SealCandidateHandoff
+    from vcs_core.types import ScopeInfo, SealCandidateHandoff
 
 
 def _validate_retained_selection_world(
@@ -174,6 +177,13 @@ def _candidate_set_operation_identity(handoff: SealCandidateHandoff, *, outcome:
     }
 
 
+def _apply_operation_id(handoff_ref: str, settlement_ref: str) -> str:
+    digest = canonical_digest(
+        {"kind": "retained-output-application", "handoff_ref": handoff_ref, "settlement_ref": settlement_ref}
+    )[:24]
+    return f"apply_retained_{digest}"
+
+
 def _settlement_operation_id(*, handoff: SealCandidateHandoff, settlement_ref: str) -> str:
     digest = canonical_digest(
         {
@@ -190,3 +200,114 @@ def _settlement_operation_id(*, handoff: SealCandidateHandoff, settlement_ref: s
         }
     ).removeprefix("sha256:")
     return f"select_retained_{digest[:32]}"
+
+
+def _reachable_parent_world_oids(manager: WorldStorageManager, start_oid: str) -> tuple[str, ...]:
+    pending = [start_oid]
+    seen: set[str] = set()
+    ordered: list[str] = []
+    while pending:
+        oid = pending.pop()
+        if oid in seen:
+            continue
+        seen.add(oid)
+        ordered.append(oid)
+        world = manager.read_world(oid)
+        pending.extend(parent for parent in world.parent_oids if parent not in seen)
+    return tuple(ordered)
+
+
+def _retained_attempt_ids(operation_id: str) -> tuple[str, ...]:
+    return (
+        operation_id,
+        *(
+            WorldAuthorityFinalizer.retry_operation_id(operation_id, retry_count)
+            for retry_count in range(1, MAX_AUTHORITY_RETRY_ATTEMPTS + 1)
+        ),
+    )
+
+
+def _journal_fields(manager: WorldStorageManager, operation_id: str, *, family: str) -> dict[str, object] | None:
+    item = probe_operation_journal(manager.world_store.repo, operation_id, family=family)
+    if item.health.presence == "absent":
+        return None
+    if item.health.validity != "valid":
+        issue_codes = ", ".join(item.health.issue_codes) or item.health.primary_issue
+        raise InvalidRepositoryStateError(f"operation journal inventory item {item.id!r} is invalid: {issue_codes}")
+    return dict(item.fields)
+
+
+def _required_journal_str(fields: dict[str, object], field: str) -> str:
+    value = fields.get(field)
+    if not isinstance(value, str) or not value:
+        raise InvalidRepositoryStateError(f"operation journal field {field!r} is required")
+    return value
+
+
+def _required_transition_str(fields: dict[str, object], field: str) -> str:
+    value = fields.get(field)
+    if not isinstance(value, str) or not value:
+        raise InvalidRepositoryStateError(f"world transition field {field!r} is required")
+    return value
+
+
+def _validated_retained_attempts(
+    manager: WorldStorageManager,
+    *,
+    operation_id: str,
+    parent: ScopeInfo,
+    pending: PendingAuthoritySettlement | None,
+    operation_kind: str,
+) -> list[tuple[str, str]]:
+    expected_input = None if pending is None else pending.parent_world_before
+    # Validate every existing attempt's target/input before completing any of
+    # them. A later retry cannot replace the original authority transaction.
+    attempts: list[tuple[str, str]] = []
+    for attempt_id in _retained_attempt_ids(operation_id):
+        fields_for_attempt = [
+            fields
+            for family in ("closed", "archived", "open")
+            if (fields := _journal_fields(manager, attempt_id, family=family)) is not None
+        ]
+        for fields in fields_for_attempt:
+            if fields.get("operation_kind") != operation_kind:
+                raise InvalidRepositoryStateError("Retained output journal kind disagrees with original operation.")
+            parent_world_before = _required_journal_str(fields, "input_world_oid")
+            if _required_journal_str(fields, "target_ref") != parent.ref:
+                raise InvalidRepositoryStateError("Retained output journal target disagrees with original parent.")
+            if expected_input is None:
+                expected_input = parent_world_before
+            if parent_world_before != expected_input:
+                raise InvalidRepositoryStateError(
+                    "Retained output journal input disagrees with original authority input."
+                )
+        if fields_for_attempt:
+            assert expected_input is not None
+            attempts.append((attempt_id, expected_input))
+    return attempts
+
+
+def _complete_retained_attempt(
+    manager: WorldStorageManager,
+    *,
+    operation_id: str,
+    parent: ScopeInfo,
+    pending: PendingAuthoritySettlement | None,
+    operation_kind: str,
+) -> tuple[str, str, str] | None:
+    """Return the published attempt, original input and protected result, without issuing a new attempt."""
+    attempts = _validated_retained_attempts(
+        manager, operation_id=operation_id, parent=parent, pending=pending, operation_kind=operation_kind
+    )
+    finalizer = WorldAuthorityFinalizer(manager)
+    for attempt_id, parent_world_before in attempts:
+        outcome = finalizer.complete_existing(
+            operation_id=attempt_id,
+            target_ref=parent.ref,
+            expected_input_world_oid=parent_world_before,
+        )
+        if outcome is not None and outcome.status != "retry_required":
+            finalizer.require_terminal_authority(outcome, target_ref=parent.ref)
+            assert outcome.world_oid is not None
+            return attempt_id, parent_world_before, outcome.world_oid
+    return None

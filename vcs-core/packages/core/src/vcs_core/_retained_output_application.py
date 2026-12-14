@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import hashlib
 import unicodedata
-from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
 import pygit2
@@ -41,9 +40,8 @@ from vcs_core._errors import InvalidRepositoryStateError
 from vcs_core._retained_output_selection import (
     _candidate_selection,
     _prepare_and_decide_retained_selection_authority,
-    _reachable_parent_world_oids,
     _recover_published_retained_selection,
-    _required_transition_str,
+    _retained_authority_pending,
     _retained_output_authority_pending,
     _selection_admission,
     record_retained_output_authority_final_settlement,
@@ -53,7 +51,15 @@ from vcs_core._retained_output_settlement import (
     retained_output_settlement_ref,
     write_retained_output_settlement,
 )
-from vcs_core._retained_selection_world import _settlement_operation_id, _snapshot_head_or_none
+from vcs_core._retained_selection_world import (
+    _apply_operation_id,
+    _complete_retained_attempt,
+    _reachable_parent_world_oids,
+    _required_transition_str,
+    _retained_attempt_ids,
+    _settlement_operation_id,
+    _snapshot_head_or_none,
+)
 from vcs_core._substrate_driver import DriverIngressResult, ObservationDraft, TransitionDraft
 from vcs_core._transition_kernel_records import PayloadDescriptorClaim
 from vcs_core._vcscore_seal import (
@@ -75,6 +81,7 @@ from vcs_core.types import (
 )
 
 if TYPE_CHECKING:
+    from vcs_core._authority import PendingAuthoritySettlement
     from vcs_core._world_storage_manager import WorldStorageManager
     from vcs_core.vcscore import VcsCore
 
@@ -133,7 +140,12 @@ def apply_retained_output(
         manager = owner._world_storage()
 
         recovered = _recover_published_application(
-            owner, manager, retained=retained, parent=parent, settlement_ref=settlement_ref
+            owner,
+            manager,
+            retained=retained,
+            parent=parent,
+            settlement_ref=settlement_ref,
+            requested_authority_operation_id=authority_operation_id,
         )
         if recovered is not None:
             return recovered
@@ -218,7 +230,7 @@ def apply_retained_output(
                 ),
             )
 
-        outcome_world_oid, applied_head = _publish_application_world(
+        attempt_id, outcome_world_oid, applied_head = _publish_application_world(
             manager,
             parent=parent,
             parent_world=parent_world,
@@ -238,7 +250,7 @@ def apply_retained_output(
             manager,
             retained=retained,
             parent=parent,
-            operation_id=operation_id,
+            operation_id=attempt_id,
             parent_world_before=parent_world_oid,
             parent_world_after=outcome_world_oid,
             applied_head=applied_head,
@@ -259,6 +271,7 @@ def apply_retained_output(
                 phase="adopted",
                 commit_outcome="applied",
                 reason_code="applied_after_allowed_decision",
+                parent_world_after=outcome_world_oid,
             )
             record_retained_output_authority_final_settlement(
                 owner,
@@ -278,12 +291,6 @@ def apply_retained_output(
                 authority_context=application_authority.authority_context,
             )
             clear_pending_authority_transaction(owner, application_authority.settlement_operation_id)
-            result = replace(
-                result,
-                authority_operation_id=application_authority.authority_operation_id,
-                authority_settlement_operation_id=application_authority.settlement_operation_id,
-                authority_outcome="allowed",
-            )
         return result
 
 
@@ -307,7 +314,7 @@ def _publish_application_world(
     merged_tree: pygit2.Oid | None,
     current_head: Any,
     cand_head: Any,
-) -> tuple[str, str]:
+) -> tuple[str, str, str]:
     # child-produced selection (degenerate FF) names the retained output world as
     # a parent; a freshly-minted new-candidate (three-way) needs only the parent world.
     parent_worlds: tuple[str, ...] = (
@@ -398,7 +405,7 @@ def _publish_application_world(
         parent_world_after=outcome.world_oid,
         applied_head=published.head,
     )
-    return outcome.world_oid, published.head
+    return outcome.operation_id, outcome.world_oid, published.head
 
 
 def _mint_application_candidate(
@@ -485,10 +492,15 @@ def _validate_retained_application_world(
         raise InvalidRepositoryStateError("retained output application world handoff_ref disagrees with settlement")
     if transition.get("input_world") != parent_world_before:
         raise InvalidRepositoryStateError("retained output application world input_world disagrees with settlement")
+    if transition.get("parent_basis_world_oid") != handoff.parent_basis_world_oid:
+        raise InvalidRepositoryStateError("retained output application world parent basis disagrees with handoff")
     if parent_world_before not in world.parent_oids:
         raise InvalidRepositoryStateError("retained output application world does not name parent input world")
     published = world.snapshot.by_binding().get(handoff.binding)
-    if published is None or published.head != applied_head:
+    if published is None or published != _head_at(retained.head, applied_head):
+        raise InvalidRepositoryStateError("retained output application world disagrees with retained binding")
+    selected = world.operation_final.get("selected")
+    if not isinstance(selected, dict) or selected.get(handoff.binding) != applied_head:
         raise InvalidRepositoryStateError("retained output application world head disagrees with applied head")
 
 
@@ -499,35 +511,137 @@ def _recover_published_application(
     retained: ValidatedRetainedWorkspace,
     parent: ScopeInfo,
     settlement_ref: str,
+    requested_authority_operation_id: str | None = None,
+    recovering: PendingAuthoritySettlement | None = None,
 ) -> RetainedOutputSettlementResult | None:
-    """If an interrupted apply already published its world, re-derive + write the receipt."""
-    current_world_oid = owner._current_v2_world_oid(manager, parent.ref)
-    if current_world_oid is None:
-        return None
+    """Complete a matching attempt or recover its protected world without deciding again."""
     handoff = retained.loaded.handoff
-    for world_oid in _reachable_parent_world_oids(manager, current_world_oid):
-        world = manager.read_world(world_oid)
-        if world.transition.get("semantic_op") != _APPLICATION_SEMANTIC_OP:
-            continue
-        if world.transition.get("handoff_ref") != handoff.handoff_ref:
-            continue
-        operation_id = _required_transition_str(world.transition, "operation_id")
-        parent_world_before = _required_transition_str(world.transition, "input_world")
-        published = world.snapshot.by_binding().get(handoff.binding)
-        if published is None:
-            continue
-        return _write_application_settlement(
-            owner,
+    operation_id = _apply_operation_id(handoff.handoff_ref, settlement_ref)
+    pending = _retained_authority_pending(
+        owner,
+        manager,
+        retained=retained,
+        parent=parent,
+        operation_id=operation_id,
+        settlement_ref=settlement_ref,
+        transaction_kind="retained_output_application",
+        requested_authority_operation_id=requested_authority_operation_id,
+    )
+    if recovering is not None and pending != recovering:
+        raise InvalidRepositoryStateError("Retained application original authority is missing or changed.")
+    publication = None
+    if pending is not None and pending.phase != "discarded":
+        if pending.outcome != "allowed" or pending.settlement != "applied":
+            raise InvalidRepositoryStateError("Retained application phase contradicts original authority.")
+        if (pending.phase == "adopted") != (pending.parent_world_after is not None):
+            raise InvalidRepositoryStateError("Retained application phase contradicts original output.")
+        publication = _complete_retained_attempt(
             manager,
-            retained=retained,
-            parent=parent,
             operation_id=operation_id,
-            parent_world_before=parent_world_before,
-            parent_world_after=world_oid,
-            applied_head=published.head,
-            settlement_ref=settlement_ref,
+            parent=parent,
+            pending=pending,
+            operation_kind=_APPLICATION_SEMANTIC_OP,
         )
-    return None
+    current = owner._current_v2_world_oid(manager, parent.ref)
+    if publication is None and current is not None:
+        # A selected world remains authoritative after closed journal retention expires.
+        for world_oid in _reachable_parent_world_oids(manager, current):
+            transition = manager.read_world(world_oid).transition
+            if transition.get("semantic_op") != _APPLICATION_SEMANTIC_OP:
+                continue
+            if transition.get("handoff_ref") != handoff.handoff_ref:
+                continue
+            attempt_id = _required_transition_str(transition, "operation_id")
+            if attempt_id not in _retained_attempt_ids(operation_id):
+                raise InvalidRepositoryStateError("Retained application world disagrees with original operation.")
+            publication = (attempt_id, _required_transition_str(transition, "input_world"), world_oid)
+            break
+    if publication is None:
+        if pending is not None:
+            if pending.phase == "discarded" and pending.settlement != "not_applied":
+                raise InvalidRepositoryStateError("Discarded retained application contradicts original authority.")
+            if recovering is None:
+                raise InvalidRepositoryStateError(
+                    "Retained application is pending; run recover_authority_settlements()."
+                )
+            if (
+                pending.phase == "adopted"
+                or pending.parent_world_after is not None
+                or pending.parent_world_before != current
+                or read_retained_output_settlement(owner.store, settlement_ref, missing_ok=True) is not None
+            ):
+                raise InvalidRepositoryStateError("Retained application lacks matching publication evidence.")
+        return None
+    attempt_id, before, after = publication
+    if pending is not None and (
+        pending.phase == "discarded"
+        or pending.outcome != "allowed"
+        or pending.settlement != "applied"
+        or pending.parent_world_before != before
+        or current != after
+        or pending.parent_world_after not in (None, after)
+    ):
+        raise InvalidRepositoryStateError("Published retained application contradicts original authority.")
+    published = manager.read_world(after).snapshot.by_binding().get(handoff.binding)
+    if published is None:
+        raise InvalidRepositoryStateError("Published retained application lacks the original binding.")
+    _tree_oid_for(manager, after, published)
+    return _write_application_settlement(
+        owner,
+        manager,
+        retained=retained,
+        parent=parent,
+        operation_id=attempt_id,
+        parent_world_before=before,
+        parent_world_after=after,
+        applied_head=published.head,
+        settlement_ref=settlement_ref,
+        authority_operation_id=None if pending is None else pending.authority_operation_id,
+        authority_settlement_operation_id=None if pending is None else pending.settlement_operation_id,
+        authority_outcome=None if pending is None else pending.outcome,
+        allow_existing=recovering is not None,
+    )
+
+
+def recover_retained_application_authority(
+    owner: VcsCore, pending: PendingAuthoritySettlement, *, parent: ScopeInfo
+) -> PendingAuthoritySettlement:
+    """Classify the application by publication evidence, never by a scalar operation ID."""
+    retained = owner._seal.validated_retained_workspace(pending.scope_name)
+    handoff = retained.loaded.handoff
+    result = _recover_published_application(
+        owner,
+        owner._world_storage(),
+        retained=retained,
+        parent=parent,
+        settlement_ref=retained_output_settlement_ref(
+            scope_name=handoff.scope_name,
+            scope_instance_id=handoff.scope_instance_id,
+            binding=handoff.binding,
+            candidate_id=handoff.candidate_id,
+        ),
+        requested_authority_operation_id=pending.authority_operation_id,
+        recovering=pending,
+    )
+    if result is None:
+        return update_pending_authority_settlement(
+            owner,
+            pending,
+            phase="discarded",
+            settlement="not_applied",
+            commit_outcome="commit_failed_non_authority" if pending.outcome == "allowed" else pending.commit_outcome,
+            reason_code="recovered_before_retained_output_application"
+            if pending.outcome == "allowed"
+            else pending.reason_code,
+        )
+    return update_pending_authority_settlement(
+        owner,
+        pending,
+        phase="adopted",
+        commit_outcome="applied",
+        reason_code="applied_after_allowed_decision",
+        parent_world_after=result.parent_world_after,
+    )
 
 
 def _write_application_settlement(
@@ -544,6 +658,7 @@ def _write_application_settlement(
     authority_operation_id: str | None = None,
     authority_settlement_operation_id: str | None = None,
     authority_outcome: str | None = None,
+    allow_existing: bool = False,
 ) -> RetainedOutputSettlementResult:
     handoff = retained.loaded.handoff
     _validate_retained_application_world(
@@ -553,12 +668,6 @@ def _write_application_settlement(
         parent_world_before=parent_world_before,
         parent_world_after=parent_world_after,
         applied_head=applied_head,
-    )
-    owner._refresh_carrier_layer_from_world(
-        scope=parent,
-        world_oid=parent_world_after,
-        binding=handoff.binding,
-        changed_paths=handoff.changed_paths,
     )
     settlement = RetainedOutputSettlement(
         scope_name=handoff.scope_name,
@@ -582,7 +691,17 @@ def _write_application_settlement(
         authority_settlement_operation_id=authority_settlement_operation_id,
         authority_outcome=authority_outcome,
     )
-    write_retained_output_settlement(owner.store, settlement)
+    existing = read_retained_output_settlement(owner.store, settlement_ref, missing_ok=True)
+    if existing is not None and (not allow_existing or existing != settlement):
+        raise InvalidRepositoryStateError("Retained application receipt contradicts original publication or authority.")
+    owner._refresh_carrier_layer_from_world(
+        scope=parent,
+        world_oid=parent_world_after,
+        binding=handoff.binding,
+        changed_paths=handoff.changed_paths,
+    )
+    if existing is None:
+        write_retained_output_settlement(owner.store, settlement)
     return RetainedOutputSettlementResult(
         scope=retained.entry_scope,
         parent=parent,
@@ -590,6 +709,9 @@ def _write_application_settlement(
         parent_world_before=parent_world_before,
         parent_world_after=parent_world_after,
         settlement=settlement,
+        authority_operation_id=authority_operation_id,
+        authority_settlement_operation_id=authority_settlement_operation_id,
+        authority_outcome=authority_outcome,
     )
 
 
@@ -675,12 +797,3 @@ def _head_at(template_head: Any, new_head_oid: str) -> Any:
     from dataclasses import replace as _replace
 
     return _replace(template_head, head=new_head_oid)
-
-
-def _apply_operation_id(handoff_ref: str, settlement_ref: str) -> str:
-    from vcs_core._world_types import canonical_digest
-
-    digest = canonical_digest(
-        {"kind": _APPLICATION_SEMANTIC_OP, "handoff_ref": handoff_ref, "settlement_ref": settlement_ref}
-    )[:24]
-    return f"apply_retained_{digest}"

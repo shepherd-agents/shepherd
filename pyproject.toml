@@ -98,6 +98,9 @@ addopts = "--import-mode=importlib"
 # conftest (the former C4 aggregate-collection race).
 pythonpath = ["shepherd/packages/dialect/tests"]
 markers = [
+    "prepared_native: executes real prepared task registration or execution on a qualified host",
+    "workspace_smoke: minimal workspace-control checks",
+    "loopback: uses local sockets without internet access",
     "slow: marks tests as slow (>1s execution time)",
     "workspace_scenario: marks full workspace-control scenario/integration tests excluded from fast local dialect checks",
     "workspace_native_jail: marks workspace-control tests that require a proven native syscall jail",

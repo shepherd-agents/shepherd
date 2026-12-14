@@ -150,6 +150,10 @@ RUNTIME_FORBIDDEN_PREFIXES = (
 )
 
 RUNTIME_ALLOWED_CORE_PREFIXES = (
+    # Core owns the canonical input metadata (Input, InputMarker, Infer); runtime authoring re-exports
+    # the same objects from their defining module, never through the core root barrel. Decided in the
+    # September 18 readiness first wave; pinned by integration-tests/test_input_metadata_boundary.py.
+    "shepherd_core._infer",
     "shepherd_core.config",
     "shepherd_core.context.kernel",
     "shepherd_core.effects",
@@ -384,8 +388,6 @@ def _scan_public_scope_compat_imports(path: Path) -> list[str]:
         "FileExists",
         "InRange",
         "InlineStep",
-        "Input",
-        "InputMarker",
         "JudgePredicate",
         "LastWriteWins",
         "Matches",

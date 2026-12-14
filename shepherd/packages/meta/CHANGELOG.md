@@ -6,8 +6,8 @@
 - Continue with another task after combining disjoint proposals. Inspect an interrupted seal by full run ID.
 - Submit explicit task source or a unique import path. Producer attribution and linked execution are unsupported.
 - Start with a fresh workspace. Preserve earlier stores separately. Citation checking is outside this distribution.
-
-
+- Class reconstruction from source is disabled, including direct local loading.
+  Use declared local tasks or prepared registration.
 
 All notable changes to this project will be documented in this file.
 

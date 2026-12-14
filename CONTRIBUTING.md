@@ -65,41 +65,30 @@ the eventual PR stays reviewable and passes the gate suite cleanly.
 
 ## Releasing
 
-`shepherd-ai` is published to PyPI as a single bundled wheel assembled by
-[`packaging/shepherd-ai/build.py`](packaging/shepherd-ai/build.py). Releases are
-automated with GitHub Actions and PyPI **Trusted Publishing** — there are no API
-tokens to manage.
+The version in [the facade package](shepherd/packages/meta/pyproject.toml) determines
+the wheel, source distribution and matching Git tag. Start from a reviewed, green
+revision on `main`. Keep the two files together throughout qualification.
 
-**Versioning.** The git tag is the single source of truth: a tag `vX.Y.Z`
-publishes version `X.Y.Z` (the workflow strips the leading `v` and passes the
-rest to `build.py --version`). Follow [PEP 440](https://peps.python.org/pep-0440/);
-while the project is in early alpha, prefer pre-releases such as `0.1.3a1` so a
-plain `pip install shepherd-ai` stays a deliberate choice (`--pre` opts in). Tags
-are immutable — PyPI accepts each version exactly once.
-
-**Cut a release.** With `main` green and holding what you want to ship:
-
-```bash
-gh release create v0.1.3a1 --target main --generate-notes --prerelease
-```
-
-Publishing the release runs [`.github/workflows/release.yml`](.github/workflows/release.yml),
-which builds the wheel and uploads it to PyPI (gated by the `pypi` environment
-reviewer). Do **not** publish from a branch push — releases are keyed to the tag.
-
-**One-time setup (maintainers).** Before the first automated release:
-
-1. On [PyPI](https://pypi.org), add a **Trusted Publisher** (or *pending
-   publisher*) for `shepherd-ai` → repo `shepherd-agents/shepherd`, workflow
-   `release.yml`, environment `pypi`.
-2. In **Settings → Environments**, create a `pypi` environment with a required
-   reviewer.
-
-CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs `ruff check` on
-Linux plus `make baseline` and the quickstart test on macOS for every PR and push
-to `main`; add a Linux test lane once the portable "copy" carrier lands. For
-bleeding-edge installs between releases, a follow-up workflow can publish PEP 440
-dev builds (`X.Y.Z.devN`) to TestPyPI.
+1. Dispatch [the build](.github/workflows/release-build.yml) on that revision.
+   It has no publishing permission. Save the candidate manifest and digest from
+   the job summary independently of the uploaded files.
+2. Download that exact artifact by ID. Verify its hashes, install each distribution
+   in a fresh environment and run the installed checks, including the prepared
+   workflow on each supported platform. Retain the run, attempt, commit and results.
+   Rehearse [the handoff](.github/workflows/release.yml) on the same commit with
+   the single-line manifest and `publish` off. A replacement build needs new checks.
+3. Obtain release approval for that commit and pair. Protect release tags against
+   unauthorized creation, movement and deletion. Create the approved `vX.Y.Z` tag at
+   the exact commit and set the `pypi` environment variable `SHEPHERD_RELEASE_SHA256`
+   to the independently approved manifest digest.
+4. Dispatch the handoff on the tag with the same manifest and `publish` on.
+   Require a reviewer on the `pypi` environment and restrict deployments to
+   protected release tags. Configure PyPI Trusted Publishing for
+   `shepherd-agents/shepherd`, workflow `release.yml`, environment `pypi`.
+   The protected job fetches and verifies the original pair again before upload.
+5. Check both PyPI hashes and clean installs before announcing. If only one
+   file is present, stop and reconcile the exact uploaded bytes before any retry.
+   Never replace a published version or silently accept different bytes.
 
 ## Package-specific notes
 

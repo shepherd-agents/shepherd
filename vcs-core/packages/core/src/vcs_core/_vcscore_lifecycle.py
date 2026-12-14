@@ -1792,13 +1792,13 @@ def recover_authority_settlements(owner: VcsCore) -> tuple[str, ...]:
             workspace_pending.operation_id
             for workspace_pending in _owned_workspace_publication_pending_records(owner, pending_records)
         }
-        from vcs_core._retained_output_selection import retained_selection_authority_recovery_targets
+        from vcs_core._retained_output_selection import retained_output_authority_recovery_targets
 
-        retained_selection_journal_targets = tuple(
+        retained_output_journal_targets = tuple(
             target
             for pending in pending_records
-            if pending.transaction_kind == "retained_output_selection"
-            for target in retained_selection_authority_recovery_targets(
+            if pending.transaction_kind in {"retained_output_selection", "retained_output_application"}
+            for target in retained_output_authority_recovery_targets(
                 owner, pending, parent=_pending_parent_scope(owner, pending)
             )
         )
@@ -1807,7 +1807,7 @@ def recover_authority_settlements(owner: VcsCore) -> tuple[str, ...]:
             attempted="recover authority settlements",
             targets=(
                 *authority_settlement_recovery_targets(owner),
-                *retained_selection_journal_targets,
+                *retained_output_journal_targets,
                 *workspace_authority_recovery_targets(
                     owner,
                     operation_ids=owned_workspace_publication_operation_ids,
@@ -1970,25 +1970,6 @@ def _recover_one_authority_settlement(
     return recovered, ("discard", scope_name)
 
 
-# Per-kind recovery vocabulary for retained-output authority settlements (T1 D7): the future
-# settlement-action registry's recovery column (g10).
-_RETAINED_AUTHORITY_RECOVERY_VOCAB: dict[str, tuple[str, str, str, str]] = {
-    # kind -> (positive settlement, negative settlement, adopted reason code, discarded reason code)
-    "retained_output_selection": (
-        "selected",
-        "not_selected",
-        "selected_after_allowed_decision",
-        "recovered_before_retained_output_selection",
-    ),
-    "retained_output_application": (
-        "applied",
-        "not_applied",
-        "applied_after_allowed_decision",
-        "recovered_before_retained_output_application",
-    ),
-}
-
-
 def _retained_pending_settling_operation_id(pending: PendingAuthoritySettlement) -> str | None:
     if pending.transaction_kind == "retained_output_application":
         return pending.application_operation_id
@@ -2003,40 +1984,9 @@ def _recover_one_retained_output_authority_settlement(
         from vcs_core._retained_output_selection import recover_retained_selection_authority
 
         return recover_retained_selection_authority(owner, pending, parent=_pending_parent_scope(owner, pending))
-    positive, negative, adopted_reason, discarded_reason = _RETAINED_AUTHORITY_RECOVERY_VOCAB[pending.transaction_kind]
-    if pending.phase in {"adopted", "discarded"}:
-        return pending
-    if pending.settlement == negative:
-        return update_pending_authority_settlement(owner, pending, phase="discarded")
-    if pending.settlement != positive:
-        raise InvalidRepositoryStateError(
-            f"Cannot recover retained-output authority settlement {pending.settlement_operation_id!r}: "
-            f"unsupported settlement {pending.settlement!r}"
-        )
-    if pending.outcome != "allowed":
-        raise InvalidRepositoryStateError(
-            f"Cannot recover retained-output authority settlement {pending.settlement_operation_id!r}: "
-            f"non-allowed pending record requests {pending.transaction_kind}"
-        )
-    settling_operation_id = _retained_pending_settling_operation_id(pending)
-    if settling_operation_id is not None and owner._store.operation_id_exists(settling_operation_id):
-        recovered = update_pending_authority_settlement(
-            owner,
-            pending,
-            phase="adopted",
-            commit_outcome=positive,
-            reason_code=adopted_reason,
-        )
-    else:
-        recovered = update_pending_authority_settlement(
-            owner,
-            pending,
-            phase="discarded",
-            settlement=negative,
-            commit_outcome="commit_failed_non_authority",
-            reason_code=discarded_reason,
-        )
-    return recovered
+    from vcs_core._retained_output_application import recover_retained_application_authority
+
+    return recover_retained_application_authority(owner, pending, parent=_pending_parent_scope(owner, pending))
 
 
 def _authority_safe_discard_locked(owner: VcsCore, scope: ScopeInfo, parent: ScopeInfo) -> str:
