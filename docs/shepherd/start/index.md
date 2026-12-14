@@ -1,125 +1,86 @@
-# Getting Started
+# Getting started
 
 > Page status: release-ready
 > Source state: checked-example
-> Applies to: Shepherd v0.3.0
-> Owner: @docs-system-owner (TBD)
-> Validation: docs_src/quickstart/test_world_hero.py
+> Applies to: Shepherd v0.4.0
+> Owner: Shepherd maintainers
+> Validation: docs/_src/shepherd/quickstart/test_world_hero.py
 
-*Quickstart. This is the path that runs on the installed package, offline. For the mental model, see the concepts. For exact APIs, see the reference.*
+*Quickstart. Run a local task, then inspect a retained proposal in a prepared workspace.*
 
-Run one task, get its work back as a **retained output** — a proposal held
-beside your files — inspect it, and settle it. Deterministic, keyless, no
-network.
+**Early alpha.** Start with a fresh directory. Keep older stores and ordinary
+files intact. There is no migration path between these versions. Check the
+[host requirements](../roadmap.md) before preparing a workspace.
 
-## Install
+## Run a local task
+
+Activate a virtual environment with CPython 3.11–3.14. Choose CPython 3.12
+if you plan to continue to prepared tasks.
 
 ```bash
-pip install shepherd-ai
+python -m pip install shepherd-ai
+shepherd demo write offline-task > local.py
+python local.py
 ```
 
-Shepherd requires **Python 3.11+**. OS-level grant enforcement is executed on
-both macOS (Seatbelt) and Linux (Landlock); Windows is unsupported — use WSL.
-([Platform notes](../roadmap.md#platforms-030))
+```text
+world channel: retained outputs can be inspected before settlement
+```
 
-## Initialize a workspace
+This is trusted Python running with your own privileges. It needs no provider
+credentials, initialized project or prepared runtime.
 
-Shepherd runs inside an initialized workspace. Lead with `shepherd init`:
+## Prepare a workspace
+
+Use CPython 3.12 on ARM64 macOS with Seatbelt or ARM64 Linux with Landlock
+ABI 7 or later. Run Linux tasks unprivileged with no active capabilities.
+Choose a fresh directory.
 
 ```bash
 mkdir shepherd-demo && cd shepherd-demo
+shepherd runtime install
 shepherd init
+shepherd doctor
 ```
 
-## Run
+The installer downloads and verifies a pinned interpreter. For offline setup
+use `shepherd runtime install --archive PATH` with the matching archive.
+The readiness check assembles a scratch runtime and tests confined imports.
+Check `shepherd doctor --json` for failing or untested steps before continuing.
 
-Save this as `hero.py` in that directory and run `python hero.py`:
+## Inspect a proposed edit
+
+Save this script as `hero.py` in the initialized directory and run `python hero.py`.
 
 ```python
 --8<-- "quickstart/world_hero.py:hero"
 ```
-
-What happens, in order:
-
-- `@sp.task` declares the task: a signature plus docstring — the contract a
-  provider-run agent fulfils. The `repo: sp.GitRepo` parameter is a **writable
-  workspace handle**: the signature is the permission surface, and nothing
-  else authorizes the write. (Use `sp.May[sp.GitRepo, sp.ReadOnly]` when a
-  task should only read.)
-- `with sp.open(".") as workspace:` opens the initialized workspace and closes
-  it on exit. (On an uninitialized directory it raises — run `shepherd init`
-  first.)
-- `workspace.tasks.register(write_note)` registers the task object directly —
-  no source strings, no separate id.
-- `workspace.run(write_note, repo=..., topic=..., ...)` executes it as a
-  **retained run**, passing the task's own arguments as keywords.
-  `provider: "static"` is the deterministic offline provider, so this run is
-  reproducible and free; `"claude"` runs a live sandboxed agent instead (needs
-  the `claude` CLI and auth).
-- The work does **not** touch your files. It lands as a retained output; you
-  read its changeset and contents first, then settle it — `select()`,
-  `apply()`, `release()`, or `discard()` — exactly once.
-
-## Output
-
-Executed against the shipped 0.3.0 release (this exact transcript is what the
-page's test asserts):
 
 ```text
 ['NOTE.txt']
 Hello from a Shepherd retained output.
 ```
 
-## Inspect the record
+`register_source` submits the declaration for preparation. `workspace.run`
+uses the registered task ID. The static provider writes the supplied text in
+a retained output without a live request. This example uses advisory
+[placement](../concepts/placements.md). It does not test OS write restrictions.
 
-Every run leaves a durable trace you can read back from the CLI:
+The script releases the output after reading it. No `NOTE.txt` appears in
+the checkout. You can still inspect the retained bytes from another process.
 
 ```bash
 shepherd run list
-shepherd run show --latest
-shepherd run trace --latest --events
 shepherd run changeset --latest
+shepherd run changeset --latest --read NOTE.txt
 ```
 
-You can also fetch this same demo in script form with
-`shepherd demo write quickstart > quickstart_demo.py`, and a live-agent
-variant with `shepherd demo write agent-task` (see the
-[README](https://github.com/shepherd-agents/shepherd#quickstart)).
+The packaged variant uses a different filename. Run
+`shepherd demo write quickstart > demo.py` and `python demo.py` in a fresh
+prepared project, then read `SHEPHERD_QUICKSTART.txt` with the same CLI.
 
-## If it fails
+## Continue
 
-- **`WorkspaceControlError` from `sp.open(".")`** — the directory is not an
-  initialized Shepherd workspace. Run `shepherd init` there first.
-- **Ran the script twice in the same directory?** The second run refuses at
-  settlement with `InvalidRepositoryStateError` — the workspace already
-  carries the first run's selected state, and re-settling an identical result
-  fails closed. Start from a fresh directory when repeating the walkthrough.
-- **Looking for `with sp.workspace(model=...): my_task(...)`?** That ambient
-  direct-call shape is on the [roadmap](../roadmap.md), not in this release — nothing
-  serves that call yet, and a task that declares repository access
-  refuses the ambient call outright (`AmbientWorldAccessRefused`), pointing
-  you here. Retained runs, as above, are the shipped path.
-
-## Upgrading from 0.2.x
-
-0.3.0 modernizes the task syntax; three changes matter when upgrading:
-
-- **One behavior removal.** An *unannotated* parameter named `repo` is no
-  longer treated as a workspace handle — handles are keyed on the annotation
-  only. Annotate it (`repo: sp.GitRepo`) to keep it a handle, or pass an
-  ordinary value through `args={"repo": ...}` when `repo` is genuinely data.
-- **`register_source(...)` is no longer the way to define a task by hand.**
-  Write `@sp.task` and register the function object:
-  `workspace.tasks.register(fn)`. The source-text form remains for
-  machine-generated task code.
-- **Task arguments pass as keywords.** `workspace.run(task, repo=h,
-  topic="x")` replaces the `args={...}` dict; `args={...}` still works and is
-  the escape hatch when a task parameter shares a name with a run option.
-
-## Next
-
-- [Grant a task repo access](../guides/grant-repo-access.md) — read-only /
-  read-write grants per bound repository, enforced at the OS under a jailed
-  placement.
-- [Concepts: Tasks](../concepts/tasks.md) — the mental model.
-- [Roadmap](../roadmap.md) — what ships today vs. what is ahead.
+- [Grant a task repository access](../guides/grant-repo-access.md) to try a jailed Python body.
+- [Review and settle runs](../concepts/runs.md) to see how later tasks use accepted edits.
+- [Check the platform limits](../roadmap.md) before trying a live provider.

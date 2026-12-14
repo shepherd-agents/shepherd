@@ -223,13 +223,13 @@
     "handle": {
       "doc_hash": "856c9b51a72e8839",
       "kind": "function",
-      "signature": "handle(args = (), kwargs = {}) -> _HandleContext",
+      "signature": "handle(args: Any = (), kwargs: Any = {}) -> _HandleContext",
       "source": "shepherd_runtime.effects.handle"
     },
     "open": {
       "doc_hash": "0cea5311ba0bd634",
       "kind": "function",
-      "signature": "open(cwd: str | Path = '.', activate: bool = True, backend: str | None = None) -> ShepherdWorkspace",
+      "signature": "open(cwd: str | Path = '.', activate: bool = True, backend: Literal['clonefile', 'fuse', 'kernel', 'copy'] | None = None) -> ShepherdWorkspace",
       "source": "shepherd.open"
     },
     "task": {

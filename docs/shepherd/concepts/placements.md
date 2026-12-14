@@ -2,38 +2,29 @@
 
 > Page status: release-ready
 > Source state: shipped-source
-> Applies to: Shepherd v0.3.0
-> Owner: @docs-system-owner (TBD)
-> Validation: scripts/check_shepherd_docs.py
+> Applies to: Shepherd v0.4.0
+> Owner: Shepherd maintainers
+> Validation: docs/_system/scripts/check_shepherd_docs.py
 
-*Concept. The mental model behind Shepherd. Steps live in the quickstart, signatures in the reference.*
+*Concept. Placement determines how the task runs and which restrictions the host enforces.*
 
-A **placement** decides *where* a run's body executes, and therefore whether its
-[permission grants](permissions.md) are enforced by the operating system or only recorded as
-advisory. It is a per-run choice on `workspace.run`:
+| Execution | What to rely on |
+| --- | --- |
+| Local Python | The script has your own privileges. Only run trusted code. |
+| `placement="advisory"` | Shepherd records the requested policy. This placement provides no OS boundary for task writes. |
+| `placement="jail"` | Seatbelt on macOS or Landlock on Linux enforces writable roots. An unavailable jail prevents the run. |
 
-```python
-run = workspace.run(task, bindings={...}, placement="jail")
-```
+The [quickstart](../start/index.md) uses an advisory static provider to
+produce a deterministic note. The [repository access guide](../guides/grant-repo-access.md)
+uses a jailed Python body. Registration includes confined preparation even
+for a later advisory run. Both paths need the [prepared host](../roadmap.md).
 
-## The three placements
+## Check what ran
 
-- **`"jail"`** — run the body in the native syscall jail (macOS Seatbelt; Linux Landlock). The
-  run's writable roots are compiled from its grants and enforced by the OS: a write outside a
-  `ReadWrite`-granted root is refused at the syscall. `jail` **fails closed** — if the host
-  cannot establish a monitor, the run refuses rather than silently downgrading.
-- **`"advisory"`** — run the body in-process without a jail. Grants are **recorded but not
-  enforced by the OS**; the run's `enforcement` reads `advisory`, accurately, so a reader can never
-  mistake it for jailed. Useful as a fast dev lane on hosts without a jail.
-- **`"auto"`** (default) — use the native jail on a jail-capable host, and record advisory
-  execution otherwise. `auto` never fails closed: it degrades to advisory *visibly*.
+Use `shepherd doctor` before registration. It assembles a scratch runtime
+and checks confined imports without downloading an interpreter or calling
+a provider. Read `shepherd doctor --json` for individual check results.
 
-The enforcement claim in [Permissions](permissions.md) — "refused at the syscall" — holds on a
-**jailed** placement. On `advisory`, the same grant is a recorded intention, not an OS-enforced
-boundary. The run record carries which placement resolved, so the distinction is always legible
-after the fact.
-
-!!! note "Scope (0.3.0)"
-    Native jail enforcement is executed on both macOS Seatbelt and Linux Landlock.
-    Placement selects the execution boundary for the workspace/Git substrate; remote and cloud
-    placements are out of this cut.
+After a run, inspect `shepherd run show --latest` for the enforcement mode
+and its basis. Read the [permissions](permissions.md) separately to see
+which directories the task requested.

@@ -2,95 +2,62 @@
 
 > Page status: release-ready
 > Source state: shipped-source
-> Applies to: Shepherd v0.3.0
-> Owner: @docs-system-owner (TBD)
-> Validation: scripts/check_shepherd_docs.py
+> Applies to: Shepherd v0.4.0
+> Owner: Shepherd maintainers
+> Validation: docs/_system/scripts/check_shepherd_docs.py
 
-*Concept. The mental model behind Shepherd. Steps live in the tutorial, signatures in the reference.*
+*Concept. Inspect a proposal, decide once and continue from the selected state.*
 
-Running a [task](tasks.md) gives you more than a result. Every execution
-produces a **run**, the durable record of that one execution: what was sent,
-what came back, what was decided along the way, and what was produced besides
-the answer. The result is one part of the record, not the whole story.
+## Inspect a run
 
-## One execution, fully recorded
-
-A run carries four things worth naming:
-
-- **The outcome.** Every run ends in exactly one of four shapes, it
-  *finished* with a value, *failed* with an error, was *exhausted* when a
-  budget ran out, or was *stopped* by a cancellation. All four are values you
-  can inspect; none is a stack trace you have to scrape.
-- **The trace.** The ordered record of every boundary crossing.
-- **Artifacts.** Side-channel outputs the task chose to keep.
-- **Usage.** What the run cost.
-
-The record survives every ending. A failed run is not an absence of
-information, it is *more* information: everything up to the failure, kept.
-
-## The trace: debugging is reading, not guessing
-
-You cannot set a breakpoint inside the model; there is no body to step
-through. What you have instead is the complete, ordered sequence of
-everything that crossed the boundary, every [effect](effects.md) the task
-performed, every model request and response, every nested task call, every
-artifact emission.
-
-```python
-run = workspace.run(review_change, repo=workspace.git_repo(), diff=diff)
-print(run.status)                 # the run's outcome
-cs = run.changeset()              # what it produced, as a read-only view
-print(cs.changed_paths)
-```
-
-From the CLI you read the same run's trace and changeset by reference:
+A retained run records a proposal alongside the managed workspace. Start
+with its status, execution evidence and changed paths.
 
 ```bash
-shepherd run trace <run-ref>           # the ordered record of every boundary crossing
-shepherd run changeset <run-ref>       # what it produced (read-only)
+shepherd run list --json
+shepherd run show --latest
+shepherd run changeset --latest
 ```
 
-So debugging changes character. The question is no longer "can I reproduce
-this under a debugger?" but "what does the record say was actually sent, and
-what actually came back?" Forensics rather than archaeology: the evidence was
-collected at the moment it happened, not reconstructed afterward.
+When a trace is available, `shepherd run trace --latest --events` shows its
+recorded events. Use `shepherd run changeset RUN_ID --read PATH` to inspect
+a specific file. Recheck the exact run before deciding if other work has
+started since your last inspection.
 
-## Artifacts: what a task keeps besides the answer
+## Make one decision
 
-Some tasks produce things callers want alongside the return value, the full
-audit behind a one-paragraph summary, a generated report, a patch. Those are
-**artifacts**: emitted from inside the task, collected on the run, and
-distinct from the return value by design. The return value is what the
-*caller* consumes; artifacts are what reviewers, auditors, and downstream
-tools consume. They persist across all four endings, a cancelled run keeps
-everything it had emitted up to the moment it stopped.
+Use a full run ID from the JSON listing for settlement. Each successful
+decision consumes the whole retained output once.
 
-## Runs make tasks comparable, and replayable
+| Command | Decision |
+| --- | --- |
+| `shepherd run select RUN_ID` | Accept the result on its original basis. |
+| `shepherd run apply RUN_ID` | Merge disjoint edits when the managed workspace has advanced. |
+| `shepherd run release RUN_ID` | Finish review without advancing the workspace. The quickstart demonstrates retained reads afterward. |
+| `shepherd run discard RUN_ID` | Decline the proposal. This records the decision without promising erasure. |
 
-Because the record is data, runs compose with ordinary reasoning:
+For example, two tasks start from the same state and propose `A.txt` and
+`B.txt`. Select the first and apply the second. A third task now sees both
+files. A conflicting edit to `A.txt` can be refused and left unconsumed.
+The [continuation example](https://github.com/shepherd-agents/shepherd/blob/main/examples/workspace-handles/continue_after_apply.py)
+demonstrates these decisions across process restarts.
 
-- **Compare.** Two runs of the same task, different model, different
-  docstring wording, different day, are two values. Diff their traces,
-  compare their outcomes side by side. "Did the upgrade change behavior?"
-  becomes a question about two records, not two recollections.
-- **Replay** *(direction, not yet a shipped API)*. Because the record is
-  complete, ordered, and typed, a recorded exchange can in principle stand in
-  for the live model — the structure the trace captures is what
-  branch-and-replay machinery builds on. The deterministic provider gives you
-  the reproducibility half of this today; a public replay API is future work.
+## Update the checkout
 
-## What a run is not
+Preview the file operations with `vcs-core push --dry-run`. Review any
+changes in your ordinary files first. When ready, run `vcs-core push`.
+This is a local checkout operation and does not publish to a Git remote.
 
-- **Not a log file.** Logs are best-effort strings someone remembered to
-  print. The trace is complete by construction, boundary crossings are
-  effects, and effects are recorded, and every entry is a typed value.
-- **Not just the return value.** Treating the value as the whole output
-  throws away the evidence. The run *is* the output; the value is its
-  headline.
+## After an interruption
 
-## Where runs sit
+- **Unfinished seal.** Inspect `shepherd run repair --seal RUN_ID`. If it
+  identifies an unsealed child you intend to abandon, repeat with `--cancel`.
+  This archives the child and cancels its run. It cannot settle a retained
+  proposal.
+- **Interrupted checkout.** Preserve your files and the workspace store.
+  `vcs-core recover-materialization --mode verify` checks the original
+  target without writing checkout files. Use `--mode repair` to resume.
+  If a path has drifted, inspect and preserve your edits before resolving
+  the mismatch. `--mode force` refuses incomplete work.
 
-A [task](tasks.md) declares; the run records; the run's world output is
-governed by [permissions](permissions.md) and settled explicitly. The
-[quickstart](../start/index.md) has you reading your first trace within
-minutes of your first run.
+See the [CLI reference](../reference/cli.md) for command options.

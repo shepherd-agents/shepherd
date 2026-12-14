@@ -1,0 +1,92 @@
+{
+  "commands": [
+    {
+      "name": "shepherd",
+      "help": "Usage: shepherd [OPTIONS] COMMAND [ARGS]...\n\n  Shepherd — effect-based AI agent framework.\n\nOptions:\n  --version  Show the version and exit.\n  --help     Show this message and exit.\n\nCommands:\n  demo     Emit checked-in quickstart demo scripts.\n  doctor   Check workspace access, assemble a scratch runtime and test...\n  init     Initialize PATH as a Shepherd workspace.\n  package  Create and manage Shepherd extension packages.\n  run      Inspect runs and settle retained outputs; start is a fenced...\n  runtime  Manage the interpreter used by prepared tasks.\n  task     Manage and inspect task-library entries."
+    },
+    {
+      "name": "shepherd demo",
+      "help": "Usage: shepherd demo [OPTIONS] COMMAND [ARGS]...\n\n  Emit checked-in quickstart demo scripts.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  write  Write demo NAME to standard output."
+    },
+    {
+      "name": "shepherd demo write",
+      "help": "Usage: shepherd demo write [OPTIONS] {agent-task|claude-readme|offline-\n                           task|quickstart|world-channel}\n\n  Write demo NAME to standard output.\n\nOptions:\n  --help  Show this message and exit."
+    },
+    {
+      "name": "shepherd runtime",
+      "help": "Usage: shepherd runtime [OPTIONS] COMMAND [ARGS]...\n\n  Manage the interpreter used by prepared tasks.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  install  Install or repair the verified interpreter layer for this host."
+    },
+    {
+      "name": "shepherd runtime install",
+      "help": "Usage: shepherd runtime install [OPTIONS]\n\n  Install or repair the verified interpreter layer for this host.\n\n  Requires CPython 3.12 on a supported ARM64 host. Downloads the pinned\n  release if needed. Local offline tasks do not need this step.\n\nOptions:\n  --archive FILE  Verify a local copy of the pinned archive instead of\n                  downloading it.\n  --help          Show this message and exit."
+    },
+    {
+      "name": "shepherd init",
+      "help": "Usage: shepherd init [OPTIONS] [PATH]\n\n  Initialize PATH as a Shepherd workspace.\n\n  This creates or reuses ``.vcscore`` in PATH, validates the workspace-control\n  substrate, and leaves ordinary Git history untouched. Use ``sp package init\n  NAME`` for package scaffolding.\n\nOptions:\n  --backend [auto|clonefile|fuse|kernel|copy]\n                                  Filesystem carrier backend to validate with.\n                                  [default: auto]\n  --adopt [none|git-head|worktree]\n                                  Record an existing project baseline into\n                                  Shepherd custody.  [default: worktree]\n  --init-git / --no-init-git      Initialize a Git repository when PATH is not\n                                  already inside one.  [default: init-git]\n  --help                          Show this message and exit."
+    },
+    {
+      "name": "shepherd doctor",
+      "help": "Usage: shepherd doctor [OPTIONS] [COMMAND] [ARGS]...\n\n  Check workspace access, assemble a scratch runtime and test confined\n  imports.\n\n  Checks the prepared quickstart. No downloads or provider calls are made.\n  Local offline tasks do not require a prepared runtime.\n\nOptions:\n  --json                          Emit machine-readable readiness JSON.\n  --backend [auto|clonefile|fuse|kernel|copy]\n                                  Workspace backend to validate.  [default:\n                                  auto]\n  --help                          Show this message and exit.\n\nCommands:\n  claude  Check whether the live Claude runtime lane is available."
+    },
+    {
+      "name": "shepherd doctor claude",
+      "help": "Usage: shepherd doctor claude [OPTIONS]\n\n  Check whether the live Claude runtime lane is available.\n\nOptions:\n  --json                          Emit machine-readable readiness JSON.\n  --backend [auto|clonefile|fuse|kernel|copy]\n                                  Workspace backend to validate.  [default:\n                                  auto]\n  --probe                         Check Claude CLI auth under Shepherd's\n                                  scrubbed config/seeding conditions (reaches\n                                  the network; may briefly call the model).\n                                  Not a jailed run.\n  --help                          Show this message and exit."
+    },
+    {
+      "name": "shepherd task",
+      "help": "Usage: shepherd task [OPTIONS] COMMAND [ARGS]...\n\n  Manage and inspect task-library entries.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  list      List task summaries from the selected task ledger.\n  register  Register a task import path as an active task version.\n  resolve   Resolve a task ref to an exact artifact lock.\n  show      Show one task definition and its signature/permission surface."
+    },
+    {
+      "name": "shepherd task register",
+      "help": "Usage: shepherd task register [OPTIONS] SOURCE\n\n  Register a task import path as an active task version.\n\nOptions:\n  --task-id TEXT      Task id to record; defaults to the import path with ':'\n                      replaced by '.'.\n  --may-default TEXT  Default may profile recorded for future runs.\n  --metadata TEXT     JSON object metadata.  [default: {}]\n  --help              Show this message and exit."
+    },
+    {
+      "name": "shepherd task show",
+      "help": "Usage: shepherd task show [OPTIONS] TASK_REF\n\n  Show one task definition and its signature/permission surface.\n\nOptions:\n  --json  Emit the raw JSON payload.\n  --help  Show this message and exit."
+    },
+    {
+      "name": "shepherd run",
+      "help": "Usage: shepherd run [OPTIONS] COMMAND [ARGS]...\n\n  Inspect runs and settle retained outputs; start is a fenced compatibility\n  entry point.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  apply                           Apply one retained run output onto...\n  changeset                       Inspect the read-only changeset view...\n  discard                         Discard one retained run output as...\n  list                            List run summaries from the selected...\n  output-citations                List raw run-ledger output citations...\n  outputs                         List product run outputs after...\n  publish-retained-workspace-output\n                                  Publish or repair the retained...\n  release                         Release one retained run output...\n  repair                          Reclaim orphaned operation refs left...\n  select                          Select one retained run output into...\n  show                            Show one run record from the...\n  start                           Run the fenced compatibility start...\n  trace                           Print the materialized trace...\n  trace-revision                  Print the run-trace summary for one...\n  vcscore                         Show the vcs-core citations carried..."
+    },
+    {
+      "name": "shepherd run list",
+      "help": "Usage: shepherd run list [OPTIONS]\n\n  List run summaries from the selected run ledger.\n\nOptions:\n  --status TEXT        Only include runs with this status.\n  --task-id TEXT       Only include runs for this task id.\n  --max-count INTEGER  Return at most this many latest runs.\n  --json               Emit the raw JSON payload.\n  --help               Show this message and exit."
+    },
+    {
+      "name": "shepherd run changeset",
+      "help": "Usage: shepherd run changeset [OPTIONS] [RUN_REF]\n\n  Inspect the read-only changeset view for one retained run output.\n\nOptions:\n  --trace-store FILE\n  --output-name TEXT  Run output name to inspect.  [default: workspace]\n  --binding TEXT      Only include outputs for this binding.\n  --state TEXT        Only include outputs with this retained-output state.\n  --latest            Inspect the latest run.\n  --read PATH         Print one changed file's content instead of the summary.\n  --json              Emit the raw JSON payload.\n  --help              Show this message and exit."
+    },
+    {
+      "name": "shepherd run select",
+      "help": "Usage: shepherd run select [OPTIONS] RUN_REF\n\n  Select one retained run output into its live parent world.\n\nOptions:\n  --trace-store FILE\n  --output-name TEXT  Run output name to settle.  [default: workspace]\n  --binding TEXT      Only include outputs for this binding.\n  --help              Show this message and exit."
+    },
+    {
+      "name": "shepherd run apply",
+      "help": "Usage: shepherd run apply [OPTIONS] RUN_REF\n\n  Apply one retained run output onto its (possibly advanced) parent world.\n\n  Whole-output three-way settlement: succeeds only when the run's delta and\n  the parent's changes since the fork basis are path-disjoint; fails closed on\n  any overlap (use release/discard, or re-run against the current parent).\n\nOptions:\n  --trace-store FILE\n  --output-name TEXT  Run output name to settle.  [default: workspace]\n  --binding TEXT      Only include outputs for this binding.\n  --help              Show this message and exit."
+    },
+    {
+      "name": "shepherd run release",
+      "help": "Usage: shepherd run release [OPTIONS] RUN_REF\n\n  Release one retained run output without selecting it.\n\nOptions:\n  --trace-store FILE\n  --output-name TEXT  Run output name to settle.  [default: workspace]\n  --binding TEXT      Only include outputs for this binding.\n  --help              Show this message and exit."
+    },
+    {
+      "name": "shepherd run discard",
+      "help": "Usage: shepherd run discard [OPTIONS] RUN_REF\n\n  Discard one retained run output as explicit non-application.\n\nOptions:\n  --trace-store FILE\n  --output-name TEXT  Run output name to settle.  [default: workspace]\n  --binding TEXT      Only include outputs for this binding.\n  --help              Show this message and exit."
+    },
+    {
+      "name": "shepherd run repair",
+      "help": "Usage: shepherd run repair [OPTIONS]\n\n  Reclaim orphaned operation refs left by an interrupted run.\n\n  A run interrupted by Ctrl-C, a kill, or a crash can leave an orphaned\n  operation ref that blocks the next run. Starting another run reclaims it\n  automatically; this command does it explicitly. Scopes remain untouched\n  unless --seal RUN_ID and --cancel identify a verified interrupted child.\n  Inspect with --seal first.\n\nOptions:\n  --json         Emit the result as JSON.\n  --seal RUN_ID  Inspect an interrupted seal by full run ID.\n  --cancel       Archive that unsealed child and cancel the run.\n  --help         Show this message and exit."
+    },
+    {
+      "name": "vcs-core push",
+      "help": "Usage: vcs-core push [OPTIONS]\n\n  Materialize accepted workspace state and pending substrate operations.\n\n  Workspace selection and physical materialization are separate. Stop the\n  active session before push. Physical drift refuses before destructive\n  writes; completion records the exact verified target, including after\n  recovery.\n\nOptions:\n  --dry-run     Preview without executing\n  --up-to TEXT  Stop before phase (auto, compensable, none)\n  --help        Show this message and exit."
+    },
+    {
+      "name": "vcs-core recover-materialization",
+      "help": "Usage: vcs-core recover-materialization [OPTIONS] [PATH]\n\n  Recover dirty-push and materialization-run state.\n\nOptions:\n  --mode [repair|verify|force]  Filesystem runs: repair resumes the original\n                                target; verify checks without file writes;\n                                force refuses incomplete work.  [default:\n                                repair]\n  --help                        Show this message and exit."
+    },
+    {
+      "name": "shepherd package",
+      "help": "Usage: shepherd package [OPTIONS] COMMAND [ARGS]...\n\n  Create and manage Shepherd extension packages.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  init  Create a new Shepherd package."
+    }
+  ]
+}

@@ -13,31 +13,31 @@ reference:
   verify: scripts/gen_shepherd_api_inventory.py --check # drift gate
   pages:
     - docs/shepherd/reference/api/*.md # enumerated from the code facade (__all__)
-    - docs/shepherd/reference/cli.md # from `shepherd --help` (fixture until the CLI ships)
+    - docs/shepherd/reference/cli.md # from installed command help via scripts/gen_cli_reference.py
 
 authored:
-  # --- shipped/promoted (release-ready, public) ---
-  - {page: docs/shepherd/index.md, title: Home}
-  - {page: docs/shepherd/start/index.md, title: Getting Started, code: docs/_src/shepherd/quickstart/world_hero.py, test: docs/_src/shepherd/quickstart/test_world_hero.py}
-  - {page: docs/shepherd/tutorials/first-shepherd-app.md, title: First Shepherd app, code: docs/_src/shepherd/tutorials/first_app/app.py, test: docs/_src/shepherd/tutorials/first_app/test_first_app.py}
-  - {page: docs/shepherd/concepts/tasks.md, title: Tasks}
-  - {page: docs/shepherd/reference/source-state.md, title: Source-state ledger}
-  - {page: docs/shepherd/workflows/index.md, title: Workflows (operator)}
-  # --- start / landing scaffolds ---
-  - {page: docs/shepherd/start/install.md, title: Install}
-  - {page: docs/shepherd/tutorials/index.md, title: Tutorials (landing)}
+  # Public authored pages. The CLI reference is generated above.
+  - {page: docs/shepherd/index.md, title: Home, code: docs/_src/shepherd/quickstart/world_hero.py, test: docs/_src/shepherd/quickstart/test_world_hero.py}
+  - {page: docs/shepherd/start/index.md, title: Getting started, code: docs/_src/shepherd/quickstart/world_hero.py, test: docs/_src/shepherd/quickstart/test_world_hero.py}
   - {page: docs/shepherd/concepts/index.md, title: Concepts (landing)}
-  - {page: docs/shepherd/guides/index.md, title: Guides (landing)}
-  - {page: docs/shepherd/reference/index.md, title: Reference (landing)}
-  # --- concept scaffolds (paradigm) ---
+  - {page: docs/shepherd/concepts/tasks.md, title: Tasks}
   - {page: docs/shepherd/concepts/effects.md, title: Effects}
   - {page: docs/shepherd/concepts/runs.md, title: Runs}
-  - {page: docs/shepherd/concepts/workspaces.md, title: Workspaces}
-  # --- concept scaffolds (product surface) ---
-  - {page: docs/shepherd/concepts/providers.md, title: Providers}
   - {page: docs/shepherd/concepts/placements.md, title: Placements}
-  - {page: docs/shepherd/concepts/runtime-substrate.md, title: Runtime substrate}
   - {page: docs/shepherd/concepts/permissions.md, title: Permissions}
+  - {page: docs/shepherd/guides/index.md, title: Guides (landing)}
+  - {page: docs/shepherd/guides/grant-repo-access.md, title: Grant repository access, code: docs/_src/shepherd/quickstart/grants.py, test: docs/_src/shepherd/quickstart/test_world_hero.py}
+  - {page: docs/shepherd/roadmap.md, title: Release scope and roadmap}
+  # Reviewer-only pages
+  - {page: docs/shepherd/start/install.md, title: Install}
+  - {page: docs/shepherd/tutorials/index.md, title: Tutorials (landing)}
+  - {page: docs/shepherd/tutorials/first-shepherd-app.md, title: First Shepherd app, code: docs/_src/shepherd/tutorials/first_app/app.py, test: docs/_src/shepherd/tutorials/first_app/test_first_app.py}
+  - {page: docs/shepherd/reference/index.md, title: Reference (landing)}
+  - {page: docs/shepherd/reference/source-state.md, title: Source-state ledger}
+  - {page: docs/shepherd/workflows/index.md, title: Workflows (operator)}
+  - {page: docs/shepherd/concepts/workspaces.md, title: Workspaces}
+  - {page: docs/shepherd/concepts/providers.md, title: Providers}
+  - {page: docs/shepherd/concepts/runtime-substrate.md, title: Runtime substrate}
   - {page: docs/shepherd/concepts/workflows.md, title: Workflows (concept)}
   # --- guide scaffolds (list) ---
   - {page: docs/shepherd/guides/configure-provider.md, title: Configure a provider}

@@ -1,81 +1,63 @@
-# Grant a task write access to a repository
+# Grant a task repository access
 
 > Page status: release-ready
-> Source state: shipped-source
-> Applies to: Shepherd v0.3.0
-> Owner: @docs-system-owner (TBD)
-> Validation: shepherd/packages/dialect/tests/test_lane_c_acceptance_gate.py
+> Source state: checked-example
+> Applies to: Shepherd v0.4.0
+> Owner: Shepherd maintainers
+> Validation: docs/_src/shepherd/quickstart/test_world_hero.py
 
-*How-to guide. New to Shepherd? Start with the quickstart. For exact APIs, see the reference.*
+*How-to guide. Give a jailed task one writable directory and one read-only directory.*
 
-**Job.** Give a task read-write access to one bound repository and read-only
-access to another, so a violation is refused by the operating system — not
-caught by convention. This is the per-binding signature-grant surface
-(the mental model, including the bare `repo: GitRepo` writable shorthand, is
-in [Permissions](../concepts/permissions.md)).
+## Prepare two directories
 
-## 1. Declare the grants in the signature
+Use a [prepared interpreter](../start/index.md#prepare-a-workspace) and a
+fresh project. Put a file in each directory before initialization so Shepherd
+can adopt both roots as part of the starting workspace.
 
-Each parameter carries a grant. `docs` may be read but not written; `backend`
-is a writable root:
-
-```python
-from shepherd import task, May, GitRepo, ReadOnly, ReadWrite
-
-@task
-def apply_documented_fix(
-    docs:    May[GitRepo, ReadOnly],   # read-only: writes refused at the OS
-    backend: May[GitRepo, ReadWrite],  # writable root
-    issue:   str,
-) -> None: ...
+```bash
+mkdir project && cd project
+mkdir docs backend
+echo '# project' > docs/guide.md
+echo '# project' > backend/app.py
 ```
 
-Reading the signature *is* reading the permission surface. `shepherd task show
-apply_documented_fix` renders it expanded (`docs read-only / backend read-write`).
+## Register and run the task
 
-## 2. Bind the repositories by name
-
-Bound roots must be **disjoint** — Shepherd refuses overlapping or nested binds
-at bind time, so every managed path belongs to exactly one binding:
+Save the following script as `grants.py` **before** initialization. This
+includes it in the starting checkout so a later push can verify your files.
 
 ```python
-docs    = ws.bind(root="docs/",    name="docs")     # returns a GitRepo value
-backend = ws.bind(root="backend/", name="backend")
+--8<-- "quickstart/grants.py:grants"
 ```
 
-## 3. Run on a jailed placement
+Initialize the workspace, check readiness and run the script.
 
-Pass the bound repositories by name, and choose a jailed [placement](../concepts/placements.md)
-so the grants are enforced by the OS rather than merely recorded:
-
-```python
-run = ws.run(
-    apply_documented_fix,
-    bindings={"docs": docs, "backend": backend},
-    issue="#142",
-    placement="jail",          # writable roots compiled from the grants; Seatbelt/Landlock
-)
+```bash
+shepherd init --adopt worktree
+shepherd doctor
+python grants.py
 ```
 
-A write to `docs/` — or to any managed path not covered by a `ReadWrite` grant —
-is refused at the syscall, before the last undo point. On a jail-less host,
-`placement="jail"` fails closed rather than downgrading silently.
+The declaration requests read access to `docs` and read-write access to
+`backend`. The two `bind` calls supply disjoint roots. Duplicate names and
+overlapping roots are refused. The jailed placement enforces writable roots
+using Seatbelt or Landlock. Inspect the resolved grants with
+`shepherd task show docs.fix`.
 
-## 4. Inspect and settle
+## Check the result
 
-Review what the run produced per binding, then settle its retained output once:
+The script prints the enforcement mode, the backend changeset and the proposed
+file contents.
 
-```python
-cs = run.changeset(name="backend")   # a read-only view of one binding's delta
-print(cs.changed_paths)
-ws.select(run.output())              # keep it; or ws.release(...) / ws.discard(...)
+```text
+jail
+('backend/candidate.py',)
+# fix for #142
 ```
 
-Settlement is **consume-once**: after one of `select` / `apply` / `release` /
-`discard` records its outcome, the others refuse for that output.
-
-!!! note "Scope (0.3.0)"
-    Grants are whole-profile per binding (a bound repository is entirely
-    writable or entirely read-only). Enforcement is executed on both macOS
-    Seatbelt and Linux Landlock. Sub-root / `where(path=…)` grants are not
-    part of this cut.
+The binding filter changes what you inspect. Selection accepts the **whole**
+output once. A later task can now read the selected file, while your checkout
+still lacks `backend/candidate.py`. Use `vcs-core push --dry-run` to preview
+the checkout update. The preview reports one operation. When you are ready,
+`vcs-core push` writes the new file. See [Runs](../concepts/runs.md) for
+more about checkout and recovery.

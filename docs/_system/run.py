@@ -91,7 +91,7 @@ def check(do_regen: bool) -> None:
     say("== workflow-fixture check ==")
     py("check_shepherd_docs_workflows.py")
 
-    say("== documented examples (simulated offline provider) ==")
+    say("== example tests (set SHEPHERD_DOCS_PYTHON for installed examples) ==")
     uv("pytest", "../_src/shepherd", "-q")
 
     say("== strict builds: public (default-deny) + internal (full) ==")

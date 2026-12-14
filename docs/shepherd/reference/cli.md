@@ -1,26 +1,19 @@
 # CLI
 
 > Page status: release-ready
-> Source state: shipped-source
-> Applies to: Shepherd v0.3.0
-> Owner: @docs-system-owner (TBD)
-> Validation: scripts/gen_cli_reference.py --check
+> Source state: checked-fixture
+> Applies to: Shepherd v0.4.0
+> Owner: Shepherd maintainers
+> Validation: docs/_system/scripts/gen_cli_reference.py --check
 
-*Reference. Exact, generated facts. The mental model lives in concepts, recipes in guides.*
+*Reference. These help blocks come from installed commands.*
 
-The `shepherd` command (also installed as `sp`) ships in 0.3.0. The help blocks
-below are captured verbatim from the shipped CLI. Read-only listings accept
-`--json` for a durable machine payload.
+Start with the [quickstart](../start/index.md). Use `shepherd run list --json`
+to find a full run ID. You can inspect the latest changeset with `--latest`.
+Use the exact ID for a decision. Only one decision can consume an output.
 
-**Read vs. settle — the identity rule.** Read commands (`show`, `changeset`,
-`trace`, …) accept selectors: `--latest` and a unique short run-id prefix.
-Settlement commands (`select` / `apply` / `release` / `discard`) require an
-*exact* run identity and reject selectors. Settlement is consume-once: after one
-records its outcome, the others refuse for that output.
-
-`run start` is a fenced compatibility entry point, not the normal launch path —
-it fails closed unless `SHEPHERD_ENABLE_FENCED_RUN_START=1` is set. The sanctioned
-Python launch is `workspace.run(...)`.
+[Selecting or applying](../concepts/runs.md) advances the managed workspace.
+To update your checkout, first preview the effect with `vcs-core push --dry-run`.
 
 ## `shepherd`
 
@@ -35,11 +28,176 @@ Options:
 
 Commands:
   demo     Emit checked-in quickstart demo scripts.
-  doctor   Check whether the current directory is ready for the quickstart.
+  doctor   Check workspace access, assemble a scratch runtime and test...
   init     Initialize PATH as a Shepherd workspace.
   package  Create and manage Shepherd extension packages.
   run      Inspect runs and settle retained outputs; start is a fenced...
+  runtime  Manage the interpreter used by prepared tasks.
   task     Manage and inspect task-library entries.
+```
+
+## `shepherd demo`
+
+```text
+Usage: shepherd demo [OPTIONS] COMMAND [ARGS]...
+
+  Emit checked-in quickstart demo scripts.
+
+Options:
+  --help  Show this message and exit.
+
+Commands:
+  write  Write demo NAME to standard output.
+```
+
+## `shepherd demo write`
+
+```text
+Usage: shepherd demo write [OPTIONS] {agent-task|claude-readme|offline-
+                           task|quickstart|world-channel}
+
+  Write demo NAME to standard output.
+
+Options:
+  --help  Show this message and exit.
+```
+
+## `shepherd runtime`
+
+```text
+Usage: shepherd runtime [OPTIONS] COMMAND [ARGS]...
+
+  Manage the interpreter used by prepared tasks.
+
+Options:
+  --help  Show this message and exit.
+
+Commands:
+  install  Install or repair the verified interpreter layer for this host.
+```
+
+## `shepherd runtime install`
+
+```text
+Usage: shepherd runtime install [OPTIONS]
+
+  Install or repair the verified interpreter layer for this host.
+
+  Requires CPython 3.12 on a supported ARM64 host. Downloads the pinned
+  release if needed. Local offline tasks do not need this step.
+
+Options:
+  --archive FILE  Verify a local copy of the pinned archive instead of
+                  downloading it.
+  --help          Show this message and exit.
+```
+
+## `shepherd init`
+
+```text
+Usage: shepherd init [OPTIONS] [PATH]
+
+  Initialize PATH as a Shepherd workspace.
+
+  This creates or reuses ``.vcscore`` in PATH, validates the workspace-control
+  substrate, and leaves ordinary Git history untouched. Use ``sp package init
+  NAME`` for package scaffolding.
+
+Options:
+  --backend [auto|clonefile|fuse|kernel|copy]
+                                  Filesystem carrier backend to validate with.
+                                  [default: auto]
+  --adopt [none|git-head|worktree]
+                                  Record an existing project baseline into
+                                  Shepherd custody.  [default: worktree]
+  --init-git / --no-init-git      Initialize a Git repository when PATH is not
+                                  already inside one.  [default: init-git]
+  --help                          Show this message and exit.
+```
+
+## `shepherd doctor`
+
+```text
+Usage: shepherd doctor [OPTIONS] [COMMAND] [ARGS]...
+
+  Check workspace access, assemble a scratch runtime and test confined
+  imports.
+
+  Checks the prepared quickstart. No downloads or provider calls are made.
+  Local offline tasks do not require a prepared runtime.
+
+Options:
+  --json                          Emit machine-readable readiness JSON.
+  --backend [auto|clonefile|fuse|kernel|copy]
+                                  Workspace backend to validate.  [default:
+                                  auto]
+  --help                          Show this message and exit.
+
+Commands:
+  claude  Check whether the live Claude runtime lane is available.
+```
+
+## `shepherd doctor claude`
+
+```text
+Usage: shepherd doctor claude [OPTIONS]
+
+  Check whether the live Claude runtime lane is available.
+
+Options:
+  --json                          Emit machine-readable readiness JSON.
+  --backend [auto|clonefile|fuse|kernel|copy]
+                                  Workspace backend to validate.  [default:
+                                  auto]
+  --probe                         Check Claude CLI auth under Shepherd's
+                                  scrubbed config/seeding conditions (reaches
+                                  the network; may briefly call the model).
+                                  Not a jailed run.
+  --help                          Show this message and exit.
+```
+
+## `shepherd task`
+
+```text
+Usage: shepherd task [OPTIONS] COMMAND [ARGS]...
+
+  Manage and inspect task-library entries.
+
+Options:
+  --help  Show this message and exit.
+
+Commands:
+  list      List task summaries from the selected task ledger.
+  register  Register a task import path as an active task version.
+  resolve   Resolve a task ref to an exact artifact lock.
+  show      Show one task definition and its signature/permission surface.
+```
+
+## `shepherd task register`
+
+```text
+Usage: shepherd task register [OPTIONS] SOURCE
+
+  Register a task import path as an active task version.
+
+Options:
+  --task-id TEXT      Task id to record; defaults to the import path with ':'
+                      replaced by '.'.
+  --may-default TEXT  Default may profile recorded for future runs.
+  --metadata TEXT     JSON object metadata.  [default: {}]
+  --help              Show this message and exit.
+```
+
+## `shepherd task show`
+
+```text
+Usage: shepherd task show [OPTIONS] TASK_REF
+
+  Show one task definition and its signature/permission surface.
+
+Options:
+  --json  Emit the raw JSON payload.
+  --help  Show this message and exit.
 ```
 
 ## `shepherd run`
@@ -72,76 +230,150 @@ Commands:
   vcscore                         Show the vcs-core citations carried...
 ```
 
-## `shepherd task`
+## `shepherd run list`
 
 ```text
-Usage: shepherd task [OPTIONS] COMMAND [ARGS]...
+Usage: shepherd run list [OPTIONS]
 
-  Manage and inspect task-library entries.
+  List run summaries from the selected run ledger.
 
 Options:
-  --help  Show this message and exit.
-
-Commands:
-  list      List task summaries from the selected task ledger.
-  register  Register a task import path as an active task version.
-  resolve   Resolve a task ref to an exact artifact lock.
-  show      Show one task definition and its signature/permission surface.
+  --status TEXT        Only include runs with this status.
+  --task-id TEXT       Only include runs for this task id.
+  --max-count INTEGER  Return at most this many latest runs.
+  --json               Emit the raw JSON payload.
+  --help               Show this message and exit.
 ```
 
-## `shepherd demo`
+## `shepherd run changeset`
 
 ```text
-Usage: shepherd demo [OPTIONS] COMMAND [ARGS]...
+Usage: shepherd run changeset [OPTIONS] [RUN_REF]
 
-  Emit checked-in quickstart demo scripts.
+  Inspect the read-only changeset view for one retained run output.
 
 Options:
-  --help  Show this message and exit.
-
-Commands:
-  write  Write demo NAME to standard output.
+  --trace-store FILE
+  --output-name TEXT  Run output name to inspect.  [default: workspace]
+  --binding TEXT      Only include outputs for this binding.
+  --state TEXT        Only include outputs with this retained-output state.
+  --latest            Inspect the latest run.
+  --read PATH         Print one changed file's content instead of the summary.
+  --json              Emit the raw JSON payload.
+  --help              Show this message and exit.
 ```
 
-## `shepherd doctor`
+## `shepherd run select`
 
 ```text
-Usage: shepherd doctor [OPTIONS] [COMMAND] [ARGS]...
+Usage: shepherd run select [OPTIONS] RUN_REF
 
-  Check whether the current directory is ready for the quickstart.
+  Select one retained run output into its live parent world.
 
 Options:
-  --json                          Emit machine-readable readiness JSON.
-  --backend [auto|clonefile|fuse|kernel|copy]
-                                  Workspace backend to validate.  [default:
-                                  auto]
-  --help                          Show this message and exit.
-
-Commands:
-  claude  Check whether the live Claude runtime lane is available.
+  --trace-store FILE
+  --output-name TEXT  Run output name to settle.  [default: workspace]
+  --binding TEXT      Only include outputs for this binding.
+  --help              Show this message and exit.
 ```
 
-## `shepherd init`
+## `shepherd run apply`
 
 ```text
-Usage: shepherd init [OPTIONS] [PATH]
+Usage: shepherd run apply [OPTIONS] RUN_REF
 
-  Initialize PATH as a Shepherd workspace.
+  Apply one retained run output onto its (possibly advanced) parent world.
 
-  This creates or reuses ``.vcscore`` in PATH, validates the workspace-control
-  substrate, and leaves ordinary Git history untouched. Use ``sp package init
-  NAME`` for package scaffolding.
+  Whole-output three-way settlement: succeeds only when the run's delta and
+  the parent's changes since the fork basis are path-disjoint; fails closed on
+  any overlap (use release/discard, or re-run against the current parent).
 
 Options:
-  --backend [auto|clonefile|fuse|kernel|copy]
-                                  Filesystem carrier backend to validate with.
-                                  [default: auto]
-  --adopt [none|git-head|worktree]
-                                  Record an existing project baseline into
-                                  Shepherd custody.  [default: worktree]
-  --init-git / --no-init-git      Initialize a Git repository when PATH is not
-                                  already inside one.  [default: init-git]
-  --help                          Show this message and exit.
+  --trace-store FILE
+  --output-name TEXT  Run output name to settle.  [default: workspace]
+  --binding TEXT      Only include outputs for this binding.
+  --help              Show this message and exit.
+```
+
+## `shepherd run release`
+
+```text
+Usage: shepherd run release [OPTIONS] RUN_REF
+
+  Release one retained run output without selecting it.
+
+Options:
+  --trace-store FILE
+  --output-name TEXT  Run output name to settle.  [default: workspace]
+  --binding TEXT      Only include outputs for this binding.
+  --help              Show this message and exit.
+```
+
+## `shepherd run discard`
+
+```text
+Usage: shepherd run discard [OPTIONS] RUN_REF
+
+  Discard one retained run output as explicit non-application.
+
+Options:
+  --trace-store FILE
+  --output-name TEXT  Run output name to settle.  [default: workspace]
+  --binding TEXT      Only include outputs for this binding.
+  --help              Show this message and exit.
+```
+
+## `shepherd run repair`
+
+```text
+Usage: shepherd run repair [OPTIONS]
+
+  Reclaim orphaned operation refs left by an interrupted run.
+
+  A run interrupted by Ctrl-C, a kill, or a crash can leave an orphaned
+  operation ref that blocks the next run. Starting another run reclaims it
+  automatically; this command does it explicitly. Scopes remain untouched
+  unless --seal RUN_ID and --cancel identify a verified interrupted child.
+  Inspect with --seal first.
+
+Options:
+  --json         Emit the result as JSON.
+  --seal RUN_ID  Inspect an interrupted seal by full run ID.
+  --cancel       Archive that unsealed child and cancel the run.
+  --help         Show this message and exit.
+```
+
+## `vcs-core push`
+
+```text
+Usage: vcs-core push [OPTIONS]
+
+  Materialize accepted workspace state and pending substrate operations.
+
+  Workspace selection and physical materialization are separate. Stop the
+  active session before push. Physical drift refuses before destructive
+  writes; completion records the exact verified target, including after
+  recovery.
+
+Options:
+  --dry-run     Preview without executing
+  --up-to TEXT  Stop before phase (auto, compensable, none)
+  --help        Show this message and exit.
+```
+
+## `vcs-core recover-materialization`
+
+```text
+Usage: vcs-core recover-materialization [OPTIONS] [PATH]
+
+  Recover dirty-push and materialization-run state.
+
+Options:
+  --mode [repair|verify|force]  Filesystem runs: repair resumes the original
+                                target; verify checks without file writes;
+                                force refuses incomplete work.  [default:
+                                repair]
+  --help                        Show this message and exit.
 ```
 
 ## `shepherd package`

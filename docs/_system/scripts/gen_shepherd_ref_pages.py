@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import sys
 
-from _facade import API_DIR, FACADE_IMPORT, MAP_FILE, facade_map, page_filename, symbol_info
+from _facade import API_DIR, FACADE_IMPORT, MAP_FILE, PRODUCT_VERSION, facade_map, page_filename, symbol_info
 
 MODE_LINE = (
     "*Reference. Exact, generated facts. The mental model lives in "
@@ -33,8 +33,8 @@ def render(info: dict, see_also: dict | None) -> str:
         "",
         "> Page status: scaffold",
         "> Source state: generated",
-        "> Applies to: Shepherd v0.3.0",
-        "> Owner: @docs-system-owner (TBD)",
+        f"> Applies to: Shepherd v{PRODUCT_VERSION}",
+        "> Owner: Shepherd maintainers",
         "> Validation: scripts/gen_shepherd_api_inventory.py --check",
         "",
         MODE_LINE,

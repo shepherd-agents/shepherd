@@ -2,8 +2,8 @@
 
 > Page status: scaffold
 > Source state: generated
-> Applies to: Shepherd v0.3.0
-> Owner: @docs-system-owner (TBD)
+> Applies to: Shepherd v0.4.0
+> Owner: Shepherd maintainers
 > Validation: scripts/gen_shepherd_api_inventory.py --check
 
 *Reference. Exact, generated facts. The mental model lives in concepts, recipes in guides.*
