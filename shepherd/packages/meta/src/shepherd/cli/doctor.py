@@ -149,8 +149,20 @@ def _workspace_activation_check(cwd: Path, *, backend: WorkspaceBackendOption) -
         from shepherd_dialect.workspace_control import ShepherdWorkspace
 
         selected_backend = None if backend == "auto" else backend
-        with ShepherdWorkspace.discover(cwd, activate=True, backend=selected_backend):
-            pass
+        with ShepherdWorkspace.discover(cwd, activate=True, backend=selected_backend) as workspace:
+            core = workspace.mg
+            if (
+                core.list_workspace_authority_pending()
+                or core.list_authority_settlement_pending()
+                or core.list_orphaned_scope_refs()
+                or core.list_orphaned_operations()
+            ):
+                return _check(
+                    "workspace",
+                    False,
+                    "Unresolved operations. Inspect 'vcs-core readiness --command shepherd.run' and 'shepherd run list --json'. "
+                    "For an interrupted seal, inspect 'shepherd run repair --seal RUN_ID'.",
+                )
     except Exception as exc:  # noqa: BLE001
         return _check("workspace", False, f"workspace access failed: {exc}")
     # Existing workspaces may use a captured image even when today's scratch image is healthy.

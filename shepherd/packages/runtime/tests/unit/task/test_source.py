@@ -23,8 +23,8 @@ class TaskRefOutputTask(BaseModel):
 class TestTaskRefOutputExtraction:
     """Tests for extracting TaskRef outputs from structured provider results."""
 
-    def test_extract_outputs_reconstructs_taskref_source(self):
-        """A string TaskRef output is reconstructed to a task class."""
+    def test_extract_outputs_rejects_taskref_source(self):
+        """A string TaskRef cannot load a class."""
         meta = extract_task_metadata(TaskRefOutputTask)
         source = """
 @task
@@ -34,12 +34,8 @@ class ReconstructedTask(BaseModel):
 """
         result = ExecutionResult(structured_output={"transformed": source})
 
-        outputs = extract_outputs(meta, result)
-
-        transformed = outputs["transformed"]
-        assert transformed is not None
-        assert transformed.__name__ == "ReconstructedTask"
-        assert getattr(transformed, "_task_source", None) == source
+        with pytest.raises(TaskRefOutputError, match="class reconstruction is disabled"):
+            extract_outputs(meta, result)
 
     def test_extract_outputs_rejects_non_string_taskref(self):
         """TaskRef outputs must be raw Python source strings."""
@@ -49,8 +45,8 @@ class ReconstructedTask(BaseModel):
         with pytest.raises(TaskRefOutputError, match="expected a raw Python source string"):
             extract_outputs(meta, result)
 
-    def test_extract_outputs_allowlisted_policy_reconstructs_domain_imports(self, tmp_path, monkeypatch):
-        """Allowlisted policy should permit domain imports during TaskRef reconstruction."""
+    def test_extract_outputs_allowlisted_policy_refuses_domain_imports(self, tmp_path, monkeypatch):
+        """An import policy cannot enable reconstruction."""
         domain_module = tmp_path / "my_domain.py"
         domain_module.write_text("Alias = str\n", encoding="utf-8")
         monkeypatch.syspath_prepend(str(tmp_path))
@@ -59,15 +55,12 @@ class ReconstructedTask(BaseModel):
         source = "from my_domain import Alias\n@task\nclass DomainTask(BaseModel):\n    query: Input(Alias)\n    answer: Output(str)"
         result = ExecutionResult(structured_output={"transformed": source})
 
-        outputs = extract_outputs(
-            meta,
-            result,
-            taskref_policy=TaskRefReconstructionPolicy.allowlisted("my_domain"),
-        )
-
-        transformed = outputs["transformed"]
-        assert transformed.__name__ == "DomainTask"
-        assert getattr(transformed, "_task_source", None) == source
+        with pytest.raises(TaskRefOutputError, match="class reconstruction is disabled"):
+            extract_outputs(
+                meta,
+                result,
+                taskref_policy=TaskRefReconstructionPolicy.allowlisted("my_domain"),
+            )
 
     @pytest.mark.asyncio
     async def test_arun_threads_taskref_policy_to_output_extraction(self, tmp_path, monkeypatch):
@@ -86,20 +79,18 @@ class ReconstructedTask(BaseModel):
 
         with Scope(root=True) as scope:
             scope.register_provider("default", provider, default=True)
-            transformed = await TaskRefOutputTask.arun(
-                scope=scope,
-                taskref_policy=TaskRefReconstructionPolicy.allowlisted("my_domain"),
-            )
-
-        assert transformed.transformed.__name__ == "DomainTask"
-        assert getattr(transformed.transformed, "_task_source", None) == source
+            with pytest.raises(TaskRefOutputError, match="class reconstruction is disabled"):
+                await TaskRefOutputTask.arun(
+                    scope=scope,
+                    taskref_policy=TaskRefReconstructionPolicy.allowlisted("my_domain"),
+                )
 
     def test_extract_outputs_raises_for_invalid_task_source(self):
         """Invalid TaskRef source raises an explicit TaskRef output error."""
         meta = extract_task_metadata(TaskRefOutputTask)
         result = ExecutionResult(structured_output={"transformed": "def broken("})
 
-        with pytest.raises(TaskRefOutputError, match="Syntax error"):
+        with pytest.raises(TaskRefOutputError, match="class reconstruction is disabled"):
             extract_outputs(meta, result)
 
 

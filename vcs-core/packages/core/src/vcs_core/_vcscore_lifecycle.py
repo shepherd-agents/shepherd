@@ -238,7 +238,7 @@ def activate(
                     names = [ref.rsplit("/", 1)[-1] for ref in owner._orphaned_refs]
                     logger.warning(
                         "Orphaned scope refs detected from a prior session: %s. "
-                        "Call archive_orphaned_scopes() to clean up, or merge/discard them.",
+                        "Inspect vcs-core readiness --command shepherd.run before resolving protected scopes.",
                         ", ".join(names),
                     )
             if owner._scope_registry_mismatches:

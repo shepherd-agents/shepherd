@@ -77,17 +77,8 @@ class TestTransformTaskDefinition:
         instance = TransformTask(target=TransformTask, instruction="test")
         assert instance.preserve_behavior is True
 
-    def test_has_transformed_output(self):
-        """TransformTask should have a transformed output of type TaskRef."""
-        meta = extract_task_metadata(TransformTask)
-        import typing
-
-        assert "transformed" in meta.outputs
-        # Output types are T | None, extract the non-None type
-        inner = meta.outputs["transformed"].inner_type
-        args = typing.get_args(inner)
-        non_none = [a for a in args if a is not type(None)]
-        assert TaskRef in non_none
+    def test_transformed_class_is_never_a_provider_output(self):
+        assert "transformed" not in extract_task_metadata(TransformTask).outputs
 
     def test_has_transformed_source_output(self):
         """TransformTask should have a transformed_source output."""
@@ -140,7 +131,7 @@ class TestTransformTaskInstantiation:
             instruction="test",
         )
         # In mock mode, outputs get mock values
-        assert instance.transformed is not None
+        assert instance.transformed is None
         assert instance.transformed_source is not None
         assert instance.explanation is not None
 

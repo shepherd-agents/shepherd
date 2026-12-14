@@ -1,4 +1,4 @@
-"""Secure task reconstruction helpers."""
+"""Refusal for legacy task class reconstruction."""
 
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ def secure_reconstruct_task_class(
     *,
     allowed_imports: frozenset[str] = frozenset(),
 ) -> type:
-    """Securely reconstruct a task class using the canonical implementation."""
+    """Reject legacy task class loading regardless of import policy."""
     try:
         return _secure_reconstruct_task_class(
             source,

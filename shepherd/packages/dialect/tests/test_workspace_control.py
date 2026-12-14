@@ -1499,9 +1499,12 @@ def test_workspace_control_cli_lists_tasks_runs_and_raw_output_citations(monkeyp
     from shepherd_dialect import cli
 
     mg = fake_mg(tasks=task_payload(task_version()), runs=run_payload(run_record(status="retained")))
-    workspace = _fake_workspace(mg)
-    monkeypatch.setattr(cli, "_open_workspace", lambda **kwargs: workspace)
+    monkeypatch.setattr(cli, "_open_workspace", lambda **kwargs: ShepherdWorkspace(mg))
     runner = CliRunner()
+
+    listing = runner.invoke(cli.main, ["task", "list"])
+    assert listing.exit_code == 0, listing.output
+    assert listing.output.splitlines()[1].split() == ["tasks.fix_bug", "v1", "active", task_version().import_path]
 
     task_result = runner.invoke(cli.main, ["task", "list", "--json"])
     assert task_result.exit_code == 0, task_result.output
@@ -1535,8 +1538,7 @@ def test_workspace_control_cli_run_show_renders_enforcement_line(monkeypatch: py
     from shepherd_dialect import cli
 
     mg = fake_mg(tasks=task_payload(task_version()), runs=run_payload(run_record(status="retained")))
-    workspace = _fake_workspace(mg)
-    monkeypatch.setattr(cli, "_open_workspace", lambda **kwargs: workspace)
+    monkeypatch.setattr(cli, "_open_workspace", lambda **kwargs: ShepherdWorkspace(mg))
 
     result = CliRunner().invoke(cli.main, ["run", "show", "@latest"])
     assert result.exit_code == 0, result.output
@@ -1551,21 +1553,21 @@ def test_workspace_control_cli_task_show_renders_signature_and_json(monkeypatch:
     from shepherd_dialect import cli
 
     mg = fake_mg(tasks=task_payload(task_version()))
-    workspace = _fake_workspace(mg)
-    monkeypatch.setattr(cli, "_open_workspace", lambda **kwargs: workspace)
+    monkeypatch.setattr(cli, "_open_workspace", lambda **kwargs: ShepherdWorkspace(mg))
     runner = CliRunner()
 
     human = runner.invoke(cli.main, ["task", "show", "tasks.fix_bug"])
     assert human.exit_code == 0, human.output
     assert "Task tasks.fix_bug@v1" in human.output
+    assert f"import:  {task_version().import_path}" in human.output
     assert "Fix one bug" in human.output
     assert "ReadOnly" in human.output
 
     raw = runner.invoke(cli.main, ["task", "show", "tasks.fix_bug", "--json"])
     assert raw.exit_code == 0, raw.output
     payload = json.loads(raw.output)
-    assert payload["task"]["lock"]["node"]["task_id"] == "tasks.fix_bug"
-    assert payload["task"]["lock"]["contract"]["docstring"] == "Fix one bug in the selected workspace."
+    assert payload["task"]["task_id"] == "tasks.fix_bug"
+    assert payload["task"]["contract"]["docstring"] == "Fix one bug in the selected workspace."
 
 
 # --- 0.2.0 teaching beat: task show leads with the per-binding grant summary ----------------
@@ -1597,8 +1599,7 @@ def _task_show_human_output(monkeypatch: pytest.MonkeyPatch, version: PreparedTa
     from shepherd_dialect import cli
 
     mg = fake_mg(tasks=task_payload(version))
-    workspace = _fake_workspace(mg)
-    monkeypatch.setattr(cli, "_open_workspace", lambda **kwargs: workspace)
+    monkeypatch.setattr(cli, "_open_workspace", lambda **kwargs: ShepherdWorkspace(mg))
     result = CliRunner().invoke(cli.main, ["task", "show", version.task_id])
     assert result.exit_code == 0, result.output
     return result.output
@@ -1651,8 +1652,7 @@ def test_workspace_control_cli_trace_reads_run_trace(monkeypatch: pytest.MonkeyP
         ],
     }
     mg = fake_mg(runs=run_payload(run_record()), traces={"trace-head-1": trace_payload})
-    workspace = _fake_workspace(mg)
-    monkeypatch.setattr(cli, "_open_workspace", lambda **kwargs: workspace)
+    monkeypatch.setattr(cli, "_open_workspace", lambda **kwargs: ShepherdWorkspace(mg))
     runner = CliRunner()
 
     summary_result = runner.invoke(cli.main, ["run", "trace", "@latest", "--json"])
@@ -1678,8 +1678,7 @@ def test_workspace_control_cli_trace_fails_closed_for_unmaterialized_trace(
     from shepherd_dialect import cli
 
     mg = fake_mg(runs=run_payload(run_record(trace_head=None)))
-    workspace = _fake_workspace(mg)
-    monkeypatch.setattr(cli, "_open_workspace", lambda **kwargs: workspace)
+    monkeypatch.setattr(cli, "_open_workspace", lambda **kwargs: ShepherdWorkspace(mg))
 
     result = CliRunner().invoke(cli.main, ["run", "trace", "@latest"])
 
@@ -1885,61 +1884,6 @@ def test_workspace_control_cli_starts_run_through_workspace_facade(monkeypatch: 
     assert calls["may"] == "ReadWrite"
     assert calls["launch_surface"] == "cli"
     assert calls["closed"] is True
-
-
-def _fake_workspace(mg: FakeVcsCore) -> object:
-    class FakeTasks:
-        def list(self, *, status: str | None = None, prefix: str | None = None) -> tuple[TaskSummary, ...]:
-            return list_tasks(mg, status=status, prefix=prefix)
-
-        def describe(self, task_ref: str) -> dict[str, object] | None:
-            task = get_task(mg, task_ref)
-            if task is None:
-                return None
-            return {
-                "task": task.to_json(),
-                "artifact": {
-                    "docstring": "Fix one bug in the selected workspace.",
-                    "entrypoint": {"module": "pkg.tasks", "qualname": "fix_bug"},
-                    "files": [],
-                    "source_excerpt": "def fix_bug(repo): ...",
-                },
-                "artifact_error": None,
-            }
-
-    class FakeRuns:
-        def list(
-            self,
-            *,
-            status: str | None = None,
-            task_id: str | None = None,
-            max_count: int | None = None,
-        ) -> tuple[RunSummary, ...]:
-            return list_runs(mg, status=status, task_id=task_id, max_count=max_count)
-
-        def show(self, run_ref: str) -> RunRecord | None:
-            return show_run(mg, run_ref)
-
-        def output_citations(
-            self,
-            *,
-            run_ref: str | None = None,
-            binding: str | None = None,
-        ) -> tuple[RunOutputCitationRef, ...]:
-            return run_output_citations(mg, run_ref=run_ref, binding=binding)
-
-        def vcscore(self, run_ref: str) -> dict[str, object] | None:
-            projection = run_vcscore_projection(mg, run_ref)
-            return None if projection is None else dict(projection)
-
-        def trace(self, run_ref: str, *, events: bool = False) -> object | None:
-            return trace_run(mg, run_ref, events=events)
-
-    class FakeWorkspace:
-        tasks = FakeTasks()
-        runs = FakeRuns()
-
-    return FakeWorkspace()
 
 
 def test_run_query_rejects_ambiguous_short_refs() -> None:

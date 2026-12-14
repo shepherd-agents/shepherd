@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pydantic
 import pytest
+from pydantic import BaseModel
 from shepherd_core.foundation.protocols.device import (
     ContextStateBase,
     DeviceCapabilities,
@@ -34,7 +35,6 @@ from shepherd_core.types import ProviderCapabilities
 from shepherd_runtime._lifecycle_impl import ExecutionLifecycle
 from shepherd_runtime.task._mixin import _async_mode
 from shepherd_runtime.task.authoring import Input, Output, task
-from shepherd_runtime.task.reconstruction import reconstruct_task_class
 from shepherd_runtime.task.source_analysis import extract_task_source
 
 if TYPE_CHECKING:
@@ -165,7 +165,7 @@ class MockDevice:
     ) -> ExecutionResult:
         """Simulate ContainerDevice + task_runner.
 
-        Reconstructs the task from source, instantiates with inputs,
+        Selects a predeclared fixture, instantiates with inputs,
         calls execute(), and returns serialized outputs.
         """
         self.execute_called = True
@@ -184,14 +184,8 @@ class MockDevice:
 
         self.last_task_spec = task_spec
 
-        # --- Simulate task_runner logic (Spike 3 validated this) ---
-
-        # 1. Reconstruct task class from source
-        cls = reconstruct_task_class(
-            task_spec.task_source,
-            imports=task_spec.task_imports,
-            validate=False,
-        )
+        # Transport fixtures are inert. The mock can only select predeclared local classes.
+        cls = {SIMPLE_TASK_SOURCE: SimpleTask, CONTEXT_TASK_SOURCE: ContextTask}[task_spec.task_source]
 
         # 2. Instantiate with suppressed auto-execution
         token = _async_mode.set(True)
@@ -239,6 +233,30 @@ class MockDevice:
 # ===========================================================================
 # Test Task Definitions
 # ===========================================================================
+
+
+@task
+class SimpleTask(BaseModel):
+    """A simple programmatic task."""
+
+    name: Input(str)
+    greeting: Output(str) = ""
+
+    def execute(self):
+        self.greeting = f"Hello, {self.name}!"
+
+
+@task
+class ContextTask(BaseModel):
+    """A task that uses a context."""
+
+    name: Input(str)
+    info: Output(str) = ""
+
+    def execute(self):
+        ctx = self.my_ctx
+        self.info = f"name={self.name}, label={ctx.label}, value={ctx.value}"
+
 
 SIMPLE_TASK_SOURCE = '''\
 @task

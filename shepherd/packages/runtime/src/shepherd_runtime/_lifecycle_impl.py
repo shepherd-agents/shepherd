@@ -221,7 +221,6 @@ class ExecutionLifecycle:
     _emitter: EffectEmitter | None = field(default=None, repr=False)
     _entered: bool = field(default=False, repr=False)
     _executed: bool = field(default=False, repr=False)
-    _device_task_outputs: dict[str, Any] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         """Initialize task name and attribution if not provided."""
@@ -472,7 +471,7 @@ class ExecutionLifecycle:
     async def run_executor(self, executor: Any = None) -> None:
         """Execute a programmatic task through the lifecycle.
 
-        Isolated devices require a bound task with captured source. Only local
+        Isolated devices cannot reconstruct class source. Only local
         devices and unbound scopes run the executor in the host pipeline.
 
         Args:
@@ -505,9 +504,8 @@ class ExecutionLifecycle:
         _raw_name = getattr(device, "name", None) if device is not None else None
         device_name = _raw_name if isinstance(_raw_name, str) else None
 
-        isolated_device = device if device is not None and device.capabilities.isolation_level != "none" else None
-        if isolated_device is not None and not getattr(type(getattr(executor, "__self__", None)), "_task_source", None):
-            raise RuntimeError("isolated execution requires a bound task with captured source")
+        if device is not None and device.capabilities.isolation_level != "none":
+            raise RuntimeError("Legacy class reconstruction is disabled. Use prepared registration.")
 
         # Emit task started
         self._emit(
@@ -521,19 +519,10 @@ class ExecutionLifecycle:
         )
 
         try:
-            if isolated_device is not None:
-                result = await self._execute_on_device_scaffold(
-                    isolated_device, self._build_programmatic_spec(executor)
-                )
-                self._device_task_outputs = dict(result.metadata.get("task_outputs", {})) if result.metadata else {}
-            else:
-                # Existing in-process pipeline path
-                ctx = self._pipeline.current_context
-                if ctx is None:
-                    raise RuntimeError("No context available in pipeline")
-
-                # Run all middle phases (execute phase will call the executor)
-                ctx = await self._pipeline.run_until(ctx, stop_after="apply")
+            ctx = self._pipeline.current_context
+            if ctx is None:
+                raise RuntimeError("No context available in pipeline")
+            await self._pipeline.run_until(ctx, stop_after="apply")
 
             # Emit task completed
             duration_ms = (time.perf_counter() - start_time) * 1000
@@ -796,67 +785,6 @@ class ExecutionLifecycle:
             # This enables Task B to see Task A's changes via stacked overlays.
             # Historical layering rationale lives in PLAN-workspace-patch-layering.md.
             await device.cleanup(sandbox, preserve_overlays=True)  # type: ignore[call-arg]
-
-    def _build_programmatic_spec(self, executor: Any) -> Callable[[dict[str, Any]], ExecutionSpec]:
-        """Return a closure that builds a programmatic ExecutionSpec from executor metadata.
-
-        Args:
-            executor: The bound method (e.g., task_instance.execute)
-
-        Returns:
-            A callable(context_states) -> ExecutionSpec
-        """
-        import asyncio
-
-        from shepherd_core.foundation.protocols.device import ExecutionSpec, TaskSpec
-
-        from shepherd_runtime.task.source_analysis import extract_task_imports
-
-        task_instance = executor.__self__
-        task_class = task_instance.__class__
-        meta = task_class._task_meta
-        task_source = task_class._task_source
-        task_class_name = task_class.__name__
-
-        # Extract imports with fallback to empty tuple
-        try:
-            task_imports = tuple(extract_task_imports(task_class))
-        except Exception:  # noqa: BLE001
-            task_imports = ()
-
-        # Serialize inputs: model_dump filtered to input field names
-        input_names = set(meta.inputs.keys())
-        all_data = task_instance.model_dump(mode="json")
-        serialized_inputs = {k: v for k, v in all_data.items() if k in input_names}
-
-        # Output field names
-        output_fields = tuple(meta.outputs.keys())
-
-        # Determine if executor is async
-        is_async = asyncio.iscoroutinefunction(executor)
-
-        def build_spec(context_states: dict[str, Any]) -> ExecutionSpec:
-            # Build context_fields mapping from meta.contexts and binding names
-            # Binding name == field name in meta.contexts
-            context_fields: dict[str, str] = {name: name for name in meta.contexts}
-
-            task_spec = TaskSpec(
-                task_source=task_source,
-                task_class_name=task_class_name,
-                task_imports=task_imports,
-                task_inputs=serialized_inputs,
-                output_fields=output_fields,
-                context_fields=context_fields,
-                is_async=is_async,
-            )
-
-            return ExecutionSpec(
-                prompt="",
-                provider_config={},
-                task_spec=task_spec,
-            )
-
-        return build_spec
 
     def _mark_device_phases_completed(self) -> None:
         """Mark execute through apply phases as completed after device execution.

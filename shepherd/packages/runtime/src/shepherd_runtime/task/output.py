@@ -19,7 +19,7 @@ from shepherd_runtime.task.source_validation import SourceValidationError
 
 from .markers import TaskRef
 from .metadata import TaskMetadata, strip_none_from_type
-from .secure import SecurityError, secure_reconstruct_task_class
+from .secure import SecurityError
 
 
 @dataclass(frozen=True)
@@ -187,12 +187,8 @@ def rehydrate_task_source(
     *,
     taskref_policy: TaskRefReconstructionPolicy | None = None,
 ) -> type:
-    """Rehydrate raw task source under the current local reconstruction policy."""
-    resolved_policy = taskref_policy or TaskRefReconstructionPolicy()
-
-    if resolved_policy.is_allowlisted:
-        return secure_reconstruct_task_class(source, allowed_imports=resolved_policy.allowed_imports)
-    return secure_reconstruct_task_class(source)
+    """Refuse legacy class reconstruction, including cached or provider-authored source."""
+    raise SecurityError("Legacy class reconstruction is disabled.")
 
 
 def _reconstruct_task_output(raw_value: Any, field_name: str, taskref_policy: TaskRefReconstructionPolicy) -> type:

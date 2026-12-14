@@ -1,10 +1,10 @@
 [project]
 name = "shepherd-coding"
-version = "0.3.0"
+version = "0.4.0"
 description = "Coding domain package for the Shepherd framework - GitHub integration and code review tasks"
 readme = "README.md"
 license = { text = "MIT" }
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [{ name = "Shepherd Team" }]
 keywords = ["ai", "agents", "coding", "github", "code-review", "llm"]
 classifiers = [
@@ -12,7 +12,6 @@ classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
@@ -79,3 +78,7 @@ markers = [
 [tool.mypy]
 plugins = ["pydantic.mypy"]
 strict = true
+# The repository-root `shepherd/__init__.py` shim would otherwise let mypy crawl above `src/` and
+# map these files to `shepherd.extras.coding.src.*` as well as their real names.
+explicit_package_bases = true
+mypy_path = "$MYPY_CONFIG_FILE_DIR/src"

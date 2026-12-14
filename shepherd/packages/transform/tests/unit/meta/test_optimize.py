@@ -5,7 +5,7 @@ from __future__ import annotations
 import typing
 
 import pytest
-from shepherd_runtime.task.markers import CompletedTask, TaskRef
+from shepherd_runtime.task.markers import CompletedTask
 from shepherd_runtime.task.metadata import extract_task_metadata
 from shepherd_transform.meta import OptimizeFromEffects
 
@@ -43,14 +43,8 @@ class TestOptimizeFromEffectsDefinition:
         )
         assert instance.optimization_goals == ["efficiency", "reliability"]
 
-    def test_has_optimized_output(self):
-        """OptimizeFromEffects should have optimized output of type TaskRef."""
-        meta = extract_task_metadata(OptimizeFromEffects)
-        assert "optimized" in meta.outputs
-        inner = meta.outputs["optimized"].inner_type
-        args = typing.get_args(inner)
-        non_none = [a for a in args if a is not type(None)]
-        assert TaskRef in non_none
+    def test_optimized_class_is_never_a_provider_output(self):
+        assert "optimized" not in extract_task_metadata(OptimizeFromEffects).outputs
 
     def test_has_optimized_source_output(self):
         """OptimizeFromEffects should have optimized_source output."""
@@ -124,7 +118,7 @@ class TestOptimizeFromEffectsInstantiation:
         instance = OptimizeFromEffects(
             executions=[completed_calculator],
         )
-        assert instance.optimized is not None
+        assert instance.optimized is None
         assert instance.optimized_source is not None
         assert instance.changes_made is not None
         assert instance.expected_improvement is not None

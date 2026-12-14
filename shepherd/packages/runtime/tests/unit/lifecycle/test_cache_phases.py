@@ -199,8 +199,8 @@ class TestCacheCheckPhase:
         assert emitted.task_name == "TestTask"
 
     @pytest.mark.asyncio
-    async def test_cache_hit_rehydrates_taskref_outputs(self, phase, mock_ctx):
-        """Cached TaskRef payloads should be rehydrated before assignment."""
+    async def test_cache_hit_refuses_taskref_outputs(self, phase, mock_ctx):
+        """Cached source cannot become an executable task."""
         task_source = "@task\nclass CachedTask(BaseModel):\n    text: Input(str)\n    result: Output(str)"
         task_meta = MockTaskMeta(
             outputs={"output_val": MockFieldInfo(name="output_val", inner_type=TaskRef, marker_type="output")}
@@ -221,15 +221,14 @@ class TestCacheCheckPhase:
 
         result = await phase.execute(mock_ctx)
 
-        assert result.cache_hit is True
-        assert isinstance(result.cached_outputs["output_val"], type)
-        assert result.cached_outputs["output_val"].__name__ == "CachedTask"
+        assert not result.cache_hit
+        mock_ctx.scope.emit.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_cache_hit_rehydrates_taskref_outputs_with_allowlisted_policy(
+    async def test_cache_hit_refuses_taskref_outputs_with_allowlisted_policy(
         self, phase, mock_ctx, tmp_path, monkeypatch
     ):
-        """Cache rehydration should honor explicit local TaskRef policy."""
+        """An allowlist cannot reenable class loading."""
         domain_module = tmp_path / "my_domain.py"
         domain_module.write_text("Alias = str\n", encoding="utf-8")
         monkeypatch.syspath_prepend(str(tmp_path))
@@ -255,8 +254,8 @@ class TestCacheCheckPhase:
 
         result = await phase.execute(mock_ctx)
 
-        assert result.cache_hit is True
-        assert result.cached_outputs["output_val"].__name__ == "CachedTask"
+        assert not result.cache_hit
+        mock_ctx.scope.emit.assert_not_called()
 
     def test_calculate_age_with_valid_timestamp(self, phase):
         """Should calculate age from ISO timestamp."""
@@ -425,8 +424,8 @@ class TestCacheStorePhase:
         assert emitted.task_name == "TestTask"
 
     @pytest.mark.asyncio
-    async def test_taskref_outputs_are_serialized_as_source_for_cache(self, phase, mock_scope):
-        """TaskRef outputs should be stored as raw source, not live classes."""
+    async def test_taskref_outputs_are_refused_before_cache_write(self, phase, mock_scope):
+        """Do not cache a refused source output."""
         task_source = "@task\nclass GeneratedTask(BaseModel):\n    text: Input(str)\n    result: Output(str)"
         provider = MagicMock()
         provider.provider_id = "test-provider"
@@ -446,11 +445,7 @@ class TestCacheStorePhase:
         )
 
         await phase.execute(ctx)
-
-        cache_store = mock_scope._get_cache_store.return_value
-        cache_store.put.assert_called_once()
-        cached = cache_store.put.call_args[0][1]
-        assert cached.outputs == {"output_val": task_source}
+        mock_scope._get_cache_store.return_value.put.assert_not_called()
 
 
 class TestCachePhaseIntegration:

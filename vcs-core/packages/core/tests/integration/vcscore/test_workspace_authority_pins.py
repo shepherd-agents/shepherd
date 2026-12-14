@@ -85,6 +85,7 @@ def _stop_at(mode: str) -> None:
             "candidate": (WorkspaceSubstrateAdapter, "create_overlay_merge_candidate"),
             "prepared": (core._world_storage(), "record_operation_prepared"),
             "finalized": (core._world_storage(), "record_operation_finalized"),
+            "committed": (core._world_storage(), "record_operation_world_committed"),
             "intent": (core._world_storage(), "record_operation_publishing"),
             "advanced": (core._world_storage(), "advance_publication"),
             "published": (core, "_select_workspace_state_from_store"),
@@ -142,6 +143,7 @@ def _visible(repo: Path) -> set[str]:
         ("retry-json", "immediate"),
         ("prepared", "immediate"),
         ("finalized", "immediate"),
+        ("committed", "immediate"),
         ("intent", "immediate"),
         ("advanced", "immediate"),
         ("published", "immediate"),
@@ -184,9 +186,17 @@ def test_restart_preserves_exact_tree_and_releases_only_after_verified_handoff(
     assert objects <= _visible(repo)
     assert not objects.intersection(_visible(scalar))
     assert _git(repo, "ls-tree", tree, NEW).startswith("100755 blob")
-    # Only the exited child used these two fresh stores. Never run GC against
+    worlds = scalar / "world-vectors/worlds.git"
+    promised = None
+    if stop in {"committed", "intent"}:
+        journal_ref = _git(worlds, "for-each-ref", "--format=%(refname)", "refs/vcscore/ops")
+        committed = journal_ref if stop == "committed" else f"{journal_ref}^1"
+        promised = _git(worlds, "rev-parse", f"{committed}^2")
+        assert promised in _visible(worlds)
+        assert not _git(worlds, "for-each-ref", GROUND_REF)
+    # Only the exited child used these three fresh stores. Never run GC against
     # the source checkout, a shared object store, or concurrently with a writer.
-    for store in (repo, scalar):
+    for store in (repo, scalar, worlds):
         assert store.resolve().is_relative_to(root.resolve())
         if cleanup == "aged":
             timestamp = time.time() - 45 * 86400
@@ -208,8 +218,9 @@ def test_restart_preserves_exact_tree_and_releases_only_after_verified_handoff(
         assert OP in response
     assert not pending_workspace_authority_path(scalar, OP).exists()
     assert pins.PIN_PREFIX not in _git(repo, "show-ref")
-    worlds = scalar / "world-vectors/worlds.git"
     world = _git(worlds, "rev-parse", GROUND_REF)
+    if promised is not None:
+        assert promised == world
     assert _git(worlds, "rev-list", "--count", GROUND_REF) == "1"
     ref = world_pin_ref("store_world_main", world, "workspace")
     assert _git(repo, "rev-parse", f"{ref}:workspace") == tree

@@ -223,23 +223,6 @@ class TaskMixin(BaseModel):
                     await lifecycle.run_executor()
                     self._kernel_v3_canary_report = lifecycle.kernel_v3_canary_report
 
-                    # Deserialize device outputs if programmatic task ran on device
-                    if lifecycle._device_task_outputs:
-                        import pydantic
-
-                        device_outputs = lifecycle._device_task_outputs
-                        # Build Pydantic wrapper model for type-safe deserialization
-                        wrapper_fields: dict[str, Any] = {}
-                        for fname, finfo in meta.outputs.items():
-                            if fname in device_outputs:
-                                wrapper_fields[fname] = (finfo.inner_type, ...)
-
-                        if wrapper_fields:
-                            WrapperModel = pydantic.create_model("_DeviceOutputWrapper", **wrapper_fields)
-                            parsed = WrapperModel.model_validate(device_outputs)
-                            for fname in wrapper_fields:
-                                setattr(self, fname, getattr(parsed, fname))
-
                     # Update contexts post-execution
                     for name in meta.contexts:
                         try:

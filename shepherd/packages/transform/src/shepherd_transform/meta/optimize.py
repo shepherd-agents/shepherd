@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 
 from pydantic import BaseModel, Field
 from shepherd_runtime.task.authoring import Input, Output, task  # type: ignore[no-redef]
-from shepherd_runtime.task.markers import CompletedTask, TaskRef
+from shepherd_runtime.task.markers import CompletedTask  # noqa: TC002 - resolved by @task at runtime
 
 if TYPE_CHECKING:
     from shepherd_transform.grounding import EquivalenceLevel, GroundingResult
@@ -19,32 +19,9 @@ if TYPE_CHECKING:
 
 @task(cacheable=False)  # type: ignore[operator]
 class OptimizeFromEffects(BaseModel):
-    """Optimize a task based on execution feedback.
+    """Improve efficiency and reliability using the execution effect stream and feedback.
 
-    Analyzes completed task executions to identify inefficiencies
-    and suggest optimizations. Each execution carries the task source,
-    input values, output values, and the full effect stream.
-
-    Example:
-        >>> # Execute the task a few times
-        >>> result1 = MyTask(query="test1")
-        >>> result2 = MyTask(query="test2")
-        >>>
-        >>> # Run optimization
-        >>> optimized = OptimizeFromEffects(
-        ...     executions=[result1, result2],
-        ...     feedback="Task is slow on large inputs",
-        ... )
-        >>>
-        >>> # Verify and deploy
-        >>> if optimized.verify_transformation(MyTask).passed:
-        ...     deploy(optimized.optimized)
-
-    Optimization goals:
-    - efficiency: Reduce unnecessary operations
-    - reliability: Handle edge cases and errors
-    - clarity: Improve code readability
-    - performance: Optimize for speed/memory
+    Review the returned text before supplying a local task to verify its behavior.
     """
 
     # Inputs
@@ -68,10 +45,9 @@ class OptimizeFromEffects(BaseModel):
     ]
 
     # Outputs
-    optimized: Annotated[  # type: ignore[valid-type]
-        Output(TaskRef),
-        Field(description="The optimized task class (auto-reconstructed from source)"),
-    ]
+    # Only local code can supply a declared task for explicit verification.
+    # Provider responses carry source text, never a reconstructed class.
+    optimized: Any = Field(default=None, exclude=True)
     optimized_source: Annotated[  # type: ignore[valid-type]
         Output(str),
         Field(description="Source code of the optimized task"),

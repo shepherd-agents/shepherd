@@ -1174,13 +1174,48 @@ def test_world_operation_journal_fsck_rejects_candidate_ref_drift_after_finaliza
         operation_id=operation_id,
         payload_bytes=canonical_bytes(payload),
         ref=operation_journal_ref("open", operation_id),
-        parents=(prior.oid,),
+        parents=(prior.oid, world_oid),
     )
 
     report = manager.fsck_operation_journal(operation_id)
 
     assert not report.ok
     assert "candidate_refs cannot change after finalization" in report.issues[0]
+
+
+@pytest.mark.parametrize("damage", ["missing", "wrong", "reversed", "extra"])
+def test_world_committed_requires_exact_custody_and_journal_parents(tmp_path, damage) -> None:
+    manager = _manager(tmp_path)
+    base, workspace = _published_base_world(manager)
+    operation_id = "op-world-custody"
+    world = _world_for_operation(manager, operation_id, workspace, parent_world=base)
+    manager.open_operation_journal(
+        operation_id=operation_id,
+        operation_kind="shepherd.task",
+        target_ref=DEFAULT_GROUND_REF,
+        input_world_oid=base,
+    )
+    _record_prepared_world(manager, operation_id, world, input_world_oid=base)
+    _record_finalized_world(manager, operation_id, world, input_world_oid=base)
+    previous = manager.read_operation_journal(operation_id).tip.oid
+    entry = manager.record_operation_world_committed(operation_id, world_oid=world)
+    assert manager.read_operation_journal(operation_id).tip.parent_oid == previous
+    assert tuple(map(str, manager.world_store.repo[entry.oid].parent_ids)) == (previous, world)
+    _write_manual_journal_commit(
+        manager,
+        operation_id=operation_id,
+        payload_bytes=canonical_bytes(entry.payload),
+        ref=operation_journal_ref("open", operation_id),
+        parents={
+            "missing": (previous,),
+            "wrong": (previous, base),
+            "reversed": (world, previous),
+            "extra": (previous, world, base),
+        }[damage],
+    )
+    message = "previous_journal_oid disagrees" if damage == "reversed" else "custody mismatch"
+    with pytest.raises(InvalidRepositoryStateError, match=message):
+        manager.read_operation_journal(operation_id)
 
 
 def test_world_operation_journal_fsck_rejects_broken_parent_chain(tmp_path) -> None:

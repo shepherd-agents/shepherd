@@ -8,7 +8,10 @@ fail, and `--probe` appends the authoritative, network-reaching verdict.
 from __future__ import annotations
 
 import importlib
+from contextlib import nullcontext
+from types import SimpleNamespace
 
+import pytest
 import shepherd_dialect
 from shepherd_dialect.providers import ClaudeAuthStatus
 
@@ -152,7 +155,6 @@ def test_wrong_abi_and_privileged_linux_cannot_download(monkeypatch):
 
 
 def test_existing_workspace_requires_its_own_healthy_image(monkeypatch, tmp_path):
-    from contextlib import nullcontext
 
     from shepherd_dialect.workspace_control import ShepherdWorkspace, registration_host
 
@@ -160,9 +162,30 @@ def test_existing_workspace_requires_its_own_healthy_image(monkeypatch, tmp_path
         def captured_runtime(self):
             raise PermissionError("persisted registration runtime bytes changed")
 
-    monkeypatch.setattr(ShepherdWorkspace, "discover", lambda *_args, **_kwargs: nullcontext())
+    monkeypatch.setattr(ShepherdWorkspace, "discover", lambda *_args, **_kwargs: nullcontext(_workspace()))
     monkeypatch.setattr(registration_host, "load_registration_host", lambda _root: ChangedImage())
     check = doctor_module._workspace_activation_check(tmp_path, backend="auto")
     assert check["status"] == "failed"
     assert "persisted registration runtime bytes changed" in check["detail"]
     assert "fresh directory" in check["detail"]
+
+
+def _workspace(blocker=None):
+    return SimpleNamespace(
+        mg=SimpleNamespace(
+            list_workspace_authority_pending=lambda: ("publication",) if blocker == "publication" else (),
+            list_authority_settlement_pending=lambda: ("apply",) if blocker == "apply" else (),
+            list_orphaned_scope_refs=lambda: ("scope",) if blocker == "scope" else (),
+            list_orphaned_operations=lambda: ("operation",) if blocker == "operation" else (),
+        )
+    )
+
+
+@pytest.mark.parametrize("blocker", ["publication", "apply", "scope", "operation"])
+def test_unresolved_operation_prevents_readiness(monkeypatch, tmp_path, blocker):
+    from shepherd_dialect.workspace_control import ShepherdWorkspace
+
+    monkeypatch.setattr(ShepherdWorkspace, "discover", lambda *_args, **_kwargs: nullcontext(_workspace(blocker)))
+    check = doctor_module._workspace_activation_check(tmp_path, backend="auto")
+    assert check["status"] == "failed"
+    assert "shepherd run repair --seal" in check["detail"]

@@ -94,7 +94,7 @@ class PrimitiveTask:
 # Helpers
 # =============================================================================
 
-WRITE_OUTPUT_PATH = "shepherd_runtime.device.container.programmatic_execution.write_output"
+WRITE_OUTPUT_PATH = "shepherd_runtime.device.container.io_protocol.write_output"
 WRITE_ERROR_PATH = "shepherd_runtime.device.container.programmatic_execution.write_error"
 
 
@@ -115,177 +115,25 @@ def _make_task_spec(
 
 
 # =============================================================================
-# 1. Happy path
-# =============================================================================
-
-
-class TestRunProgrammaticTaskHappyPath:
-    """_run_programmatic_task with a simple synchronous task."""
-
-    @pytest.mark.asyncio
-    async def test_happy_path(self):
-        spec = _make_task_spec(
-            SIMPLE_TASK_SOURCE,
-            task_inputs={"name": "test"},
-            output_fields=["greeting"],
-        )
-        with patch(WRITE_OUTPUT_PATH) as mock_write, patch(WRITE_ERROR_PATH) as mock_err:
-            await _run_programmatic_task(spec, contexts={})
-
-        mock_err.assert_not_called()
-        mock_write.assert_called_once()
-        output = mock_write.call_args[0][0]
-        assert output["success"] is True
-        assert output["result"]["metadata"]["task_outputs"]["greeting"] == "hello test"
-
-
-# =============================================================================
-# 2. Async execute
-# =============================================================================
-
-
-class TestRunProgrammaticTaskAsync:
-    """_run_programmatic_task with an async execute method."""
-
-    @pytest.mark.asyncio
-    async def test_async_execute(self):
-        spec = _make_task_spec(
-            ASYNC_TASK_SOURCE,
-            task_inputs={"name": "world"},
-            output_fields=["greeting"],
-            is_async=True,
-        )
-        with patch(WRITE_OUTPUT_PATH) as mock_write, patch(WRITE_ERROR_PATH) as mock_err:
-            await _run_programmatic_task(spec, contexts={})
-
-        mock_err.assert_not_called()
-        mock_write.assert_called_once()
-        output = mock_write.call_args[0][0]
-        assert output["success"] is True
-        assert output["result"]["metadata"]["task_outputs"]["greeting"] == "async hello world"
-
-
-# =============================================================================
-# 3. Error propagation
-# =============================================================================
-
-
-class TestRunProgrammaticTaskError:
-    """_run_programmatic_task with invalid source code."""
-
-    @pytest.mark.asyncio
-    async def test_syntax_error_calls_write_error(self):
-        spec = _make_task_spec(SYNTAX_ERROR_SOURCE, output_fields=["name"])
-        with patch(WRITE_OUTPUT_PATH) as mock_write, patch(WRITE_ERROR_PATH) as mock_err:
-            await _run_programmatic_task(spec, contexts={})
-
-        mock_write.assert_not_called()
-        mock_err.assert_called_once()
-        error_str = mock_err.call_args[0][0]
-        assert isinstance(error_str, str)
-        # Should contain a traceback
-        assert "Traceback" in error_str or "SyntaxError" in error_str
-
-
-# =============================================================================
-# 4. Output serialization
-# =============================================================================
-
-
-class TestOutputSerialization:
-    """Verify enum, BaseModel, and primitive output serialization."""
-
-    @pytest.mark.asyncio
-    async def test_enum_serialized_as_value(self):
-        spec = _make_task_spec(ENUM_OUTPUT_SOURCE, output_fields=["color"])
-        with patch(WRITE_OUTPUT_PATH) as mock_write, patch(WRITE_ERROR_PATH):
-            await _run_programmatic_task(spec, contexts={})
-
-        output = mock_write.call_args[0][0]
-        assert output["success"] is True
-        assert output["result"]["metadata"]["task_outputs"]["color"] == "red"
-
-    @pytest.mark.asyncio
-    async def test_pydantic_serialized_with_model_dump(self):
-        spec = _make_task_spec(PYDANTIC_OUTPUT_SOURCE, output_fields=["info"])
-        with patch(WRITE_OUTPUT_PATH) as mock_write, patch(WRITE_ERROR_PATH):
-            await _run_programmatic_task(spec, contexts={})
-
-        output = mock_write.call_args[0][0]
-        assert output["success"] is True
-        info = output["result"]["metadata"]["task_outputs"]["info"]
-        assert info == {"x": 42, "y": "hello"}
-
-    @pytest.mark.asyncio
-    async def test_primitive_identity(self):
-        spec = _make_task_spec(
-            PRIMITIVE_OUTPUT_SOURCE,
-            output_fields=["count", "label"],
-        )
-        with patch(WRITE_OUTPUT_PATH) as mock_write, patch(WRITE_ERROR_PATH):
-            await _run_programmatic_task(spec, contexts={})
-
-        output = mock_write.call_args[0][0]
-        assert output["success"] is True
-        outputs = output["result"]["metadata"]["task_outputs"]
-        assert outputs["count"] == 7
-        assert outputs["label"] == "done"
-
-
-# =============================================================================
-# 5. Output nesting in metadata
-# =============================================================================
-
-
-class TestOutputNesting:
-    """task_outputs must live inside result.metadata, not as a sibling."""
-
-    @pytest.mark.asyncio
-    async def test_task_outputs_inside_metadata(self):
-        spec = _make_task_spec(
-            SIMPLE_TASK_SOURCE,
-            task_inputs={"name": "nest"},
-            output_fields=["greeting"],
-        )
-        with patch(WRITE_OUTPUT_PATH) as mock_write, patch(WRITE_ERROR_PATH):
-            await _run_programmatic_task(spec, contexts={})
-
-        output = mock_write.call_args[0][0]
-        # task_outputs must be nested under result -> metadata
-        assert "task_outputs" in output["result"]["metadata"]
-        # task_outputs must NOT be a sibling of result
-        assert "task_outputs" not in output
-
-
-# =============================================================================
-# 6. EffectCollector present
-# =============================================================================
-
-
-class TestEffectCollectorPresent:
-    """Output dict must include collected_effects with valid structure."""
-
-    @pytest.mark.asyncio
-    async def test_collected_effects_present(self):
-        spec = _make_task_spec(
-            SIMPLE_TASK_SOURCE,
-            task_inputs={"name": "fx"},
-            output_fields=["greeting"],
-        )
-        with patch(WRITE_OUTPUT_PATH) as mock_write, patch(WRITE_ERROR_PATH):
-            await _run_programmatic_task(spec, contexts={})
-
-        output = mock_write.call_args[0][0]
-        collected = output["collected_effects"]
-        assert collected is not None
-        assert "collector_id" in collected
-        assert "effects" in collected
-        assert isinstance(collected["effects"], list)
-
-
-# =============================================================================
-# 7. Input serialization in ContainerDevice
-# =============================================================================
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source",
+    [
+        SIMPLE_TASK_SOURCE,
+        ASYNC_TASK_SOURCE,
+        SYNTAX_ERROR_SOURCE,
+        ENUM_OUTPUT_SOURCE,
+        PYDANTIC_OUTPUT_SOURCE,
+        PRIMITIVE_OUTPUT_SOURCE,
+    ],
+)
+async def test_runner_refuses_source_before_dispatch(source):
+    spec = _make_task_spec(source, is_async=source == ASYNC_TASK_SOURCE)
+    with patch(WRITE_OUTPUT_PATH) as output, patch(WRITE_ERROR_PATH) as error:
+        await _run_programmatic_task(spec, contexts={})
+    output.assert_not_called()
+    error.assert_called_once()
+    assert "class reconstruction is disabled" in error.call_args.args[0]
 
 
 class TestInputSerializationContainerDevice:
@@ -345,7 +193,7 @@ class TestInputSerializationContainerDevice:
 class TestPreflightCheckSpec:
     """preflight_check_spec with various task_spec / prompt combinations."""
 
-    def test_task_spec_valid_source_no_errors(self):
+    def test_task_spec_valid_source_refused(self):
         spec = ExecutionSpec(
             prompt="",
             provider_config={},
@@ -359,7 +207,8 @@ class TestPreflightCheckSpec:
             ),
         )
         result = preflight_check_spec(spec)
-        assert result.is_ok
+        assert not result.is_ok
+        assert "class reconstruction is disabled" in result.errors[0]
 
     def test_task_spec_empty_source_error(self):
         spec = ExecutionSpec(

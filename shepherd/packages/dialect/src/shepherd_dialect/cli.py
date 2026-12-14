@@ -707,18 +707,15 @@ def _task_grant_summary_line(task: Any) -> str | None:
 
 def _emit_task_show(value: Any) -> None:
     description = _jsonable(value)
-    task = description.get("task") or {}
-    lock = task["lock"]
-    node = lock["node"]
-    entrypoint = lock["artifact"]["entrypoint"]
-    summary = _task_grant_summary_line(lock)
+    task = description["task"]
+    summary = _task_grant_summary_line(task)
     if summary is not None:
         click.echo(summary)
-    contract = lock["contract"]
+    contract = task["contract"]
     policy = contract.get("intrinsic_policy") or {} if isinstance(contract, dict) else {}
-    click.echo(f"Task {node['task_id']}@{node['version']}")
+    click.echo(f"Task {task['task_id']}@{task['version']}")
     click.echo(f"  status:  {task.get('status')}")
-    click.echo(f"  import:  {entrypoint['module']}:{entrypoint['qualname']}")
+    click.echo(f"  import:  {task['import_path']}")
     click.echo(f"  may:     {policy.get('may_default') if isinstance(policy, dict) else None}")
     if description.get("artifact"):
         click.echo("  artifact: present")

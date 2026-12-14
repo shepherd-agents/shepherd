@@ -284,9 +284,7 @@ def reconstruct_task(
 
     Function-form reconstruction uses the syntax nucleus owner paths
     (`shepherd_runtime.nucleus` and `shepherd_runtime.effects`) and returns
-    the reconstructed `CallableTask` object. Class-form source is delegated
-    to `reconstruct_task_class()` for compatibility with existing transform
-    workflows.
+    the reconstructed `CallableTask` object. Class source is refused before any import or execution.
     """
     try:
         shape = _detect_task_source_shape(source)
@@ -351,9 +349,9 @@ def try_reconstruct_task_class(
 def _detect_task_source_shape(source: str) -> str | None:
     tree = ast.parse(source)
     task_names = _task_decorator_names(tree)
+    if any(isinstance(node, ast.ClassDef) for node in tree.body):
+        return "class"
     for node in tree.body:
-        if isinstance(node, ast.ClassDef) and _has_task_decorator(node.decorator_list, task_names):
-            return "class"
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and _has_task_decorator(
             node.decorator_list, task_names
         ):

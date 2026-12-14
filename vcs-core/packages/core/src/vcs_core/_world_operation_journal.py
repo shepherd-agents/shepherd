@@ -395,7 +395,7 @@ class OperationJournalStore:
             insert_tree_entry(self._repo, root_builder, "meta", meta_builder.write(), pygit2.GIT_FILEMODE_TREE)
             root_tree = root_builder.write()
             signature = pygit2.Signature("vcs-core operation journal", "vcs-core@example.invalid")
-            parent_oids = [] if parent_oid is None else [pygit2.Oid(hex=parent_oid)]
+            parent_oids = [pygit2.Oid(hex=parent) for parent in _journal_parents(payload, parent_oid)]
             oid = create_commit_with_recovery(
                 self._repo,
                 None,
@@ -452,11 +452,28 @@ class OperationJournalStore:
             previous_journal_oid = None
         if previous_journal_oid is None and parent_oids:
             raise InvalidRepositoryStateError("operation journal root state must not have Git parents")
-        if previous_journal_oid is not None and parent_oids != (previous_journal_oid,):
+        if previous_journal_oid is not None and parent_oids[:1] != (previous_journal_oid,):
             raise InvalidRepositoryStateError("operation journal previous_journal_oid disagrees with Git parent")
+        if parent_oids != _journal_parents(payload, previous_journal_oid):
+            raise InvalidRepositoryStateError("operation journal Git parent list has a world custody mismatch")
         return OperationJournalEntry(
             oid=str(commit.id), payload=payload, parent_oid=previous_journal_oid, request_bytes=request_bytes
         )
+
+
+def _journal_parents(payload: Mapping[str, object], previous: str | None) -> tuple[str, ...]:
+    """Keep the first-parent journal chain and retain the first durable world by identity.
+
+    At world_committed the journal promises replay of this exact commit, but
+    publication may still be interrupted before any authority ref reaches it.
+    A string in operation-journal.json does not protect a commit from Git GC.
+    All later journal states inherit custody through their first parent.
+    """
+    if previous is None:
+        return ()
+    if payload["status"] == "world_committed":
+        return previous, _required_str(payload, "world_oid")
+    return (previous,)
 
 
 def _next_payload(

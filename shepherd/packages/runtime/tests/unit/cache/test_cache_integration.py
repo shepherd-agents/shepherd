@@ -11,7 +11,6 @@ from shepherd_runtime.scope import Scope
 from shepherd_runtime.task.authoring import Input, Output, TaskRef, task
 from shepherd_runtime.task.output import TaskRefReconstructionPolicy
 from shepherd_tests import MockProvider
-from shepherd_transform.source import extract_task_source, reconstruct_task_class
 
 
 @pytest.fixture(autouse=True)
@@ -396,59 +395,25 @@ class TestEndToEndCacheHit:
                 "If this fails with TypeError, there may be a datetime comparison issue."
             )
 
-    def test_taskref_output_is_cached_as_source_and_rehydrated_on_hit(self, tmp_path: Path):
-        """Cached TaskRef outputs should survive cache store and cache hit paths."""
-
-        def get_cache_hit(task_instance) -> bool:
-            private = object.__getattribute__(task_instance, "__pydantic_private__")
-            return private.get("_cache_hit", False) if private else False
+    @pytest.mark.parametrize("task_class", [TransformTask, BatchTransformTask])
+    def test_refused_taskref_is_never_cached(self, tmp_path: Path, task_class):
+        from shepherd_core.errors import TaskRefOutputError
 
         with Scope(root=True, project_path=tmp_path) as scope:
             scope.register_provider("default", MockProvider(), default=True)
+            with pytest.raises(TaskRefOutputError, match="class reconstruction is disabled"):
+                task_class()
+            assert not list(scope.effects.query(CacheStored))
+            assert not list(scope.effects.query(CacheHit))
 
-            first = TransformTask()
-            second = TransformTask()
-
-            assert get_cache_hit(first) is False
-            assert get_cache_hit(second) is True
-            assert second.transformed is not None
-            assert extract_task_source(first.transformed) == extract_task_source(second.transformed)
-
-            cache_stored = list(scope.effects.query(CacheStored))
-            cache_hits = list(scope.effects.query(CacheHit))
-            assert len(cache_stored) == 1
-            assert len(cache_hits) == 1
-
-    def test_list_taskref_output_is_rehydrated_on_cache_hit(self, tmp_path: Path):
-        """Cached list[TaskRef] outputs should rehydrate back to task classes."""
+    def test_declared_taskref_inputs_hash_by_source(self, tmp_path: Path):
+        """Equivalent declared task inputs should hit the same cache key."""
 
         def get_cache_hit(task_instance) -> bool:
             private = object.__getattribute__(task_instance, "__pydantic_private__")
             return private.get("_cache_hit", False) if private else False
 
-        with Scope(root=True, project_path=tmp_path) as scope:
-            scope.register_provider("default", MockProvider(), default=True)
-
-            first = BatchTransformTask()
-            second = BatchTransformTask()
-
-            assert get_cache_hit(first) is False
-            assert get_cache_hit(second) is True
-            assert isinstance(second.transformed, list)
-            assert len(second.transformed) == 1
-            assert isinstance(second.transformed[0], type)
-            assert extract_task_source(first.transformed[0]) == extract_task_source(second.transformed[0])
-
-    def test_reconstructed_taskref_inputs_hash_by_source(self, tmp_path: Path):
-        """Equivalent reconstructed task inputs should hit the same cache key."""
-
-        def get_cache_hit(task_instance) -> bool:
-            private = object.__getattribute__(task_instance, "__pydantic_private__")
-            return private.get("_cache_hit", False) if private else False
-
-        source = extract_task_source(SimpleTask)
-        first_target = reconstruct_task_class(source)
-        second_target = reconstruct_task_class(source)
+        first_target = second_target = SimpleTask
 
         with Scope(root=True, project_path=tmp_path) as scope:
             scope.register_provider("default", MockProvider(), default=True)
@@ -480,16 +445,11 @@ class TestEndToEndCacheHit:
             with Scope(root=True, project_path=tmp_path) as scope:
                 scope.register_provider("default", provider, default=True)
 
-                first = await TransformTask.arun(
-                    scope=scope,
-                    taskref_policy=TaskRefReconstructionPolicy.allowlisted("my_domain"),
-                )
-                second = await TransformTask.arun(
-                    scope=scope,
-                    taskref_policy=TaskRefReconstructionPolicy.allowlisted("my_domain"),
-                )
+                from shepherd_core.errors import TaskRefOutputError
 
-                assert extract_task_source(first.transformed) == source
-                assert extract_task_source(second.transformed) == source
-                cache_hits = list(scope.effects.query(CacheHit))
-                assert len(cache_hits) == 1
+                with pytest.raises(TaskRefOutputError, match="class reconstruction is disabled"):
+                    await TransformTask.arun(
+                        scope=scope,
+                        taskref_policy=TaskRefReconstructionPolicy.allowlisted("my_domain"),
+                    )
+                assert not list(scope.effects.query(CacheHit))

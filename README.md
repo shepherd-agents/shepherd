@@ -105,8 +105,8 @@ is an ordinary value. Inspect the resolved declaration with `shepherd task show 
 Assign disjoint roots to named bindings and inspect each change with
 `run.changeset(name="backend")`. The supervisor settles the entire proposal once.
 A jailed run enforces writable roots through Seatbelt or Landlock. Advisory execution
-does not enforce them at the OS boundary. Local tasks and legacy class loading require
-trusted code. Registration accepts explicit source or a unique import path.
+does not enforce them at the OS boundary. Local tasks require trusted code. Legacy class reconstruction
+is disabled, including direct loading, provider output and cache restoration. Registration accepts explicit source or a unique import path.
 Producer attribution and linked workspace execution are unsupported in this release.
 
 ## Examples

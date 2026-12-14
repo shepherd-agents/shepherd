@@ -106,30 +106,9 @@ def build_transform_proposal(
 
 @task
 class TransformTask(BaseModel):  # type: ignore[operator]
-    """Transform a task based on natural language instructions.
+    """Transform a task into a source proposal for manual review.
 
-    Takes a task object and transformation instructions, produces
-    modified source code that can be reconstructed into a working task.
-
-    The transformed task is automatically reconstructed from the LLM's
-    source code output using owner-path source validation and reconstruction.
-
-    Example:
-        >>> result = await scope.execute(
-        ...     TransformTask(
-        ...         target=Calculator,
-        ...         instruction="Add logging for each operation",
-        ...     )
-        ... )
-        >>>
-        >>> # Verify the transformation preserves behavior
-        >>> grounding = result.verify_transformation(Calculator)
-        >>> if grounding.passed:
-        ...     LoggingCalculator = result.transformed
-
-    See Also:
-        - verify_transformation(): Verify behavior is preserved
-        - shepherd_transform.grounding: Behavioral grounding utilities
+    Class reconstruction is disabled. Supply a locally declared task to verify behavior.
     """
 
     # Inputs
@@ -150,10 +129,9 @@ class TransformTask(BaseModel):  # type: ignore[operator]
     ]
 
     # Outputs
-    transformed: Annotated[  # type: ignore[valid-type]
-        Output(TaskRef),
-        Field(description="The transformed task object (auto-reconstructed from source)"),
-    ]
+    # Only local code can supply a declared task for explicit verification.
+    # Provider responses carry source text, never a reconstructed class.
+    transformed: Any = Field(default=None, exclude=True)
     transformed_source: Annotated[  # type: ignore[valid-type]
         Output(str),
         Field(description="Source code of the transformed task"),

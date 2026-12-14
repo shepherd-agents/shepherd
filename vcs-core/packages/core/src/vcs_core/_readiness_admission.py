@@ -380,7 +380,7 @@ def _exception_from_readiness(result: ReadinessResult, *, attempted: str) -> Exc
         msg = (
             f"{attempted} blocked by {len(orphaned_scopes)} orphaned scope ref(s) "
             f"from a prior session: {', '.join(names)}. "
-            "Call archive_orphaned_scopes() to clean up."
+            "Inspect vcs-core readiness --command shepherd.run before resolving protected scopes."
         )
         return OpenScopeError(msg)
     nested_quiescence = tuple(
