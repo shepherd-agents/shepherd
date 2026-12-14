@@ -3310,7 +3310,7 @@ provides-extras = ["providers", "contexts", "banking", "sandboxes", "transform",
 
 [[package]]
 name = "shepherd-authoring"
-version = "0.3.0"
+version = "0.4.0"
 source = { editable = "shepherd/packages/authoring" }
 dependencies = [
     { name = "pyyaml" },
@@ -3360,7 +3360,7 @@ typing = [{ name = "mypy", specifier = ">=1.10.0,<2.0.0" }]
 
 [[package]]
 name = "shepherd-banking"
-version = "0.3.0"
+version = "0.4.0"
 source = { editable = "shepherd/extras/banking" }
 dependencies = [
     { name = "shepherd-core" },
@@ -3406,7 +3406,7 @@ typing = [{ name = "mypy", specifier = ">=1.10.0,<2.0.0" }]
 
 [[package]]
 name = "shepherd-coding"
-version = "0.3.0"
+version = "0.4.0"
 source = { editable = "shepherd/extras/coding" }
 dependencies = [
     { name = "shepherd-core" },
@@ -3800,12 +3800,12 @@ typing = [{ name = "mypy", specifier = ">=1.10.0,<2.0.0" }]
 
 [[package]]
 name = "shepherd-sandboxes"
-version = "0.3.0"
+version = "0.4.0"
 source = { editable = "shepherd/packages/sandboxes" }
 
 [[package]]
 name = "shepherd-tests"
-version = "0.3.0"
+version = "0.4.0"
 source = { editable = "shepherd/packages/tests" }
 dependencies = [
     { name = "pytest" },
@@ -3841,7 +3841,7 @@ provides-extras = ["vcr", "all", "dev"]
 
 [[package]]
 name = "shepherd-trace-viewer"
-version = "0.3.0"
+version = "0.4.0"
 source = { editable = "shepherd/extras/trace-viewer" }
 
 [package.optional-dependencies]
@@ -3881,9 +3881,10 @@ test = [
 
 [[package]]
 name = "shepherd-transform"
-version = "0.3.0"
+version = "0.4.0"
 source = { editable = "shepherd/packages/transform" }
 dependencies = [
+    { name = "shepherd-core" },
     { name = "shepherd-runtime" },
 ]
 
@@ -3900,7 +3901,10 @@ typing = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "shepherd-runtime", editable = "shepherd/packages/runtime" }]
+requires-dist = [
+    { name = "shepherd-core", editable = "shepherd/packages/core" },
+    { name = "shepherd-runtime", editable = "shepherd/packages/runtime" },
+]
 
 [package.metadata.requires-dev]
 lint = [{ name = "ruff", specifier = ">=0.5.0,<1.0.0" }]
