@@ -436,13 +436,14 @@ from pathlib import Path
 from vcs_core.runtime_api import VcsCore,PreparationPolicy,PreparationImageRequest,StoredFileImage,PreparationRequest,PreparationLimits
 from vcs_core.testing import local_preparation_profile
 profile=local_preparation_profile()
-controls,workspace,digest,images=sys.argv[1:]
+controls,workspace,digest,images,ready=sys.argv[1:]
 policy=PreparationPolicy(Path(controls),(digest,),profile=profile)
 core=VcsCore(workspace,substrates=[],preparation_policy=policy)
 image_request=PreparationImageRequest("owner-loss",*(StoredFileImage.from_json(ref) for ref in json.loads(images)),profile=profile)
 cap=core.preparation_capability(policy,image_request)
 image=core.lease_preparation_image(image_request,cap,prime=lambda _root:None)
 request=PreparationRequest("owner-loss",image,"runtime/bin/python3.12","task/bootstrap.py",("task","runtime/lib/python3.12","runtime/lib/python3.12/lib-dynload"),".",{"MODE":"hang"},b"",PreparationLimits(wall_ms=10000),profile=profile)
+Path(ready).touch(exist_ok=False)
 cap.prepare(request)
 """
     process = subprocess.Popen(
@@ -454,10 +455,18 @@ cap.prepare(request)
             str(tmp_path / "workspace"),
             image.digest,
             json.dumps([image.image_request.runtime_image.to_json(), image.image_request.task_image.to_json()]),
+            str(tmp_path / "owner-ready"),
         ]  # the session cache home is inherited through the environment
     )
     worker = None
     try:
+        # Opening the host and verifying its stored runtime can take longer
+        # than the worker's entire execution limit. Bound setup independently.
+        ready = tmp_path / "owner-ready"
+        setup_deadline = time.monotonic() + 60
+        while not ready.exists() and process.poll() is None and time.monotonic() < setup_deadline:
+            time.sleep(0.01)
+        assert ready.exists(), f"preparation owner did not finish setup (exit={process.poll()})"
         deadline = time.monotonic() + 10
         parent = psutil.Process(process.pid)
         while worker is None and time.monotonic() < deadline:
