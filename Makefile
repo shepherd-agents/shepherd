@@ -44,6 +44,7 @@ help:
 	@echo "  make test_integration - Run cross-package integration tests"
 	@echo "  make test_convergence - Run cross-project commons-vcs convergence gate"
 	@echo "  make test_e2e         - Run container/e2e tests"
+	@echo "  make test-portable    - Run portable public release checks without a native runtime"
 	@echo "  make baseline         - Run the canonical end-to-end spine (deterministic, no API key)"
 	@echo "  make lint             - Alias for lint-report during the transition"
 	@echo "  make lint-report      - Report active-code lint/format debt without failing"
@@ -52,7 +53,7 @@ help:
 	@echo "  make format           - Mutating autofix + format for active-code targets"
 	@echo "  make format-packages  - Run legacy package-local format loops"
 	@echo "  make typecheck-runtime - Type check shepherd-runtime with package-safe mypy module mapping"
-	@echo "  make lock-check       - Verify root and standalone shepherd2 lockfiles"
+	@echo "  make lock-check       - Verify the workspace lock, including shepherd2"
 	@echo "  make clean            - Clean build artifacts from all packages"
 	@echo ""
 	@echo "Publishing (single bundled shepherd-ai wheel):"
@@ -73,7 +74,7 @@ help:
 
 # Install all packages in development mode
 install:
-	uv sync
+	uv sync --frozen --all-packages --all-groups
 
 dev-install:
 	@test -x .venv/bin/pip || { echo "Create a virtualenv first: python -m venv .venv"; exit 1; }
@@ -210,7 +211,6 @@ typecheck-vcs-core:
 
 lock-check:
 	uv lock --check
-	uv lock --directory shepherd2 --check
 
 # Clean all packages
 clean:
@@ -253,10 +253,11 @@ test-kernel-v3-reference:
 
 # Build the single bundled shepherd-ai distribution for PyPI
 build-dist:
-	uv run --no-project python packaging/shepherd-ai/build.py
+	uv run --no-project --python 3.12 python -I packaging/shepherd-ai/build.py
 
 # Validate the built artifacts render/install-check cleanly
 check-dist:
+	uv run --no-project --python 3.12 python -I packaging/shepherd-ai/handoff.py inspect
 	uvx twine check dist/shepherd_ai-*
 
 # Verify all imports work
@@ -268,34 +269,53 @@ verify:
 	@uv run --directory shepherd2 python -c "import shepherd2; print('  shepherd2: OK')"
 	@echo "All imports verified!"
 
-# --- 0.2.0 release evidence -------------------------------------------------
-# Executes the Lane C per-binding jail acceptance gate (A1-A7) to a JUnit
-# report, then fails unless the sentinel confirms all 10 gate ids were
-# collected AND passed with the 7 jailed legs skip-free. The release evidence
-# packet and the public macOS CI job both cite this target, so "proven
-# executed, not skipped" is the same mechanism in both places. Native syscall
-# jail evidence requires a jail-capable host (macOS Seatbelt / Linux Landlock).
-.PHONY: release-evidence-lane-c
-release-evidence-lane-c:
-	@mkdir -p tmp/release-evidence
-	-uv run --directory shepherd/packages/dialect --group dev pytest tests/test_lane_c_acceptance_gate.py \
-		-rA -q --junitxml=$(CURDIR)/tmp/release-evidence/lane-c.junit.xml
-	uv run python scripts/check_executed_evidence.py \
-		--junitxml tmp/release-evidence/lane-c.junit.xml --profile lane-c
+# Match the frozen setup in public CI. Run package-specific tests from their
+# own directory so the repository's shepherd2 directory cannot shadow imports.
+PUBLIC_RUN = uv run --frozen --all-packages --all-groups --all-extras
+PUBLIC_TEST = python -m pytest -q -ra --strict-markers
 
-# Beat-0 safety bar (0.3.0): fabrication fence + placement refusal + W0 correctness.
-# All legs are offline; runs from the repo root (the profile's classnames are
-# root-relative) and forbids skips — every leg must execute on every host.
-.PHONY: release-evidence-beat0
+.PHONY: test-portable
+test-portable:
+	$(PUBLIC_RUN) $(PUBLIC_TEST) -m "not prepared_native" \
+		shepherd/integration-tests/test_import_boundaries.py \
+		shepherd/packages/kernel-v3-reference/tests/test_import_boundaries.py \
+		shepherd/packages/dialect/tests/test_runtime_layers.py \
+		shepherd/packages/meta/tests/unit/test_doctor.py \
+		shepherd/packages/meta/tests/unit/test_init_cli.py \
+		integration-tests/test_workspace_fresh_state.py \
+		integration-tests/test_quickstart_core.py \
+		integration-tests/test_run_path_guard.py \
+		integration-tests/test_d2_boundary.py \
+		integration-tests/test_shepherd_vcscore_import_boundaries.py \
+		integration-tests/test_release_handoff.py \
+		scripts/test_public_evidence.py
+	$(PUBLIC_RUN) --directory shepherd2 $(PUBLIC_TEST) \
+		tests/test_import_boundaries.py tests/test_skeleton_imports.py
+	$(PUBLIC_RUN) --directory shepherd/packages/dialect $(PUBLIC_TEST) \
+		-m "not prepared_native and not workspace_native_jail and not workspace_smoke and not workspace_scenario and not container and not slow" \
+		tests/test_workspace_control_registration_component.py tests/test_registration_host.py \
+		tests/test_run_repair.py \
+		tests/test_workspace_control_apply.py::test_facade_guard_gitrepo_noun_stays_verb_free \
+		tests/test_workspace_control_apply.py::test_workspace_module_settlement_kind_map_matches_authority_routes \
+		tests/test_workspace_control_fenced_run_start.py tests/test_workspace_control_vocabulary.py
+	$(PUBLIC_RUN) --directory shepherd/packages/kernel-v3-reference $(PUBLIC_TEST)
+
+# Never ignore pytest's exit status. Each invocation verifies its own fresh
+# report and the required test IDs, including the jailed legs.
+.PHONY: release-evidence-lane-c release-evidence-beat0 release-evidence-native-apply \
+	release-evidence-linux-policy release-evidence-quickstart
+
+release-evidence-lane-c:
+	$(PUBLIC_RUN) python -m scripts.public_evidence lane-c
+
 release-evidence-beat0:
-	@mkdir -p tmp/release-evidence
-	-uv run pytest \
-		shepherd/packages/dialect/tests/test_handle_return_fence.py \
-		shepherd/packages/dialect/tests/test_placement_refusal_dialect_lane.py \
-		shepherd/packages/dialect/tests/test_model_call_key_shim_dialect.py \
-		shepherd/packages/runtime/tests/unit/step/test_handle_return_fence.py \
-		shepherd/packages/runtime/tests/unit/nucleus/test_placement_refusal.py \
-		shepherd/packages/runtime/tests/unit/nucleus/test_w0_correctness.py \
-		-rA -q --junitxml=$(CURDIR)/tmp/release-evidence/beat0.junit.xml
-	uv run python scripts/check_executed_evidence.py \
-		--junitxml tmp/release-evidence/beat0.junit.xml --profile beat0-safety --forbid-skips
+	$(PUBLIC_RUN) python -m scripts.public_evidence beat0-safety
+
+release-evidence-native-apply:
+	$(PUBLIC_RUN) python -m scripts.public_evidence native-apply
+
+release-evidence-linux-policy:
+	$(PUBLIC_RUN) python -m scripts.public_evidence preparation-linux-policy
+
+release-evidence-quickstart:
+	$(PUBLIC_RUN) python -m scripts.public_evidence quickstart

@@ -1,52 +1,43 @@
-# Dedicated Lane C Linux Landlock probe (T1 W3.1 / ISS-012).
-#
-# The main `container-tests` job cannot answer the Landlock question: it dies in the
-# overlay-session step (ISS-012 env debt) before the Lane C evidence step runs. This
-# workflow runs ONLY the Lane C acceptance gate + executed-evidence sentinel in the same
-# privileged container, so the "does the per-binding syscall jail run skip-free on Linux
-# Landlock?" question gets a clean, loud answer independent of the unrelated env debt.
-#
-# The sentinel is authoritative (mirrored `|| true`, like the Makefile's `-` prefix): a
-# skipped jailed leg or a narrowed selection is RED, so Landlock unavailability surfaces as
-# a loud blocker artifact, never a silent skip. GREEN here unblocks W3.2's caveat flip.
-#
-# Triggers: push to any `probe/**` branch (zero coordination — touches nothing shared), or
-# manual `workflow_dispatch` once this file is on the default branch.
 name: Lane C Linux Probe
 
 on:
+  workflow_call:
   push:
     branches: ["probe/**"]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   lane-c-linux:
-    runs-on: ubuntu-latest
-    container:
-      image: python:3.12-slim
-      options: --privileged
+    # This is an unprivileged host check. A privileged overlay container
+    # cannot demonstrate the installed user's Landlock policy.
+    runs-on: ubuntu-24.04-arm
+    env:
+      UV_PYTHON: '3.12'
+      UV_NO_SYNC: '1'
     steps:
-      - uses: actions/checkout@v4
-      - name: Install system dependencies
-        run: apt-get update && apt-get install -y --no-install-recommends fuse-overlayfs fuse3 git && rm -rf /var/lib/apt/lists/*
-      - name: Install uv
-        run: pip install --no-cache-dir uv
-      - name: Install dialect dependencies
-        working-directory: shepherd/packages/dialect
-        run: uv sync --group dev
-      # Run BY PATH (matching `make release-evidence-lane-c`) — the gate file carries
-      # `workspace_scenario`, not `container`, so a `-m container` selection would deselect it.
-      - name: Run Lane C acceptance gate (Landlock executed evidence)
-        working-directory: shepherd/packages/dialect
-        run: |
-          mkdir -p "$GITHUB_WORKSPACE/tmp/release-evidence"
-          uv run pytest tests/test_lane_c_acceptance_gate.py -rA -q \
-            --junitxml="$GITHUB_WORKSPACE/tmp/release-evidence/lane-c-linux.junit.xml" || true
-      - name: Assert Lane C jailed legs executed (evidence sentinel)
-        run: python scripts/check_executed_evidence.py --junitxml "$GITHUB_WORKSPACE/tmp/release-evidence/lane-c-linux.junit.xml" --profile lane-c
-      - name: Upload Lane C Linux JUnit
-        if: always()
-        uses: actions/upload-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          name: lane-c-linux-probe-junit
-          path: tmp/release-evidence/lane-c-linux.junit.xml
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: '0.11.7'
+          enable-cache: false
+      - run: uv sync --frozen --all-packages --all-groups --all-extras
+      - name: Provision the pinned interpreter in a fresh directory
+        run: |
+          echo "SHEPHERD_INTERPRETER_LAYERS=$RUNNER_TEMP/layers" >> "$GITHUB_ENV"
+          SHEPHERD_INTERPRETER_LAYERS="$RUNNER_TEMP/layers" uv run --no-sync shepherd runtime install
+      - run: make release-evidence-linux-policy
+      - run: make release-evidence-quickstart
+      - run: make release-evidence-lane-c
+      - run: make release-evidence-native-apply
+      - name: Preserve native JUnit reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: native-${{ runner.os }}-${{ runner.arch }}-${{ github.run_attempt }}
+          path: tmp/release-evidence/*/results.xml
+          if-no-files-found: error
