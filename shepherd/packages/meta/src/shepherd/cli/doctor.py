@@ -147,12 +147,14 @@ def _claude_checks(*, probe: bool = False) -> list[dict[str, object]]:
 def _workspace_activation_check(cwd: Path, *, backend: WorkspaceBackendOption) -> dict[str, object]:
     try:
         from shepherd_dialect.workspace_control import ShepherdWorkspace
+        from vcs_core.runtime_api import run_readiness_allowed
 
         selected_backend = None if backend == "auto" else backend
         with ShepherdWorkspace.discover(cwd, activate=True, backend=selected_backend) as workspace:
             core = workspace.mg
             if (
-                core.list_workspace_authority_pending()
+                not run_readiness_allowed(core)
+                or core.list_workspace_authority_pending()
                 or core.list_authority_settlement_pending()
                 or core.list_orphaned_scope_refs()
                 or core.list_orphaned_operations()
@@ -160,7 +162,8 @@ def _workspace_activation_check(cwd: Path, *, backend: WorkspaceBackendOption) -
                 return _check(
                     "workspace",
                     False,
-                    "Unresolved operations. Inspect 'vcs-core readiness --command shepherd.run' and 'shepherd run list --json'. "
+                    "Workspace blocked. Inspect 'vcs-core readiness --command shepherd.run' "
+                    "and 'shepherd run list --json'. "
                     "For an interrupted seal, inspect 'shepherd run repair --seal RUN_ID'.",
                 )
     except Exception as exc:  # noqa: BLE001

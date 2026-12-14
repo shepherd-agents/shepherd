@@ -1655,6 +1655,12 @@ def test_workspace_control_cli_trace_reads_run_trace(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(cli, "_open_workspace", lambda **kwargs: ShepherdWorkspace(mg))
     runner = CliRunner()
 
+    human = runner.invoke(cli.main, ["run", "trace", "--latest", "--events"])
+    assert human.exit_code == 0, human.output
+    assert human.output.splitlines()[0] == "Trace run-1"
+    assert "run_ref:" not in human.output
+    assert "run.lifecycle" in human.output
+
     summary_result = runner.invoke(cli.main, ["run", "trace", "@latest", "--json"])
     assert summary_result.exit_code == 0, summary_result.output
     summary_json = json.loads(summary_result.output)

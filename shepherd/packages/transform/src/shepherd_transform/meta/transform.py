@@ -23,8 +23,7 @@ if TYPE_CHECKING:
 class TransformProposal:
     """Reconstructed transform proposal from raw source.
 
-    This stays on the transform owner path and accepts either class-form
-    task classes or function-form callable tasks reconstructed from source.
+    Supply a declared task or load trusted function source explicitly.
     """
 
     target: object
@@ -88,7 +87,7 @@ def build_transform_proposal(
     extra_namespace: dict[str, Any] | None = None,
     validate: bool = True,
 ) -> TransformProposal:
-    """Reconstruct a transform proposal from source without class-only assumptions."""
+    """Execute trusted function source supplied by the caller to build a proposal."""
     reconstructed = reconstruct_task(
         transformed_source,
         imports=imports,
@@ -200,28 +199,16 @@ class TransformTask(BaseModel):  # type: ignore[operator]
             equivalence=equivalence,
         )
 
-    def build_proposal(
-        self,
-        *,
-        imports: list[str] | None = None,
-        extra_namespace: dict[str, Any] | None = None,
-        validate: bool = True,
-    ) -> TransformProposal:
-        """Build a source-backed proposal for class-form or function-form transforms."""
-        transformed_source = self.transformed_source
-        if not transformed_source and self.transformed is not None:
-            transformed_source = extract_task_source(self.transformed)
-        if not transformed_source:
-            raise ValueError("No transformed source available - execute the task first")
-
-        return build_transform_proposal(
+    def build_proposal(self) -> TransformProposal:
+        """Pair provider text with an explicitly supplied task without running the text."""
+        if self.transformed is None:
+            raise ValueError("Review the source and supply a declared task before building a proposal.")
+        return TransformProposal(
             target=self.target,
-            transformed_source=transformed_source,
+            source=self.transformed_source or extract_task_source(self.transformed),
+            task=self.transformed,
             instruction=self.instruction,
             explanation=self.explanation,
-            imports=imports,
-            extra_namespace=extra_namespace,
-            validate=validate,
         )
 
 

@@ -148,6 +148,7 @@ __all__ = [
     "read_installed_ground_binding",
     "resolve_interrupted_seal",
     "run_confined_runtime_probe",
+    "run_readiness_allowed",
     "substrate_client",
     "trusted_host_file_io",
     "validate_preparation_environment",
@@ -159,6 +160,13 @@ __all__ = [
 #: The consumer call-API version — independent of SPI_VERSION; the shared
 #: command-seam types co-version with the SPI (runtime-call-api.md §5).
 CALL_API_VERSION = "v0.1"
+
+
+def run_readiness_allowed(core: VcsCore) -> bool:
+    """Evaluate ground run blockers for diagnostics without granting admission."""
+    from vcs_core._query_readiness import ReadinessRequest
+
+    return core.query_readiness(ReadinessRequest.create(command="shepherd.run")).allowed
 
 
 def version_surfaces() -> dict[str, object]:

@@ -87,8 +87,8 @@ Use a fresh prepared project on macOS ARM64, the Claude CLI and an authorized ac
 Review generated code and expected costs before running the example.
 
 ```bash
-shepherd demo write agent-task > agent_task.py
-python agent_task.py
+shepherd demo write agent-task > ../agent_task.py
+python ../agent_task.py
 shepherd run changeset --latest
 ```
 
@@ -108,6 +108,8 @@ A jailed run enforces writable roots through Seatbelt or Landlock. Advisory exec
 does not enforce them at the OS boundary. Local tasks require trusted code. Legacy class reconstruction
 is disabled, including direct loading, provider output and cache restoration. Registration accepts explicit source or a unique import path.
 Producer attribution and linked workspace execution are unsupported in this release.
+Declare local tasks directly. Loading task classes from source text is disabled, including
+when the text came from a local file, a provider or a cache.
 
 ## Examples
 

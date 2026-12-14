@@ -173,6 +173,9 @@ def test_existing_workspace_requires_its_own_healthy_image(monkeypatch, tmp_path
 def _workspace(blocker=None):
     return SimpleNamespace(
         mg=SimpleNamespace(
+            query_readiness=lambda request: SimpleNamespace(
+                allowed=request.command == "shepherd.run" and blocker != "journal"
+            ),
             list_workspace_authority_pending=lambda: ("publication",) if blocker == "publication" else (),
             list_authority_settlement_pending=lambda: ("apply",) if blocker == "apply" else (),
             list_orphaned_scope_refs=lambda: ("scope",) if blocker == "scope" else (),
@@ -181,7 +184,7 @@ def _workspace(blocker=None):
     )
 
 
-@pytest.mark.parametrize("blocker", ["publication", "apply", "scope", "operation"])
+@pytest.mark.parametrize("blocker", ["publication", "apply", "scope", "operation", "journal"])
 def test_unresolved_operation_prevents_readiness(monkeypatch, tmp_path, blocker):
     from shepherd_dialect.workspace_control import ShepherdWorkspace
 

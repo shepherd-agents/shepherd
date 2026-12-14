@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from vcs_core._errors import InvalidRepositoryStateError
 from vcs_core._operation_projection import project_pointer_history
+from vcs_core._seal_handoff import seal_handoff_ref
 from vcs_core._workspace_authority import pending_workspace_authority_records
 from vcs_core._world_authority_finalizer import MAX_AUTHORITY_RETRY_ATTEMPTS, WorldAuthorityFinalizer
 from vcs_core.git_store import read_effect_json
@@ -123,6 +124,13 @@ def resolve_interrupted_seal(owner: VcsCore, *, key: str, cancel: bool = False) 
         manager = owner._world_storage()
         current = WorldAuthorityFinalizer(manager)
         archived = not owner.store.ref_exists(ref)
+        # Registry-wide queries reject even the expected archive/registry gap.
+        # The exact handoff is authoritative even before status becomes retained.
+        entry = registry.entries_by_ref[ref]
+        _require(
+            not owner.store.ref_exists(seal_handoff_ref(entry.name, entry.instance_id)),
+            "child has retained custody",
+        )
         if seal.discarded:
             _require(archived, "discarded child still has a live ref")
             if current.current_world_oid(ref) is None:
@@ -139,10 +147,6 @@ def resolve_interrupted_seal(owner: VcsCore, *, key: str, cancel: bool = False) 
             and not owner._orphaned_operations
             and not any(e.parent_ref == ref and e.status == "live" for e in registry.entries),
             "child is live, protected or has unresolved dependents",
-        )
-        _require(
-            not any(row.scope_ref == ref for row in owner.list_retained_outputs(binding="workspace")),
-            "child has retained custody",
         )
         pending = pending_workspace_authority_records(owner._repo_path)
         if pending:
@@ -189,7 +193,6 @@ def resolve_interrupted_seal(owner: VcsCore, *, key: str, cancel: bool = False) 
             "published world changed",
         )
         if cancel:
-            entry = registry.entries_by_ref[ref]
             if archived:
                 from vcs_core._vcscore_lifecycle import _publish_scope_registry_status_locked
 

@@ -11,6 +11,7 @@ from shepherd_transform.source import (
     ReconstructionError,
     ReconstructionResult,
     extract_task_source,
+    reconstruct_task,
     reconstruct_task_class,
     try_reconstruct_task_class,
 )
@@ -122,3 +123,14 @@ def test_attempted_class_reconstruction_is_an_explicit_refusal(source):
     assert result.task_class is None
     assert result.error_type == "SECURITY_ERROR"
     assert "class reconstruction is disabled" in result.error
+
+
+@pytest.mark.parametrize("validate", [False, True])
+@pytest.mark.parametrize("imports", [None, ["class Placeholder: pass"], ["import math; value = 1"]])
+def test_callable_reconstruction_rejects_mixed_source_and_non_imports(validate, imports):
+    source = "@task\ndef proposal():\n    pass\n"
+    if imports is None:
+        source += "    class Placeholder: pass\n"
+    with pytest.raises(ReconstructionError) as caught:
+        reconstruct_task(source, imports=imports, validate=validate)
+    assert caught.value.error_type == ("CLASS_RECONSTRUCTION_DISABLED" if imports is None else "INVALID_IMPORT")

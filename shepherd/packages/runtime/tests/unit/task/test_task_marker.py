@@ -297,16 +297,12 @@ class TestPromptGenerationWithTaskRef:
 class TestOutputSchemaWithTaskRef:
     """Tests for structured output schema generation with TaskRef outputs."""
 
-    def test_taskref_output_schema_is_string(self):
-        """TaskRef outputs are exposed to providers as strings."""
-        meta = extract_task_metadata(TransformTask)
+    def test_refuse_class_output_before_requesting_source(self):
+        import pytest
+        from shepherd_core.errors import TaskRefOutputError
 
-        schema = generate_output_schema(meta)
-        assert schema is not None
-
-        transformed_schema = schema["schema"]["properties"]["transformed"]
-        assert transformed_schema["type"] == "string"
-        assert "Raw Python source" in transformed_schema["description"]
+        with pytest.raises(TaskRefOutputError, match="class reconstruction is disabled"):
+            generate_output_schema(extract_task_metadata(TransformTask))
 
 
 class TestTaskRefSourceProposal:

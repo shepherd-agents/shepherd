@@ -621,9 +621,9 @@ def _emit_trace(trace: RunTrace, *, show_events: bool, json_output: bool) -> Non
         _emit_json({"summary": trace.summary(), "events": list(trace.events)} if show_events else trace.summary())
         return
     summary = trace.summary()
-    click.echo(f"Trace {summary.get('run_id') or summary.get('execution_id') or '(unknown)'}")
+    click.echo(f"Trace {trace.run_ref or '(unknown)'}")
     for key, item in summary.items():
-        if key in {"run_id", "execution_id"}:
+        if key == "run_ref":
             continue
         click.echo(f"  {key}: {item}")
     if show_events:
