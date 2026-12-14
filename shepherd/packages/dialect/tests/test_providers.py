@@ -46,7 +46,7 @@ def test_command_argv_is_the_s1_shape(tmp_path) -> None:
     assert argv[3] == "90"
     env_block = argv[argv.index("/usr/bin/env") : argv.index("/somewhere/claude")]
     scratch = str(tmp_path / ".claude-scratch")
-    for var in ("HOME", "CLAUDE_CONFIG_DIR", "TMPDIR"):
+    for var in ("HOME", "CLAUDE_CONFIG_DIR", "TMPDIR", "CLAUDE_CODE_TMPDIR"):
         assert any(a.startswith(f"{var}={scratch}") for a in env_block), f"{var} must redirect into the scratch"
     assert "DISABLE_AUTOUPDATER=1" in env_block
     body = argv[argv.index("/somewhere/claude") :]
@@ -154,6 +154,9 @@ def test_headless_argv_is_uncapped_by_default(tmp_path) -> None:
     """No ``max_turns`` set → no ``--max-turns`` flag; the budget alarm is the bound."""
     argv = ClaudeHeadlessProvider(prompt="do the thing").command_argv(tmp_path, "/somewhere/claude")
     assert "--max-turns" not in argv
+    scratch = tmp_path / ".claude-scratch" / "tmp"
+    assert f"CLAUDE_CODE_TMPDIR={scratch}" in argv
+    assert f"TMPDIR={scratch}" in argv
     # The wall-clock alarm still rides the argv as the always-on guardrail.
     assert argv[0] == "/usr/bin/perl"
     assert argv[3] == "240"
@@ -686,3 +689,76 @@ def test_providers_import_no_sdk_and_no_legacy_reach() -> None:
     )
     out = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True)
     assert out.stdout.strip() == "none"
+
+
+def test_headless_shell_uses_only_owned_scratch_and_records_command_digest(tmp_path, monkeypatch):
+    """A keyless CLI double creates the UID-scoped shell snapshot and returns a Bash event."""
+    import hashlib
+    import json
+    import os
+    import subprocess
+    from types import SimpleNamespace
+
+    _clear_claude_auth_env(monkeypatch)
+    monkeypatch.setenv("SHEPHERD_ALLOW_KEYLESS_CLAUDE", "1")
+    monkeypatch.setenv("SHEPHERD_NO_CREDENTIAL_SEEDING", "1")
+    monkeypatch.setenv("CLAUDE_CODE_TMPDIR", str(tmp_path / "outside"))
+    cli = tmp_path / "claude"
+    command = "/bin/sh ./check.sh"
+    transcript = [
+        {
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "call",
+                        "name": "Bash",
+                        "input": {"command": command, "description": "private description"},
+                    }
+                ]
+            },
+        },
+        {
+            "type": "user",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "call",
+                        "content": "passed",
+                    }
+                ]
+            },
+        },
+        {"type": "result", "is_error": False, "result": "done"},
+    ]
+    cli.write_text(
+        '#!/bin/sh\nset -eu\ntest "$CLAUDE_CODE_TMPDIR" = "$TMPDIR"\n'
+        'mkdir -p "$CLAUDE_CODE_TMPDIR/claude-$(id -u)/project"\n'
+        "cat <<'RESULT'\n" + "\n".join(map(json.dumps, transcript)) + "\nRESULT\n"
+    )
+    cli.chmod(0o700)
+    monkeypatch.setattr(providers_module.shutil, "which", lambda cmd: str(cli) if cmd == "claude" else None)
+    confinement = object()
+
+    class FakeExecution:
+        working_path = str(tmp_path)
+        identity = SimpleNamespace(scope_instance_id="own", scope_name="test")
+
+        def launch_confined(self, argv, spec):
+            assert spec is confinement
+            result = subprocess.run(argv, cwd=tmp_path, capture_output=True, text=True, check=True)
+            snapshots = tmp_path / ".claude-scratch" / "tmp" / f"claude-{os.getuid()}" / "project"
+            assert snapshots.is_dir()
+            return result
+
+    result = ClaudeHeadlessProvider(prompt="check").execute(
+        None, None, None, {}, execution=FakeExecution(), confinement=confinement
+    )
+    assert not (tmp_path / ".claude-scratch").exists()
+    assert not (tmp_path / "outside").exists()
+    (event,) = [item for item in result.provider_events if item.kind == "tool.call.started"]
+    assert event.payload["command_digest"] == "sha256:" + hashlib.sha256(command.encode()).hexdigest()
+    assert command not in repr(event.payload)
+    assert "private description" not in repr(event.payload)

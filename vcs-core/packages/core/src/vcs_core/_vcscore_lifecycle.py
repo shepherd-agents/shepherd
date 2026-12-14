@@ -36,6 +36,7 @@ from vcs_core._authority_transactions import (
     record_authority_settlement_effect,
     update_pending_authority_settlement,
 )
+from vcs_core._deactivation import drain
 from vcs_core._dirty_flag import check_dirty_flag
 from vcs_core._errors import (
     InterruptedLifecycleError,
@@ -64,6 +65,7 @@ from vcs_core._scope_parent_snapshot import (
     _assert_parent_tree_manifest_clean,
     _capture_parent_tree_manifest_for_fork,
 )
+from vcs_core._seal_recovery import seal_metadata
 from vcs_core._sibling_group_blockers import (
     list_sibling_group_blockers as _list_sibling_group_blockers,
 )
@@ -163,6 +165,8 @@ def activate(
                 "Cannot combine materialization recovery and lifecycle recovery in one activation. "
                 "Run materialization recovery first, then lifecycle recovery if it is still required."
             )
+        if owner._pending_deactivation is not None:
+            raise InvalidRepositoryStateError("Retry deactivate() before opening another session.")
         acquire_session_lock(owner._repo_path, owner._session_id)
         try:
             if recover is not None:
@@ -286,20 +290,7 @@ def deactivate(owner: VcsCore, *, warn_on_open_scopes: bool = True) -> None:
                 ", ".join(owner._active_scopes),
             )
 
-        owner._patch_manager.uninstall_all()
-        for substrate in reversed(owner._lifecycle_substrates):
-            try:
-                cast("Any", substrate).deactivate()
-            except Exception:  # noqa: BLE001
-                logger.warning(
-                    "Substrate %s raised during deactivate; continuing cleanup",
-                    getattr(substrate, "name", substrate),
-                    exc_info=True,
-                )
-
-        with owner._patch_manager.guard():
-            release_session_lock(owner._repo_path, owner._session_id)
-        owner._ground = None
+        drain(owner)
         owner._ground_world_id = None
         owner._pipeline.reset()
         owner._active_scopes.clear()
@@ -890,14 +881,7 @@ def _snapshot_seal_effects_locked(
                 operation_kind=f"{substrate.name}.seal_snapshot",
                 operation_label=f"{substrate.name}-seal-snapshot",
                 operation_metadata=(
-                    {
-                        "seal_owner": seal_origin[0],
-                        "execution_id": seal_origin[1],
-                        "seal_parent": parent.ref,
-                        "seal_creation": scope.creation_oid,
-                    }
-                    if seal_origin is not None and substrate.name == "filesystem"
-                    else None
+                    seal_metadata(seal_origin, scope, parent) if substrate.name == "filesystem" else None
                 ),
                 workspace_driver_command="overlay-merge" if substrate.name == "filesystem" else None,
                 workspace_effect_overlay=substrate.name == "filesystem",

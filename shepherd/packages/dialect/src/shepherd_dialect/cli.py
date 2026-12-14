@@ -350,7 +350,10 @@ def run_repair(json_output: bool, seal: str | None, cancel: bool) -> None:
     """
     from vcs_core import VcsCoreError
 
-    workspace = _open_workspace(activate=True)
+    try:
+        workspace = _open_workspace(activate=True)
+    except VcsCoreError as exc:
+        raise click.ClickException(f"Unable to acquire a repair session: {exc}") from exc
     try:
         try:
             if seal is not None:

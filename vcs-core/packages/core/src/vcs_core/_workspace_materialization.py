@@ -339,7 +339,7 @@ def classify_physical(workspace: Path, frozen: FrozenWorkspaceInput) -> dict[str
     external = ExternalWorkspace(workspace)
     blockers = external.git_index_blockers()
     if blockers:
-        raise RuntimeError(f"Refusing to materialize with dirty Git index paths: {blockers[0].path!r}.")
+        raise InvalidRepositoryStateError(f"Refusing to materialize with dirty Git index paths: {blockers[0].path!r}.")
     states = {}
     for path in sorted(set(baseline) | set(target)):
         destination = workspace / path
@@ -347,10 +347,12 @@ def classify_physical(workspace: Path, frozen: FrozenWorkspaceInput) -> dict[str
             if parent == workspace:
                 break
             if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
-                raise RuntimeError(f"Refusing to materialize {path!r}: unsupported physical ancestor.")
+                raise InvalidRepositoryStateError(f"Refusing to materialize {path!r}: unsupported physical ancestor.")
         exact = external.read_exact_physical(path)
         if exact.is_unsupported:
-            raise RuntimeError(f"Refusing to materialize {path!r}: physical path is an unsupported {exact.kind}.")
+            raise InvalidRepositoryStateError(
+                f"Refusing to materialize {path!r}: physical path is an unsupported {exact.kind}."
+            )
         old = baseline[path][:2] if path in baseline else None
         new = target[path][:2] if path in target else None
         if exact.file_tuple == new:
@@ -359,11 +361,13 @@ def classify_physical(workspace: Path, frozen: FrozenWorkspaceInput) -> dict[str
             states[path] = "baseline"
         else:
             if old is None:
-                raise RuntimeError(
-                    f"Refusing to materialize {path!r}: physical file exists but materialized baseline is absent."
+                raise InvalidRepositoryStateError(
+                    f"Refusing to materialize {path!r}: physical file exists but materialized baseline is absent. "
+                    "Preserve that file outside the project before retrying."
                 )
-            raise RuntimeError(
-                f"Refusing to materialize {path!r}: physical file differs from materialized baseline and target."
+            raise InvalidRepositoryStateError(
+                f"Refusing to materialize {path!r}: physical file differs from materialized baseline and target. "
+                "Preserve your edits outside the project, then restore the original file and mode before retrying."
             )
     return states
 
@@ -400,7 +404,10 @@ def apply_workspace(workspace: Path, frozen: FrozenWorkspaceInput) -> None:
 def verify_workspace(workspace: Path, frozen: FrozenWorkspaceInput) -> None:
     """Verify the entire frozen workspace target before declaring completion."""
     if any(state != "target" for state in classify_physical(workspace, frozen).values()):
-        raise RuntimeError("Original workspace materialization target is physically incomplete.")
+        raise InvalidRepositoryStateError(
+            "Original workspace materialization target is physically incomplete. "
+            "Review the outstanding changes before running `vcs-core recover-materialization --mode repair`."
+        )
 
 
 def complete_workspace(repo: pygit2.Repository, state: dict[str, object], workspace: Path) -> None:
@@ -438,10 +445,15 @@ def acknowledge_initial_adoption(store: Store, workspace: Path) -> None:
 
     _, checkpoint = read_checkpoint(store._repo)
     identity = _mapping(checkpoint["identity"])
-    if identity["source_kind"] != "initialized-baseline":
-        raise InvalidRepositoryStateError("Initial adoption requires a fresh workspace completion checkpoint.")
     selected = VcsCore(str(workspace), store=store)._selected_workspace_tree()
     frozen = plan_workspace_input(store, selected)
+    if identity["source_kind"] != "initialized-baseline":
+        # A retry may observe the exact checkpoint before or after the
+        # independent scalar cursor update. Reverify all adopted files.
+        if identity != frozen.identity or checkpoint["scalar_target_oid"] != frozen.descriptor["scalar_target_oid"]:
+            raise InvalidRepositoryStateError("Initial adoption requires a fresh workspace completion checkpoint.")
+        verify_workspace(workspace, frozen)
+        return
     verify_workspace(workspace, frozen)
     _copy_tree(frozen.source_repo, frozen.repo, _string(frozen.identity, "tree_oid"))
     oid = _write_checkpoint(frozen.repo, frozen.descriptor, predecessor=frozen.baseline_oid)

@@ -929,6 +929,7 @@ class TaskLibraryClient:
 
     def resume_registration(self, operation_ref: str) -> RegistrationReceipt:
         """Retry the existing owner's recovery protocol for an interrupted registration."""
+        self._workspace._ensure_open("resume registration")
         return self._prepared_owner(require_runtime=False).resume(operation_ref)
 
     def list(self, *, status: str | None = None, prefix: str | None = None) -> tuple[TaskSummary, ...]:

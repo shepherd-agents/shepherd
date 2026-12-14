@@ -308,6 +308,7 @@ class TestRunExecutorDeviceRouting:
                 await lifecycle.run_executor()
 
         assert not called
+        assert not any(isinstance(item, TaskStarted) for item in emitted)
         device.execute.assert_not_called()
 
     @pytest.mark.asyncio

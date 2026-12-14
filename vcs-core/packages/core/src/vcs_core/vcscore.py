@@ -65,6 +65,7 @@ if TYPE_CHECKING:
 
 from vcs_core import _vcscore_lifecycle, _vcscore_runtime
 from vcs_core import _workspace_authority_pins as workspace_pins
+from vcs_core import _workspace_authority_recovery as workspace_recovery
 from vcs_core._authority_inventory import (
     authority_settlement_pending_labels,
     read_valid_authority_settlement_pending_records,
@@ -101,13 +102,11 @@ from vcs_core._workspace_authority import (
     WorkspaceAuthorityPending,
     _pending_path,
     clear_pending_workspace_authority,
-    pending_workspace_authority_records,
-    pending_workspace_authority_records_for_scope,
     read_pending_workspace_authority,
     workspace_authority_operation_labels,
     write_pending_workspace_authority,
 )
-from vcs_core._world_authority_finalizer import WorldAuthorityFinalizer
+from vcs_core._world_authority_finalizer import MAX_AUTHORITY_RETRY_ATTEMPTS, WorldAuthorityFinalizer
 from vcs_core._world_refs import encode_ref_component
 from vcs_core._world_storage_installation import DEFAULT_WORKSPACE_STORE_ID
 from vcs_core.authority import validate_authority_report
@@ -216,6 +215,7 @@ class VcsCore:
         self._binding_contracts = BindingContractResolver(live_bindings=self._bindings)
         self._lifecycle_bindings = _lifecycle_bindings(self._bindings)
         self._lifecycle_substrates: list[object] = [binding.instance for binding in self._lifecycle_bindings]
+        self._pending_deactivation: list[object] | None = None
         self._isolated_scopes: set[str] = set()
         # Bind lifecycle substrates to the coordinator-owned runtime.
         for sub in self._lifecycle_substrates:
@@ -1719,66 +1719,13 @@ class VcsCore:
         return f"wv_{safe_command}_{safe_binding}_{operation_id}_{source_suffix}"
 
     def _reconcile_workspace_authority_pins(self) -> None:
-        from vcs_core._world_storage_installation import default_world_storage_exists
-
-        if not default_world_storage_exists(self._repo_path):
-            return
-        manager = self._world_storage()
-        with workspace_pins.workspace_writer(manager, self._repo_path):
-            workspace_pins.reconcile(manager.store(DEFAULT_WORKSPACE_STORE_ID).repo, self._repo_path)
-            # A stop during explicit orphan archival may leave just the pin.
-            # Cleanup requires the exact terminal registry receipt and both
-            # scope refs absent. A live protected child is never discarded.
-            for record in pending_workspace_authority_records(self._repo_path):
-                if record.scope_ref == GROUND_REF or record.scope_ref in self.store._repo.references:
-                    continue
-                if record.scope_ref in manager.world_store.repo.references:
-                    continue
-                entry = self.store.require_scope_registry_projection().entries_by_ref.get(record.scope_ref)
-                if entry is not None and entry.status == "discarded":
-                    self._retire_discarded_workspace_authority(self.store.scope_info_from_registry_entry(entry))
+        workspace_recovery.reconcile(self)
 
     def _retire_discarded_workspace_authority(self, scope: ScopeInfo) -> None:
-        for pending in pending_workspace_authority_records_for_scope(self._repo_path, scope.ref):
-            if (pending.scope_name, pending.scope_instance_id, pending.scope_world_id) != (
-                scope.name,
-                scope.instance_id,
-                scope.world_id,
-            ):
-                raise InvalidRepositoryStateError("Discarded scope and pending workspace identity disagree.")
-            if pending.workspace_tree_oid is None:
-                clear_pending_workspace_authority(self._repo_path, pending.operation_id)
-                continue
-            manager = self._world_storage()
-            with workspace_pins.workspace_writer(manager, self._repo_path):
-                self._release_workspace_authority(pending)
+        workspace_recovery.retire(self, scope)
 
     def _require_workspace_source(self, pending: WorkspaceAuthorityPending, *, published: bool = False) -> None:
-        if pending.scope_ref == GROUND_REF:
-            # Ground instances are session-local. The immutable pin binds the original
-            # session instance, and the installation identity survives a restart.
-            if pending.scope_name != "ground" or pending.scope_world_id != read_ground_world_id(self._repo_path):
-                raise InvalidRepositoryStateError("Ground workspace identity changed.")
-        else:
-            entry = self.store.require_scope_registry_projection().entries_by_ref.get(pending.scope_ref)
-            if (
-                entry is None
-                or entry.status != "live"
-                or (entry.name, entry.instance_id, entry.world_id)
-                != (pending.scope_name, pending.scope_instance_id, pending.scope_world_id)
-            ):
-                raise InvalidRepositoryStateError("Workspace scope instance changed.")
-        source = self.store.resolve_to_commit(pending.scope_ref)
-        if source is None or str(source.id) != pending.scalar_source_commit:
-            raise InvalidRepositoryStateError("Workspace scalar source commit changed.")
-        manager = self._world_storage()
-        if not published and self._current_v2_world_oid(manager, pending.scope_ref) != pending.expected_input_world_oid:
-            raise InvalidRepositoryStateError("Workspace input world changed.")
-        if pending.expected_input_world_oid is not None:
-            world = manager.read_world(pending.expected_input_world_oid)
-            original = world.snapshot.by_binding().get(pending.workspace_output_binding)
-            if original is not None:
-                workspace_pins.resolve_workspace_head(manager, pending.expected_input_world_oid, original)
+        workspace_recovery.require_source(self, pending, published=published)
 
     def _release_workspace_authority(self, pending: WorkspaceAuthorityPending) -> None:
         repo = self._world_storage().store(DEFAULT_WORKSPACE_STORE_ID).repo
@@ -1789,48 +1736,20 @@ class VcsCore:
         if not _pending_path(self._repo_path, pending.operation_id).exists():
             workspace_pins.release(repo, pending, target)
 
-    def _finish_workspace_authority(
-        self, pending: WorkspaceAuthorityPending, world_oid: str | None, *, recovered: bool = False
-    ) -> None:
+    def _finish_workspace_authority(self, pending: WorkspaceAuthorityPending, world_oid: str | None) -> None:
         self._require_workspace_source(pending, published=True)
         workspace_pins.require_published(self._world_storage(), pending, world_oid)
-        if recovered and pending.advance_materialized:
+        if pending.advance_materialized:
+            from vcs_core._workspace_materialization import acknowledge_initial_adoption
+
+            if pending.driver_command != "adopt-baseline" or pending.scope_ref != GROUND_REF:
+                raise InvalidRepositoryStateError("Only initial ground adoption can acknowledge physical state.")
+            acknowledge_initial_adoption(self.store, Path(self._workspace))
             self.store.advance_materialized()
         self._release_workspace_authority(pending)
 
     def recover_workspace_authority(self, mode: str = "resume") -> tuple[str, ...]:
-        if mode != "resume":
-            raise ValueError(f"Unknown workspace authority recovery mode: {mode!r}")
-        from vcs_core._readiness_admission import (
-            require_recovery_targets_allowed,
-            workspace_authority_operation_journal_recovery_targets,
-            workspace_authority_recovery_targets,
-            workspace_authority_related_recovery_targets,
-        )
-        from vcs_core._workspace_authority_inventory import probe_workspace_authority_pending
-
-        recovered: list[str] = []
-        with self._lock:
-            self._reconcile_workspace_authority_pins()
-            require_recovery_targets_allowed(
-                self,
-                attempted="recover workspace authority",
-                targets=(
-                    *workspace_authority_recovery_targets(self),
-                    *workspace_authority_related_recovery_targets(self),
-                    *workspace_authority_operation_journal_recovery_targets(self),
-                ),
-            )
-            for item in probe_workspace_authority_pending(self._repo_path):
-                if item.health.validity != "valid":
-                    issue_codes = ", ".join(item.health.issue_codes) or item.health.primary_issue
-                    raise InvalidRepositoryStateError(
-                        f"workspace authority inventory item {item.id!r} is invalid: {issue_codes}"
-                    )
-            for pending in pending_workspace_authority_records(self._repo_path):
-                self._recover_workspace_authority_pending(pending)
-                recovered.append(pending.operation_id)
-        return tuple(recovered)
+        return workspace_recovery.recover(self, mode)
 
     def _recover_workspace_authority_pending(self, pending: WorkspaceAuthorityPending) -> None:
         manager = self._world_storage()
@@ -1868,12 +1787,14 @@ class VcsCore:
             missing_ok=True,
         )
         if existing is not None and existing.status != "retry_required":
-            self._finish_workspace_authority(pending, existing.world_oid, recovered=True)
+            self._finish_workspace_authority(pending, existing.world_oid)
             return
         self._require_workspace_source(pending)
         if existing is not None or candidate is not None:
             # Switch the ref first. Only the exact predecessor projection is
             # repairable after a crash between the CAS and JSON replacement.
+            if pending.retry_count >= MAX_AUTHORITY_RETRY_ATTEMPTS:
+                raise InvalidRepositoryStateError("Workspace publication retry limit reached. Preserve the operation.")
             replacement = pending.with_update(retry_count=pending.retry_count + 1)
             if workspace_pins.attempt_candidate(manager, replacement) is not None:
                 raise InvalidRepositoryStateError("Workspace retry identity already has a candidate.")
@@ -1909,7 +1830,7 @@ class VcsCore:
             prepared_workspace_state=prepared_state,
             pending=pending,
         )
-        self._finish_workspace_authority(pending, self._current_v2_world_oid(manager, scope.ref), recovered=True)
+        self._finish_workspace_authority(pending, self._current_v2_world_oid(manager, scope.ref))
 
     def recover_authority_settlements(self) -> tuple[str, ...]:
         return _vcscore_lifecycle.recover_authority_settlements(self)

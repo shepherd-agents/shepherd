@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 
 import pytest
 from click.testing import CliRunner
-from vcs_core import InvalidRepositoryStateError
 from vcs_core._materialization_run import MaterializationRun, write_materialization_run
 from vcs_core._world_storage_installation import open_existing_default_world_storage
 from vcs_core.cli import main
@@ -549,8 +548,8 @@ def test_recover_materialization_cli_preserves_unbound_filesystem_run(tmp_path: 
     result = runner.invoke(main, ["recover-materialization", "--mode", "repair", str(tmp_path)])
 
     assert result.exit_code != 0
-    assert isinstance(result.exception, InvalidRepositoryStateError)
-    assert "Unbound old-format filesystem" in str(result.exception)
+    assert isinstance(result.exception, SystemExit)
+    assert "Unbound old-format filesystem" in result.output
     assert (tmp_path / ".vcscore" / "materialization-run.json").exists()
 
 

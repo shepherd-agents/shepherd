@@ -319,11 +319,14 @@ def _authority_settlement_metadata(mg: Any, settlement: Any) -> JsonObject | Non
         return None
     if not isinstance(settlement_operation_id, str) or not settlement_operation_id:
         raise WorkspaceControlError("run-output settlement receipt has malformed authority settlement id")
-    resolver = getattr(mg, "resolve_operation_history", None)
-    if not callable(resolver):
-        raise WorkspaceControlError("VcsCore.resolve_operation_history is required for settlement evidence inspection")
+    # A later child inherits its parent's settlement commits. Global lookup
+    # then sees multiple carriers for the very same operation. The receipt
+    # names the exact parent whose visible history owns this decision.
+    parent_ref = getattr(settlement, "parent_ref", None)
+    if not isinstance(parent_ref, str) or not parent_ref:
+        raise WorkspaceControlError("run-output settlement receipt lacks a parent reference")
     try:
-        history = resolver(settlement_operation_id)
+        history = mg.store.read_visible_operation_history(parent_ref, operation_id=settlement_operation_id)
     except Exception as exc:
         raise WorkspaceControlError(
             f"run-output settlement authority history {settlement_operation_id!r} is not resolvable"

@@ -44,6 +44,7 @@ from shepherd_dialect.provider_runtime import (
     ProviderInvocationError,
     ProviderInvocationResult,
     digest_jsonable,
+    digest_text,
     provider_invocation_outcome,
     redacted_text_payload,
 )
@@ -914,6 +915,24 @@ class DeterministicFakeProvider:
         )
 
 
+def _claude_cli_prefix(scratch: Path, budget_seconds: int) -> list[str]:
+    """Bound both jailed CLI transports and confine their housekeeping to existing writable space."""
+    return [
+        "/usr/bin/perl",
+        "-e",
+        "alarm shift @ARGV; exec @ARGV or die qq{exec: $!}",
+        str(budget_seconds),
+        "/usr/bin/env",
+        f"HOME={scratch / 'home'}",
+        f"CLAUDE_CONFIG_DIR={scratch / 'config'}",
+        f"TMPDIR={scratch / 'tmp'}",
+        # Claude uses its own temporary directory for Bash shell snapshots.
+        f"CLAUDE_CODE_TMPDIR={scratch / 'tmp'}",
+        "DISABLE_AUTOUPDATER=1",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+    ]
+
+
 @dataclass(frozen=True)
 class ClaudeAgentProvider:
     """Legacy Claude CLI provider kept for the existing W1 compatibility contract.
@@ -935,16 +954,7 @@ class ClaudeAgentProvider:
         """The full jailed argv for the legacy CLI-direct provider."""
         scratch = Path(working_path) / self._SCRATCH
         return [
-            "/usr/bin/perl",
-            "-e",
-            "alarm shift @ARGV; exec @ARGV or die qq{exec: $!}",
-            str(self.budget_seconds),
-            "/usr/bin/env",
-            f"HOME={scratch / 'home'}",
-            f"CLAUDE_CONFIG_DIR={scratch / 'config'}",
-            f"TMPDIR={scratch / 'tmp'}",
-            "DISABLE_AUTOUPDATER=1",
-            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+            *_claude_cli_prefix(scratch, self.budget_seconds),
             cli,
             "-p",
             self.prompt,
@@ -1008,39 +1018,16 @@ class ClaudeAgentProvider:
 
 @dataclass(frozen=True)
 class ClaudeHeadlessProvider:
-    """Claude headless CLI executor for the VcsCore-native run path.
+    """Run ``claude -p`` through the execution capability's native jail.
 
-    This provider is the headless CLI transport backed by ``claude -p``. It
-    runs **inside the jail** via ``launch_confined``; its Write/Edit tools create
-    real files in the carrier's working copy, and VcsCore captures the delta at
-    merge. Nondeterministic and auth-needing, so it never gates CI — the runbook
-    (package README) is its home.
-
-    The argv composes three S1-proven blocks (`spikes/260610-real-sdk-jail-probe`,
-    5/5), outermost first:
-
-    - **the hard stop** — perl ``alarm``+``exec`` (the timer survives ``execve``;
-      SIGALRM kills the body at ``budget_seconds``). Mandatory, not optional: under
-      ``may=ReadOnly`` the CLI *hangs* on the denied network rather than failing
-      fast, and ``launch_confined`` has no timeout parameter — the stop must ride
-      the argv. The kill surfaces as rc -14 → the ordinary refusal path.
-    - **the env redirect** — ``HOME``/``CLAUDE_CONFIG_DIR``/``TMPDIR`` pointed into
-      ``<working_path>/.claude-scratch`` (the v0 lowering admits exactly one
-      writable root, so housekeeping writes redirect in; the scratch is scrubbed
-      before return so the captured delta stays the agent's intended writes only),
-      auto-updater off (it writes to the install dir: denied).
-    - **the body** — ``claude -p <prompt> --permission-mode bypassPermissions
-      --tools default --max-turns …``. Provider-local permission prompts and
-      tool narrowing are disabled because the VcsCore jail is the boundary
-      (execution-boundary.md §7).
+    The provider uses default tools without CLI permission prompts. Confinement
+    comes from vcs-core. The hard wall-clock alarm bounds a stalled CLI even if
+    no turn limit is set. Credentials, configuration and Bash snapshots belong
+    under the private per-run scratch root, removed before output capture.
     """
 
     provider_id: str = "claude-headless"
     prompt: str = ""
-    # ``max_turns=None`` runs the agent uncapped: the ``budget_seconds`` alarm
-    # (below) is the always-on guardrail that bounds runaway cost/loops, so a
-    # turn cap is an optional refinement rather than the primary stop. When set,
-    # ``--max-turns`` is passed through to the CLI.
     max_turns: int | None = None
     budget_seconds: int = 240
     model: str | None = None  # passed to `claude --model`; None keeps the account default
@@ -1066,16 +1053,7 @@ class ClaudeHeadlessProvider:
         prompt = self.prompt if prompt is None else prompt
         scratch = Path(working_path) / self._SCRATCH
         argv = [
-            "/usr/bin/perl",
-            "-e",
-            "alarm shift @ARGV; exec @ARGV or die qq{exec: $!}",
-            str(self.budget_seconds),
-            "/usr/bin/env",
-            f"HOME={scratch / 'home'}",
-            f"CLAUDE_CONFIG_DIR={scratch / 'config'}",
-            f"TMPDIR={scratch / 'tmp'}",
-            "DISABLE_AUTOUPDATER=1",
-            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+            *_claude_cli_prefix(scratch, self.budget_seconds),
             cli,
             "-p",
             prompt,
@@ -1635,6 +1613,14 @@ def _claude_stream_events_to_provider_events(
                 tool_name = str(block.get("name") or "tool")
                 params = _tool_params(block.get("input"))
                 started[tool_call_id] = tool_name
+                # Identify an exact command even when the CLI adds a description or timeout.
+                # Keep the command itself out of the provider event.
+                details: dict[str, object] = {
+                    **canonical_tool_payload(tool_name),
+                    "params_digest": digest_jsonable(params),
+                }
+                if tool_name == "Bash" and isinstance(params.get("command"), str):
+                    details["command_digest"] = digest_text(params["command"])
                 events.append(
                     ProviderEvent(
                         kind=TOOL_CALL_STARTED,
@@ -1644,10 +1630,7 @@ def _claude_stream_events_to_provider_events(
                         event_id=f"{invocation_id}:tool-start:{sequence}",
                         model=model,
                         tool_call_id=tool_call_id,
-                        payload={
-                            **canonical_tool_payload(tool_name),
-                            "params_digest": digest_jsonable(params),
-                        },
+                        payload=details,
                     )
                 )
                 sequence += 1

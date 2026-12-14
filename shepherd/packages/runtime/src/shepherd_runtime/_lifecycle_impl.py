@@ -505,6 +505,10 @@ class ExecutionLifecycle:
         _raw_name = getattr(device, "name", None) if device is not None else None
         device_name = _raw_name if isinstance(_raw_name, str) else None
 
+        isolated_device = device if device is not None and device.capabilities.isolation_level != "none" else None
+        if isolated_device is not None and not getattr(type(getattr(executor, "__self__", None)), "_task_source", None):
+            raise RuntimeError("isolated execution requires a bound task with captured source")
+
         # Emit task started
         self._emit(
             TaskStarted(
@@ -515,10 +519,6 @@ class ExecutionLifecycle:
                 stage_name=self.stage_name,
             )
         )
-
-        isolated_device = device if device is not None and device.capabilities.isolation_level != "none" else None
-        if isolated_device is not None and not getattr(type(getattr(executor, "__self__", None)), "_task_source", None):
-            raise RuntimeError("isolated execution requires a bound task with captured source")
 
         try:
             if isolated_device is not None:

@@ -399,8 +399,9 @@ def test_partial_target_with_external_drift_preserves_original_run_without_more_
     fresh = _open(tmp_path, activate=False)
     before = _files(tmp_path)
     for mode in ("verify", "repair"):
-        with pytest.raises(RuntimeError, match="materialized baseline"):
+        with pytest.raises(InvalidRepositoryStateError, match=r"tool\.sh.*materialized baseline.*Preserve") as refused:
             fresh.recover_materialization(mode=mode)
+        assert "outside the project" in str(refused.value)
         assert _files(tmp_path) == before
         assert (tmp_path / ".vcscore/materialization-run.json").read_bytes() == original_ledger
         assert read_checkpoint(fresh.store._repo)[0] == original_checkpoint

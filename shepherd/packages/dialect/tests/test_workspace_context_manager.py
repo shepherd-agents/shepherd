@@ -92,3 +92,43 @@ def test_closed_workspace_mutation_surfaces_reopen_remedy() -> None:
 
     with pytest.raises(WorkspaceControlError, match=r"facade is closed.*reacquire"):
         ws.release(object())  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("fail_body", [True, False])
+def test_substrate_cleanup_retries_only_failed_owner(tmp_path, monkeypatch, fail_body):
+    """An actual host must preserve a failed substrate and the primary body error."""
+    from shepherd_dialect.host_bootstrap import initialize_workspace
+
+    initialize_workspace(tmp_path)
+    ws = ShepherdWorkspace.discover(tmp_path)
+    first, second = ws.mg.lifecycle_substrates[:2]
+    calls = []
+    deactivate_first = first.deactivate
+    deactivate_second = second.deactivate
+
+    def fail_once():
+        calls.append("first")
+        if calls.count("first") == 1:
+            raise RuntimeError("fixture cleanup")
+        deactivate_first()
+
+    def cleanup():
+        calls.append("second")
+        deactivate_second()
+
+    monkeypatch.setattr(first, "deactivate", fail_once)
+    monkeypatch.setattr(second, "deactivate", cleanup)
+    with pytest.raises(ValueError if fail_body else RuntimeError) as failure, ws:
+        if fail_body:
+            raise ValueError("fixture body")
+    if fail_body:
+        assert str(failure.value) == "fixture body"
+        assert "fixture cleanup" in str(failure.value.__notes__)
+    else:
+        assert str(failure.value) == "fixture cleanup"
+    assert (tmp_path / ".vcscore/session.lock").exists()
+    ws.close()
+    ws.close()
+    assert calls == ["second", "first", "first"]
+    with ShepherdWorkspace.discover(tmp_path) as reopened:
+        assert not reopened.closed

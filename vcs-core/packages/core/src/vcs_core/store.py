@@ -914,7 +914,11 @@ class Store:
             )
             tip = self._repo.references[scope.ref].peel(pygit2.Commit).id
             archive_ref = f"refs/vcscore/archive/{scope.name}-{scope.instance_id}"
-            create_or_update_reference(self._repo, archive_ref, tip)
+            if archive_ref in self._repo.references:
+                if self._repo.references[archive_ref].target != tip:
+                    raise InvalidRepositoryStateError("Discard archive differs from the exact scope tip.")
+            else:
+                create_or_update_reference(self._repo, archive_ref, tip)
             self._repo.references.delete(scope.ref)
             self._record_archived_membership_additions(
                 membership_cache,

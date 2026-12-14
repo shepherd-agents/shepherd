@@ -565,6 +565,9 @@ def _repair(
         staging = directory / (key + ".build." + uuid.uuid4().hex)
         try:
             staging.mkdir(mode=0o755)
+            # Like every nested image directory, the root must freeze from 0755
+            # regardless of umask. The enclosing cache stays owner-only.
+            staging.chmod(0o755)
             _materialize(manager, image, manifest, staging, cancelled)
             staging.replace(root)
         finally:

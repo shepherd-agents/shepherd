@@ -224,6 +224,19 @@ class TestToolDispatch:
         assert "Written" in result
         assert f.read_text() == "hello"
 
+    @pytest.mark.parametrize("tool", ["bash", "read_file", "write_file"])
+    def test_falsey_device_is_still_bound(self, provider, tool):
+        """An explicit device owns tool calls even when it evaluates to false."""
+        device = MagicMock()
+        device.__bool__.return_value = False
+        device.exec_sync.return_value = MagicMock(stdout="ok", stderr="", return_code=0)
+        provider.set_device(device)
+        with patch("subprocess.run") as local, patch("builtins.open") as access:
+            provider._dispatch_tool(tool, {"command": "unused", "path": "unused", "content": "unused"})
+        local.assert_not_called()
+        access.assert_not_called()
+        device.exec_sync.assert_called_once()
+
     def test_unknown_tool(self, provider):
         result = provider._dispatch_tool("nonexistent", {})
         assert "Unknown tool" in result

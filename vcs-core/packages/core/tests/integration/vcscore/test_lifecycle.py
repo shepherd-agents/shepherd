@@ -385,11 +385,39 @@ def test_workspace_adoption_v2_selection_failure_defers_materialized_until_recov
     assert store.status().local_changes == 1
 
     mg = VcsCore(str(tmp_path), store=store)
-    recovered = mg.recover_workspace_authority()
+    (tmp_path / "base.txt").write_bytes(b"external")
+    with pytest.raises(InvalidRepositoryStateError, match="physical"):
+        mg.recover_workspace_authority()
+    assert mg.list_workspace_authority_pending()
+    assert (tmp_path / "base.txt").read_bytes() == b"external"
+    (tmp_path / "base.txt").write_bytes(b"base")
+    with monkeypatch.context() as stop:
 
+        def fail_cursor():
+            raise OSError("stop after checkpoint")
+
+        stop.setattr(store, "advance_materialized", fail_cursor)
+        with pytest.raises(OSError, match="stop after checkpoint"):
+            mg.recover_workspace_authority()
+    recovered = mg.recover_workspace_authority()
     assert recovered
     assert mg.list_workspace_authority_pending() == ()
     assert store.status().local_changes == 0
+    with make_marker_filesystem_vcscore(tmp_path, store=store) as reopened:
+        reopened._select_workspace_state_from_store_required(
+            scope=reopened.ground,
+            operation_id="wv_after_adoption",
+            source_operation_id="op_after_adoption",
+            driver_command="overlay-merge",
+            workspace_effect_overlay=True,
+            effects=(
+                EffectRecord(
+                    effect_type="FilePatch", metadata={"path": "base.txt"}, workspace_changes=[("base.txt", b"updated")]
+                ),
+            ),
+        )
+        reopened.push()
+    assert (tmp_path / "base.txt").read_bytes() == b"updated"
 
 
 def test_fork_rejects_second_live_child_for_parent(mg: VcsCore) -> None:

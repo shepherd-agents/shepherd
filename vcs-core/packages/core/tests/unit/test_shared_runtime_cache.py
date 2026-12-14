@@ -192,6 +192,23 @@ def test_manifest_bytes_are_compared_on_every_acquisition(stored, monkeypatch) -
         pytest.fail("a changed backing manifest admitted a verified generation")
 
 
+def test_restrictive_umask_preserves_exact_frozen_runtime_root(stored) -> None:
+    """0755 image directories must freeze to 0555 even under a private process mask."""
+    manager, citation, manifest = stored
+    primed = []
+    previous = os.umask(0o077)
+    try:
+        for _ in range(2):
+            with lease_shared_runtime(manager, citation, manifest, prime=primed.append) as held:
+                assert held.root.parent.stat().st_mode & 0o777 == 0o700
+                assert held.root.stat().st_mode & 0o777 == 0o555
+                assert (held.root / "runtime").stat().st_mode & 0o777 == 0o555
+                assert (held.root / "runtime/python").read_bytes() == b"fixed-interpreter"
+    finally:
+        os.umask(previous)
+    assert len(primed) == 1
+
+
 def test_cached_tree_is_owner_read_only(stored) -> None:
     manager, citation, manifest = stored
     with lease_shared_runtime(manager, citation, manifest, prime=lambda _root: None) as held:

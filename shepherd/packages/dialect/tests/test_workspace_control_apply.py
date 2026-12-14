@@ -164,6 +164,12 @@ def test_facade_apply_merges_disjoint_delta_with_authority_evidence(
         assert read_world_workspace_file(ws.mg._world_storage(), result.parent_world_after, "a.txt") == b"A"
         assert read_world_workspace_file(ws.mg._world_storage(), result.parent_world_after, "b.txt") == b"B"
 
+        # The next child inherits both settlement commits. Global history
+        # selectors are ambiguous, but each receipt still identifies its parent.
+        later = _run(task, ws.git_repo(), "later.txt", "later")
+        assert out_b.refresh().settlement_evidence().authority_operation_id == result.authority_operation_id
+        later.output().discard()
+
         # The applied output cannot be settled again by either mutating verb.
         with pytest.raises(WorkspaceControlError, match="unconsumed"):
             ws.apply(out_b.refresh())

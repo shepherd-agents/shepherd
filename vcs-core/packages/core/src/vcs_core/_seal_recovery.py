@@ -13,7 +13,20 @@ from vcs_core.git_store import read_effect_json
 
 if TYPE_CHECKING:
     from vcs_core._projection_store import ScopeRegistryEntry
+    from vcs_core.types import ScopeInfo
     from vcs_core.vcscore import VcsCore
+
+
+def seal_metadata(origin: tuple[str, str] | None, scope: ScopeInfo, parent: ScopeInfo) -> dict[str, object] | None:
+    """Record the owning request and completed execution at the durable operation boundary."""
+    if origin is None:
+        return None
+    return {
+        "seal_owner": origin[0],
+        "execution_id": origin[1],
+        "seal_parent": parent.ref,
+        "seal_creation": scope.creation_oid,
+    }
 
 
 @dataclass(frozen=True)
@@ -39,7 +52,9 @@ def _match(owner: VcsCore, entry: ScopeRegistryEntry, key: str) -> InterruptedSe
     if entry.status not in {"live", "discarded"}:
         return None
     archived = entry.status == "discarded"
-    ref = f"refs/vcscore/archive/{entry.name}-{entry.instance_id}" if archived else entry.ref
+    ref = entry.ref
+    if archived or not owner.store.ref_exists(ref):
+        ref = f"refs/vcscore/archive/{entry.name}-{entry.instance_id}"
     if not owner.store.ref_exists(ref):
         return None
     tip = owner.store.resolve_to_commit(ref)
@@ -75,7 +90,9 @@ def _match(owner: VcsCore, entry: ScopeRegistryEntry, key: str) -> InterruptedSe
         _require(
             operation.phase == "completed"
             and operation.result == "ok"
-            and all(c.metadata["mg"]["world"] == world for c in operation.commits),
+            and all(
+                isinstance(mg := c.metadata.get("mg"), dict) and mg.get("world") == world for c in operation.commits
+            ),
             "scope or operation changed",
         )
     return InterruptedSeal(
@@ -105,14 +122,19 @@ def resolve_interrupted_seal(owner: VcsCore, *, key: str, cancel: bool = False) 
         ref = seal.scope_ref
         manager = owner._world_storage()
         current = WorldAuthorityFinalizer(manager)
+        archived = not owner.store.ref_exists(ref)
         if seal.discarded:
-            _require(
-                not owner.store.ref_exists(ref) and current.current_world_oid(ref) is None, "archive is incomplete"
-            )
-            return seal
+            _require(archived, "discarded child still has a live ref")
+            if current.current_world_oid(ref) is None:
+                return seal
+        # The scalar archive, registry and world ref are distinct writes.
+        # Allow only this exact interrupted transition to complete.
         _require(
-            ref in owner._orphaned_refs
-            and not owner._scope_registry_mismatches
+            (ref in owner._orphaned_refs or archived)
+            and all(
+                archived and m.ref == ref and m.kind == "registry_live_ref_missing"
+                for m in owner._scope_registry_mismatches
+            )
             and not owner._sibling_group_blockers
             and not owner._orphaned_operations
             and not any(e.parent_ref == ref and e.status == "live" for e in registry.entries),
@@ -124,6 +146,7 @@ def resolve_interrupted_seal(owner: VcsCore, *, key: str, cancel: bool = False) 
         )
         pending = pending_workspace_authority_records(owner._repo_path)
         if pending:
+            _require(not archived, "archived child has pending publication")
             _require(len(pending) == 1, "unrelated pending publications")
             item = pending[0]
             _require(
@@ -166,7 +189,16 @@ def resolve_interrupted_seal(owner: VcsCore, *, key: str, cancel: bool = False) 
             "published world changed",
         )
         if cancel:
-            archived = owner.archive_orphaned_scopes(exclude_refs=set(owner._orphaned_refs) - {ref})
-            _require(archived == [registry.entries_by_ref[ref].name], "exact child archive failed")
+            entry = registry.entries_by_ref[ref]
+            if archived:
+                from vcs_core._vcscore_lifecycle import _publish_scope_registry_status_locked
+
+                scope = owner.store.scope_info_from_registry_entry(entry)
+                _publish_scope_registry_status_locked(owner, scope=scope, status="discarded")
+                owner._discard_v2_scope_world(scope)
+                owner._orphaned_refs = [item for item in owner._orphaned_refs if item != ref]
+            else:
+                completed = owner.archive_orphaned_scopes(exclude_refs=set(owner._orphaned_refs) - {ref})
+                _require(completed == [entry.name], "exact child archive failed")
             return resolve_interrupted_seal(owner, key=key)
         return seal

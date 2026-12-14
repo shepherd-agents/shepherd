@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -60,7 +61,12 @@ def _stop_after(owner: object, name: str):
 
 def _stop_at(mode: str) -> None:
     """Terminate only this test's child, with no runtime exception unwinding."""
-    core = VcsCore(str(Path.cwd()))
+    root = Path.cwd()
+    if not root.name.startswith("pending-interrupt-") or not (root.parent / (root.name + ".owned")).is_file():
+        raise SystemExit("This fault helper requires an isolated pytest fixture.")
+    if mode.startswith("retry-") != (root / ".vcscore").exists():
+        raise SystemExit("Unexpected repository state for fault helper.")
+    core = VcsCore(str(root))
     core.activate()
     if mode.startswith("retry-"):
         # Stop in the successor's handoff from the first candidate.
@@ -147,8 +153,11 @@ def _visible(repo: Path) -> set[str]:
 def test_restart_preserves_exact_tree_and_releases_only_after_verified_handoff(
     tmp_path: Path, stop: str, cleanup: str
 ) -> None:
-    root = tmp_path / "project"
-    root.mkdir()
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_INDEX_FILE"):
+        if name in os.environ:
+            pytest.fail(f"Unset {name} before testing Git maintenance")
+    root = Path(tempfile.mkdtemp(prefix="pending-interrupt-", dir=tmp_path))
+    (tmp_path / (root.name + ".owned")).touch()
     (root / "ordinary").write_bytes(b"preserved")
     if stop.startswith("retry-"):
         _crash(root, "candidate")
