@@ -1212,11 +1212,8 @@ class Store:
     ) -> tuple[ScopeRegistryEntry, ...]:
         """Return scope-registry entries, optionally filtered by lifecycle status."""
         snapshot = self.load_scope_registry_projection()
-        if snapshot is None:
-            return ()
-        if status is None:
-            return snapshot.entries
-        return tuple(entry for entry in snapshot.entries if entry.status == status)
+        entries = snapshot.entries if snapshot is not None else ()
+        return entries if status is None else tuple(entry for entry in entries if entry.status == status)
 
     def scope_registry_entry(
         self,
@@ -1245,17 +1242,19 @@ class Store:
         entries: tuple[ScopeRegistryEntry, ...],
         expected_head_oid: str | None,
         expected_source_digest: str | None = None,
+        fork_session: str | None = None,
     ) -> bool:
         """Publish a scope-registry projection over the current live-scope frontier."""
         with self._mutation_lock:
             source_refs = scope_registry_frontier(self._repo)
-            source_digest = scope_registry_digest(source_refs)
+            digest = scope_registry_digest(source_refs) if expected_source_digest is None else expected_source_digest
             return publish_scope_registry_snapshot(
                 self._repo,
                 expected_head_oid=expected_head_oid,
-                expected_source_digest=source_digest if expected_source_digest is None else expected_source_digest,
+                expected_source_digest=digest,
                 source_refs=source_refs,
                 entries=entries,
+                fork_session=fork_session,
             )
 
     # --- Deferred sibling-group recovery refs ---

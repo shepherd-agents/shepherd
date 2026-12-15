@@ -479,6 +479,7 @@ def _publish_scope_registry_fork_locked(
     published = owner._store.publish_scope_registry_projection(
         entries=tuple(sorted(entries.values(), key=lambda entry: entry.ref)),
         expected_head_oid=expected_head_oid,
+        fork_session=owner._session_id,
     )
     if not published:
         raise InvalidRepositoryStateError(

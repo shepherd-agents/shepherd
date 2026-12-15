@@ -256,14 +256,21 @@ def fork_checkpoint(owner: VcsCore, *, key: str) -> str:
 
 def verify_unstarted_fork(owner: VcsCore, *, key: str, checkpoint: str) -> bool:
     """Prove the owning session ended before creating any child. Require exclusive activation."""
-    from vcs_core._projection_store import scope_registry_is_fresh
+    from vcs_core._projection_store import first_registry_fork_session, scope_registry_is_fresh
 
     with owner._lock:
         _require(owner._ground is not None and bool(key), "an active session and an owner are required")
-        session, _, suffix = checkpoint.partition(":")
-        registry = owner.store.require_scope_registry_projection()
-        if suffix != f"{registry.head_oid}:{key}":
+        session, revision, recorded_key = checkpoint.split(":", 2)
+        if recorded_key != key:
             return False
+        registry = owner.store.require_scope_registry_projection()
+        if registry.head_oid != revision:
+            # A later independent activation may have created and discarded
+            # another child. Only its first versioned transition can establish
+            # that the original session had already ended without a fork.
+            following = first_registry_fork_session(owner.store._repo, after=revision, head=registry.head_oid)
+            if not following or following == session:
+                return False
         _require(bool(session) and session != owner._session_id, "the staging session has not ended")
         _require(
             owner._lifecycle_run is None

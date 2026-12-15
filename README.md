@@ -206,8 +206,7 @@ stopped before retaining the proposal, inspect the run with `shepherd run repair
 This also works when the task wrote no files. Add `--json` for machine-readable output.
 If the command identifies the child you want to discard, repeat with `--cancel` to archive
 that child and cancel its run. For an interrupted text proposal the command can also
-identify staged input before any child started. Inspect and cancel that proposal before
-starting another run. The command cannot settle a retained proposal or recover arbitrary
+identify staged input before any child started. Use its full ID to cancel only that staged proposal. The command cannot settle a retained proposal or recover arbitrary
 process failures.
 
 ## Permissions: the signature is the permission surface

@@ -74,21 +74,6 @@ def seal_owner_key(run_ref: str, resolution_id: str) -> str:
     return canonical_digest(["shepherd.seal.v1", run_ref, resolution_id])
 
 
-def require_no_staged_writer(latest: RunRecord | None) -> None:
-    """Keep the last pre-fork proof available until the staging owner is reconciled."""
-    if (
-        latest is not None
-        and latest.status == "running"
-        and any("fork_checkpoint" in resolution.metadata for resolution in latest.task_resolutions)
-    ):
-        from shepherd_dialect.workspace_control.errors import RunStartError
-
-        raise RunStartError(
-            f"A proposal still owns its staged input. Inspect it with 'shepherd run repair --seal {latest.run_ref}' "
-            "and use --cancel only after verifying the interrupted run."
-        )
-
-
 def resolve_run_seal(mg: VcsCore, run_ref: str, *, cancel: bool) -> JsonObject:
     """Inspect one interrupted run, or discard its abandoned child and close exactly that row."""
     from vcs_core.runtime_api import resolve_interrupted_seal, verify_unstarted_fork

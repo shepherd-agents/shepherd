@@ -1921,9 +1921,7 @@ class RunControlClient:
         if task is None:
             raise TaskNotFoundError(_task_not_found_message(task_ref_id, from_callable=_task_ref_is_callable(task_ref)))
         from shepherd_dialect.workspace_control.agent_dispatch import bind_agent, check_dispatch
-        from shepherd_dialect.workspace_control.run_ledger import require_no_staged_writer
 
-        require_no_staged_writer(self.show("@latest"))
         runtime_plan = _workspace_run_runtime_plan(runtime)
         if not task.declared_dependencies:
             check_dispatch(task, runtime_plan, named=binding_roots is not None)

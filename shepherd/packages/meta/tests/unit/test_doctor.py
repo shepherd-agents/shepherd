@@ -173,7 +173,6 @@ def test_existing_workspace_requires_its_own_healthy_image(monkeypatch, tmp_path
 def _workspace(blocker=None):
     return SimpleNamespace(
         tasks=SimpleNamespace(list=lambda: ()),
-        runs=SimpleNamespace(show=lambda _: None),
         git_repo=lambda: object(),
         mg=SimpleNamespace(
             query_readiness=lambda request: SimpleNamespace(

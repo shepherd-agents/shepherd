@@ -246,7 +246,7 @@ def test_interrupted_publication_has_atomic_custody(
         assert not (tmp_path / ".vcscore/prepared-runtime").exists()
 
 
-@pytest.mark.parametrize("point", ["stage", "seal"])
+@pytest.mark.parametrize("point", ["stage", "seal", "handoff"])
 def test_abrupt_stop_before_seal_keeps_bytes_until_explicit_cancel(tmp_path: Path, point: str) -> None:
     """Exercise an actual child process exit between successful execution and seal."""
     import subprocess
@@ -265,6 +265,8 @@ with sp.open(sys.argv[1], backend="copy") as ws:
             original(*args, **kwargs)
             os._exit(75)
         ws.runs._publish_record = stop
+    elif sys.argv[2] == "handoff":
+        ws.runs._publish_terminal_record = lambda *args, **kwargs: os._exit(75)
     else:
         ws.mg.seal = lambda *args, **kwargs: os._exit(75)
     ws.propose(repo=ws.git_repo(), path="pending", text="content")
@@ -286,10 +288,22 @@ with sp.open(sys.argv[1], backend="copy") as ws:
                 snapshot.read_raw_entry(RUN_LEDGER_BINDING, "data/" + staging_path(run_ref), maximum=MAX_TEXT_BYTES)
                 == b"content"
             )
-        if point == "stage":
-            with pytest.raises(WorkspaceControlError, match=f"shepherd run repair --seal {run_ref}"):
-                ws.propose(repo=ws.git_repo(), path="another", text="retry").output().discard()
-            assert ws.runs.show("@latest").run_ref == run_ref
+        if point != "seal":
+            other = ws.propose(repo=ws.git_repo(), path="another", text="retry")
+            other.output().discard()
+            assert ws.runs.show("@latest").run_ref == other.run_ref
+        if point == "handoff":
+            from vcs_core import InvalidRepositoryStateError
+
+            with pytest.raises(InvalidRepositoryStateError):
+                resolve_run_seal(ws.mg, run_ref, cancel=True)
+            assert ws.runs.show(run_ref).status == "running"
+            with ws.mg.read_binding_snapshot((RUN_LEDGER_BINDING,)) as snapshot:
+                assert (
+                    snapshot.read_raw_entry(RUN_LEDGER_BINDING, "data/" + staging_path(run_ref), maximum=MAX_TEXT_BYTES)
+                    == b"content"
+                )
+            return
         observed = resolve_run_seal(ws.mg, run_ref, cancel=False)
         assert observed["status"] == "running"
         assert (observed["seal"]["scope_ref"] is None) is (point == "stage")

@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 DoctorMode = Literal["core", "claude", "python"]
 
 
-@click.group(invoke_without_command=True)
+@click.group(invoke_without_command=True, subcommand_metavar="[COMMAND] [ARGS]...")
 @click.option("--json", "json_output", is_flag=True, help="Emit machine-readable readiness JSON.")
 @click.option(
     "--backend",
@@ -175,7 +175,6 @@ def _claude_checks(*, probe: bool = False) -> list[dict[str, object]]:
 def _workspace_activation_check(cwd: Path, *, backend: WorkspaceBackendOption) -> dict[str, object]:
     try:
         from shepherd_dialect.workspace_control import ShepherdWorkspace
-        from shepherd_dialect.workspace_control.run_ledger import require_no_staged_writer
         from shepherd_dialect.workspace_control.runtime_readiness import workspace_run_ready
 
         selected_backend = None if backend == "auto" else backend
@@ -188,7 +187,6 @@ def _workspace_activation_check(cwd: Path, *, backend: WorkspaceBackendOption) -
                     "and 'shepherd run list --json'. "
                     "For an interrupted seal, inspect 'shepherd run repair --seal RUN_ID'.",
                 )
-            require_no_staged_writer(workspace.runs.show("@latest"))
             workspace.tasks.list()
             workspace.git_repo()
     except Exception as exc:  # noqa: BLE001
