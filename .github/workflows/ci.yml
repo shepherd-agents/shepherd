@@ -111,11 +111,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15]
+        os: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
         python: ['3.11', '3.12', '3.13', '3.14']
-        include:
-          - os: ubuntu-24.04-arm
-            python: '3.12'
     env:
       UV_NO_SYNC: '0'
     steps:
@@ -144,17 +141,22 @@ jobs:
               uv pip install --python env/bin/python "$file"
               uv pip check --python env/bin/python
               smoke="$GITHUB_WORKSPACE/packaging/shepherd-ai/smoke.py"
-              if [[ "$TEST_PYTHON" == 3.12 ]]; then
+              if [[ "$RUNNER_ARCH" == ARM64 ]]; then
                 export SHEPHERD_INTERPRETER_LAYERS="$scratch/layers"
                 env/bin/shepherd runtime install
                 env/bin/python -I "$smoke" --prepared
-                env/bin/python -I "$GITHUB_WORKSPACE/examples/workspace-handles/continue_after_apply.py"
+                env/bin/python -I "$GITHUB_WORKSPACE/examples/workspace-handles/continue_after_apply.py" --prepared
+              else
+                env/bin/python -I "$smoke"
+              fi
+              for backend in "" "--backend copy"; do
+                env/bin/python -I "$GITHUB_WORKSPACE/examples/workspace-handles/continue_after_apply.py" $backend
+              done
+              if [[ "$TEST_PYTHON" == 3.12 ]]; then
                 uv venv --python "$TEST_PYTHON" extras
                 uv pip install --python extras/bin/python "$file" "shepherd-ai[all]"
                 uv pip check --python extras/bin/python
                 extras/bin/python -I "$smoke" --extras
-              else
-                env/bin/python -I "$smoke"
               fi
             )
           done

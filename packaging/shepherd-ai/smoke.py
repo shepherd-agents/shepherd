@@ -48,6 +48,7 @@ def main() -> None:
         assert spec is not None
         assert spec.origin is not None
         assert Path(spec.origin).resolve().is_relative_to(root), name
+    assert util.find_spec("shepherd_transform") is None
     assert util.find_spec("shepherd_citation_checker") is None
     assert "citation_checker" not in discover_packages()
     assert not any(e.name == "shepherd-check-citations" for e in metadata.entry_points(group="console_scripts"))
@@ -83,21 +84,77 @@ def main() -> None:
         local.write_text(run("shepherd", "demo", "write", "offline-task"))
         assert "retained outputs can be inspected" in run("python", "-I", "local.py")
         assert not (project / ".vcscore").exists()
+        # A first proposal must work with an empty interpreter cache and no account.
+        env["SHEPHERD_INTERPRETER_LAYERS"] = str(folder / "absent")
+        demo = project / "demo.py"
+        demo.write_text(run("shepherd", "demo", "write", "quickstart"))
+        tasks = project / "tasks.py"
+        tasks.write_text(
+            "import shepherd as sp\n"
+            "def check(repo: sp.TaskRepo) -> None:\n"
+            "    import sys\n"
+            "    assert sys.version_info[:3] == (3, 12, 13)\n"
+            "    repo.write('seen.txt', repo.read('SHEPHERD_QUICKSTART.txt'))\n"
+        )
+        run("shepherd", "init")
+        report = json.loads(run("sp", "doctor", "--json"))
+        assert report["ok"]
+        assert report["workflow"] == "portable-quickstart"
+        result = json.loads(run("python", "demo.py"))
+        assert result["output_state"] == "unconsumed"
+        assert result["run_ref"] in run("shepherd", "run", "list", "--json")
+        note = "SHEPHERD_QUICKSTART.txt"
+        assert note in run("shepherd", "run", "changeset", "--latest")
+        assert run("shepherd", "run", "changeset", "--latest", "--read", note).strip() == result["preview"].strip()
+        run("shepherd", "run", "select", result["run_ref"])
+        run("vcs-core", "push", "--dry-run")
+        assert not (project / note).exists()
+        run("vcs-core", "push")
+        assert (project / note).read_bytes() == result["preview"].encode()
+        demo.write_text(demo.read_text().replace("Hello from", "Another note from"))
+        tasks.write_text(tasks.read_text() + "# local revision\n")
+        (project / "local.txt").write_bytes(b"new local file\r\n")
+        revised = json.loads(run("python", "demo.py"))
+        assert revised["run_ref"] != result["run_ref"]
+        assert revised["preview"].startswith("Another note from")
+        run("shepherd", "run", "discard", revised["run_ref"])
+        run(
+            "python",
+            "-I",
+            "-c",
+            """import shepherd as sp
+with sp.open(".") as ws:
+    for path in ("demo.py", "tasks.py", "local.txt"):
+        run = ws.propose_local(repo=ws.git_repo(), path=path)
+        assert run.output().changed_paths == (path,)
+        run.output().select()
+    assert ws.read_text(repo=ws.git_repo(), path="local.txt") == "new local file\\r\\n"
+    assert ws.tasks.get("_shepherd_propose").version == "v1"
+""",
+        )
+        run("vcs-core", "push")
+        assert "Materialized 0 operations." in run("vcs-core", "push")
+        assert not (folder / "absent").exists()
+        assert not (project / ".vcscore/prepared-runtime").exists()
         if args.prepared:
-            run("shepherd", "init")
-            run("shepherd", "doctor")
-            json.loads(run("sp", "doctor", "--json"))
-            (project / "demo.py").write_text(run("shepherd", "demo", "write", "quickstart"))
-            result = json.loads(run("python", "-I", "demo.py"))
-            assert result["output_state"] == "released"
-            assert result["run_ref"] in run("shepherd", "run", "list", "--json")
-            note = "SHEPHERD_QUICKSTART.txt"
-            assert note in run("shepherd", "run", "changeset", "--latest")
-            assert (
-                run("shepherd", "run", "changeset", "--latest", "--read", note).strip()
-                == "Hello from a Shepherd retained output."
+            if "SHEPHERD_INTERPRETER_LAYERS" in os.environ:
+                env["SHEPHERD_INTERPRETER_LAYERS"] = os.environ["SHEPHERD_INTERPRETER_LAYERS"]
+            else:
+                del env["SHEPHERD_INTERPRETER_LAYERS"]
+            run("shepherd", "doctor", "python")
+            run(
+                "python",
+                "-I",
+                "-c",
+                """import shepherd as sp
+with sp.open(".") as ws:
+    task = ws.tasks.register_file("tasks.py", entrypoint="check")
+    run = task.run(repo=ws.git_repo())
+    assert run.record.enforcement == "jail"
+    assert run.output().read_text("seen.txt") == ws.read_text(repo=ws.git_repo(), path="SHEPHERD_QUICKSTART.txt")
+    run.output().discard()
+""",
             )
-            assert not (project / note).exists()
     print(json.dumps({"version": dist.version, "prepared": args.prepared, "extras": args.extras, "status": "passed"}))
 
 

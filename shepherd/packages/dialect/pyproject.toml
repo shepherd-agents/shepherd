@@ -17,12 +17,9 @@ dependencies = [
     # Imported directly at module level; previously supplied only through shepherd-core.
     "pydantic>=2.0",
 ]
-# Deliberately absent: the `shepherd` facade (R0 Decision A, docs/readiness/r0-scope.md). Only
-# `workspace_control/declaration_worker.py` imports it, together with `typing_extensions`, and that
-# file runs only inside the preparation image. The image's closure is `RUNTIME_DISTRIBUTIONS` plus
-# `FACADE_DISTRIBUTIONS` in `workspace_control/_runtime_packages.py`, and
-# `integration-tests/test_worker_image_guard.py` checks it supplies every worker import. Declaring
-# the facade here would create a facade/dialect metadata cycle.
+# The confined declaration worker imports the minimal guest facade declared in
+# _runtime_packages.py. The full client facade depends on this package.
+# integration-tests/test_worker_image_guard.py checks every guest runtime import.
 
 # The CLI driver-plugin config (B4b slice 3 W3): vcs-core's plugin discovery
 # finds the run driver so a repo can bind it by name at the process level.
