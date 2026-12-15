@@ -26,7 +26,7 @@
     },
     {
       "name": "shepherd doctor",
-      "help": "Usage: shepherd doctor [OPTIONS] COMMAND [ARGS]...\n\n  Check the portable workspace, declarations and proposals.\n\n  Use doctor python for the optional worker or doctor claude for the CLI. No\n  automatic downloads or provider calls.\n\nOptions:\n  --json                          Emit machine-readable readiness JSON.\n  --backend [auto|clonefile|fuse|kernel|copy]\n                                  Workspace backend to validate.  [default:\n                                  auto]\n  --help                          Show this message and exit.\n\nCommands:\n  claude  Check whether the live Claude runtime lane is available.\n  python  Check worker assembly, the workspace image and confined imports."
+      "help": "Usage: shepherd doctor [OPTIONS] [COMMAND] [ARGS]...\n\n  Check the portable workspace, declarations and proposals.\n\n  Use doctor python for the optional worker or doctor claude for the CLI. No\n  automatic downloads or provider calls.\n\nOptions:\n  --json                          Emit machine-readable readiness JSON.\n  --backend [auto|clonefile|fuse|kernel|copy]\n                                  Workspace backend to validate.  [default:\n                                  auto]\n  --help                          Show this message and exit.\n\nCommands:\n  claude  Check whether the live Claude runtime lane is available.\n  python  Check worker assembly, the workspace image and confined imports."
     },
     {
       "name": "shepherd doctor python",

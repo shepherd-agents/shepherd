@@ -119,7 +119,7 @@ Options:
 ## `shepherd doctor`
 
 ```text
-Usage: shepherd doctor [OPTIONS] COMMAND [ARGS]...
+Usage: shepherd doctor [OPTIONS] [COMMAND] [ARGS]...
 
   Check the portable workspace, declarations and proposals.
 
