@@ -1072,7 +1072,9 @@ def _execute_execution_bound_driver(
                 operation_id=operation_id,
                 operation_kind=operation_kind,
                 operation_label=operation_label,
-                seal_request=SealRequest(seal_owner, scope.ref) if seal_owner else None,
+                seal_request=SealRequest(seal_owner, scope.ref, execution_options.seal_checkout)
+                if seal_owner
+                else None,
                 operation_metadata=operation_metadata,
             ) as operation,
         ):

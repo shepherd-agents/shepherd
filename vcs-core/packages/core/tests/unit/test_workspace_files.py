@@ -129,3 +129,88 @@ def test_local_links_refuse_and_stdin_preserves_exact_bytes(tmp_path: Path) -> N
         subprocess.run(command, cwd=root, input=data, check=True)
         target.verify(mg, root, data)
         mg.discard(child)
+
+
+@pytest.mark.parametrize("preview", [True, False])
+def test_checkout_refuses_unreviewed_edits_before_any_effects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, preview: bool
+) -> None:
+    from click.testing import CliRunner
+    from vcs_core.cli import main
+
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    baseline = tmp_path / "old"
+    baseline.write_bytes(b"baseline")
+    result = runner.invoke(main, ["init", "--adopt", "worktree", "--all", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+
+    def refused(message: str) -> None:
+        result = runner.invoke(main, ["push", "--dry-run"] if preview else ["push"])
+        assert result.exit_code == 1, result
+        assert isinstance(result.exception, SystemExit), result
+        assert message in result.output
+        assert "Traceback" not in result.output
+
+    link = tmp_path / "new"
+    link.symlink_to(baseline)
+    refused("symbolic link")
+    assert link.is_symlink()
+    link.unlink()
+    os.link(baseline, link)
+    refused("unsupported")
+    assert baseline.stat().st_nlink == 2
+    link.unlink()
+    link.write_bytes(b"new file")
+    refused("new or modified")
+    assert link.read_bytes() == b"new file"
+    link.unlink()
+    baseline.write_bytes(b"modified")
+    refused("a local edit")
+    assert baseline.read_bytes() == b"modified"
+
+
+def test_one_file_checks_manifest_and_header_without_loading_the_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vcs_core import InvalidRepositoryStateError, _workspace_files
+    from vcs_core.testing import workspace_materialization_module
+
+    (tmp_path / "large").write_bytes(b"x" * (_LIMIT + 1))
+    with _workspace(tmp_path) as mg:
+        basis = _basis(mg)
+        assert mg._selected_workspace_tree() is not None
+        substrate = mg._world_storage().store(basis[1])
+        original = substrate.read_revision_payload
+        original_blob = _workspace_files.require_blob
+        reads = []
+
+        def read_one(*args, **kwargs):
+            reads.append(kwargs["context"])
+            return original_blob(*args, **kwargs)
+
+        def whole_tree(*_args, **_kwargs):
+            pytest.fail("a single-path read invoked whole-tree verification")
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(substrate, "_validate_tree_backed_correspondence", whole_tree)
+            scoped.setattr(workspace_materialization_module, "read_tree_files", whole_tree)
+            scoped.setattr(_workspace_files, "require_blob", read_one)
+            selected = mg.read_workspace_input(
+                "docs/before.txt", maximum=_LIMIT, basis=basis, writable=True, local=True
+            )
+            assert selected.selected == selected.local == b"baseline\r\n"
+            with pytest.raises(ValueError, match="exceeds"):
+                mg.read_workspace_input("large", maximum=_LIMIT, basis=basis)
+            assert reads == ["docs/before.txt", "docs/before.txt"]
+
+            def mismatched(head: str):
+                payload = original(head)
+                for entry in payload["state_manifest"]["entries"]:
+                    if entry["path"] == "docs/before.txt":
+                        entry["content_digest"] = "sha256:" + "0" * 64
+                return payload
+
+            scoped.setattr(substrate, "read_revision_payload", mismatched)
+            with pytest.raises(InvalidRepositoryStateError, match="manifest"):
+                mg.read_workspace_input("docs/before.txt", maximum=_LIMIT, basis=basis)

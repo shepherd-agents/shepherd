@@ -18,6 +18,7 @@ import pygit2
 
 from vcs_core._errors import InvalidRepositoryStateError
 from vcs_core._pygit2_helpers import require_blob, require_commit, require_tree
+from vcs_core._workspace_checkout import CheckoutRequirement, pending_checkout
 from vcs_core._workspace_external import ExternalWorkspace, validate_relative_path
 from vcs_core.git_store import (
     build_dual_tree,
@@ -159,7 +160,14 @@ def initialize_workspace_checkpoint(repo: pygit2.Repository, *, tree_oid: str, s
 
 
 def read_checkpoint(repo: pygit2.Repository, oid: str | None = None) -> tuple[str, dict[str, object]]:
-    """Validate an exact checkpoint; missing old-format state refuses without conversion."""
+    """Validate an exact checkpoint and all retained file contents before materialization."""
+    checkpoint, metadata = read_checkpoint_identity(repo, oid)
+    read_tree_files(repo, _string(_mapping(metadata["identity"]), "tree_oid"))
+    return checkpoint, metadata
+
+
+def read_checkpoint_identity(repo: pygit2.Repository, oid: str | None = None) -> tuple[str, dict[str, object]]:
+    """Verify checkpoint identity without materializing unrequested blobs."""
     try:
         if oid is None:
             oid = str(repo.references[WORKSPACE_CHECKPOINT_REF].target)
@@ -180,7 +188,6 @@ def read_checkpoint(repo: pygit2.Repository, oid: str | None = None) -> tuple[st
         entry = commit.tree["workspace"]
         if entry.filemode != pygit2.GIT_FILEMODE_TREE or str(entry.id) != identity["tree_oid"]:
             raise InvalidRepositoryStateError("Workspace checkpoint tree disagrees with its exact input.")
-        read_tree_files(repo, _string(identity, "tree_oid"))
         _string(metadata, "scalar_baseline_oid")
         _string(metadata, "scalar_target_oid")
         return oid, metadata
@@ -215,14 +222,25 @@ class FrozenWorkspaceInput:
             read_tree_files(self.source_repo, _string(self.identity, "tree_oid")),
         )
 
+    def checkout(self) -> dict[str, CheckoutRequirement]:
+        pending = {}
+        for path, value in _mapping(self.identity.get("checkout", {})).items():
+            requirement = CheckoutRequirement.parse(value)
+            if requirement.path != path:
+                raise InvalidRepositoryStateError("Frozen local checkout requirement names a different path.")
+            pending[path] = requirement
+        return pending
+
     def changes(self) -> tuple[FileChange, ...]:
         baseline, target = self.files()
+        pending = self.checkout()
         return tuple(
             FileChange(
                 path=path, status="deleted" if path not in target else "added" if path not in baseline else "modified"
             )
-            for path in sorted(set(baseline) | set(target))
+            for path in sorted(set(baseline) | set(target) | set(pending))
             if baseline.get(path) != target.get(path)
+            or (path in pending and (path not in target or not pending[path].matches(target[path][:2])))
         )
 
     def retain(self, *, run_id: str) -> dict[str, object]:
@@ -281,6 +299,8 @@ def plan_workspace_input(store: Store, selected: SelectedWorkspaceTree | None) -
     previous = _mapping(baseline["identity"])
     if any(previous[key] != identity[key] for key in ("binding", "resource_id")):
         raise InvalidRepositoryStateError("Selected workspace resource differs from its completed physical baseline.")
+    if selected is not None and (pending := pending_checkout(selected, previous.get("world_oid"))):
+        identity["checkout"] = pending
     return FrozenWorkspaceInput(
         store._repo,
         source_repo,
@@ -341,7 +361,8 @@ def classify_physical(workspace: Path, frozen: FrozenWorkspaceInput) -> dict[str
     if blockers:
         raise InvalidRepositoryStateError(f"Refusing to materialize with dirty Git index paths: {blockers[0].path!r}.")
     states = {}
-    for path in sorted(set(baseline) | set(target)):
+    pending = frozen.checkout()
+    for path in sorted(set(baseline) | set(target) | set(pending)):
         destination = workspace / path
         for parent in destination.parents:
             if parent == workspace:
@@ -357,6 +378,13 @@ def classify_physical(workspace: Path, frozen: FrozenWorkspaceInput) -> dict[str
         new = target[path][:2] if path in target else None
         if exact.file_tuple == new:
             states[path] = "target"
+        elif path in pending:
+            if not pending[path].matches(exact.file_tuple):
+                raise InvalidRepositoryStateError(
+                    f"Refusing to materialize {path!r}: local file changed after its reviewed checkout observation. "
+                    "Preserve subsequent edits and restore the reviewed file before retrying."
+                )
+            states[path] = "baseline"
         elif exact.file_tuple == old:
             states[path] = "baseline"
         else:

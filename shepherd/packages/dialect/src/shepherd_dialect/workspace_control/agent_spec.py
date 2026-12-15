@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+import symtable
 import sys
 import types
 from dataclasses import dataclass
@@ -144,7 +145,7 @@ def _annotation(expr: ast.expr | None, namespace: dict[str, Any]) -> object:
         for node in ast.walk(expr):
             if isinstance(node, ast.Name):
                 if node.id in ("sp", "shepherd"):
-                    if namespace.get(node.id) is not sys.modules.get("shepherd"):
+                    if node.id not in namespace or namespace[node.id] is not sys.modules.get("shepherd"):
                         raise ValueError("unverifiable Shepherd import")
                 elif (
                     node.id not in supported
@@ -165,14 +166,41 @@ def _annotation(expr: ast.expr | None, namespace: dict[str, Any]) -> object:
     raise ValueError("expected a builtin value type or a repository annotation")
 
 
+def _check_annotation_scope(stub: ast.FunctionDef, source: str, filename: str) -> None:
+    # Postponed annotations need not appear in co_freevars, even when a parent
+    # binds GitRepo to a read-only grant. Check lexical bindings in the same
+    # source as the AST without reading frames, locals or deferred annotations.
+    names = {
+        node.id
+        for arg in stub.args.args
+        if arg.annotation is not None
+        for node in ast.walk(arg.annotation)
+        if isinstance(node, ast.Name)
+    }
+    module = symtable.symtable(source, filename, "exec")
+    stack: list[tuple[symtable.SymbolTable, tuple[symtable.SymbolTable, ...]]] = [(module, ())]
+    while stack:
+        scope, parents = stack.pop()
+        if scope.get_type() == "function" and scope.get_lineno() == stub.lineno and scope.get_name() == stub.name:
+            for parent in parents:
+                for name in names.intersection(parent.get_identifiers()):
+                    if parent.lookup(name).is_local():
+                        raise ValueError(f"shadowed agent annotation name {name!r} in enclosing scope")
+            return
+        enclosing = parents if scope is module else (*parents, scope)
+        stack.extend((child, enclosing) for child in scope.get_children())
+    raise ValueError("cannot verify agent annotation scope")
+
+
 def _stub(fn: types.FunctionType) -> AgentSpec:
     if fn.__closure__ or fn.__dict__ or fn.__kwdefaults__ or not fn.__doc__:
         raise ValueError("require a documented, undecorated agent stub")
     code = fn.__code__
     lines, _ = inspect.findsource(fn)
+    source = "".join(lines)
     matches = [
         node
-        for node in ast.walk(ast.parse("".join(lines)))
+        for node in ast.walk(ast.parse(source))
         if isinstance(node, ast.FunctionDef)
         and node.name == fn.__name__ == code.co_name
         and len(node.decorator_list) == 1
@@ -204,6 +232,7 @@ def _stub(fn: types.FunctionType) -> AgentSpec:
         )
     ):
         raise ValueError("expected a docstring, optional ellipsis, named parameters and a None return")
+    _check_annotation_scope(stub, source, code.co_filename)
     params = {arg.arg: _annotation(arg.annotation, fn.__globals__) for arg in args.args}
     values = [ast.literal_eval(item) for item in args.defaults]
     if encode_value(tuple(values)) != encode_value(fn.__defaults__ or ()):

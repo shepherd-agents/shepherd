@@ -74,9 +74,24 @@ def seal_owner_key(run_ref: str, resolution_id: str) -> str:
     return canonical_digest(["shepherd.seal.v1", run_ref, resolution_id])
 
 
+def require_no_staged_writer(latest: RunRecord | None) -> None:
+    """Keep the last pre-fork proof available until the staging owner is reconciled."""
+    if (
+        latest is not None
+        and latest.status == "running"
+        and any("fork_checkpoint" in resolution.metadata for resolution in latest.task_resolutions)
+    ):
+        from shepherd_dialect.workspace_control.errors import RunStartError
+
+        raise RunStartError(
+            f"A proposal still owns its staged input. Inspect it with 'shepherd run repair --seal {latest.run_ref}' "
+            "and use --cancel only after verifying the interrupted run."
+        )
+
+
 def resolve_run_seal(mg: VcsCore, run_ref: str, *, cancel: bool) -> JsonObject:
     """Inspect one interrupted run, or discard its abandoned child and close exactly that row."""
-    from vcs_core.runtime_api import resolve_interrupted_seal
+    from vcs_core.runtime_api import resolve_interrupted_seal, verify_unstarted_fork
 
     from shepherd_dialect.workspace_control.schemas import RunTerminalization
 
@@ -88,6 +103,9 @@ def resolve_run_seal(mg: VcsCore, run_ref: str, *, cancel: bool) -> JsonObject:
     if current.status != "running" or current.parent_run_ref or current.outputs or current.pending_effects:
         raise ValueError("Only a running root execution without output or pending effects can be repaired.")
     key = seal_owner_key(run_ref, current.task_resolutions[0].resolution_id)
+    checkpoint = current.task_resolutions[0].metadata.get("fork_checkpoint")
+    if isinstance(checkpoint, str) and verify_unstarted_fork(mg, key=key, checkpoint=checkpoint):
+        return _resolve_staged_writer(mg, current, cancel=cancel)
     seal = resolve_interrupted_seal(mg, key=key, cancel=cancel)
     if cancel:
 
@@ -112,6 +130,49 @@ def resolve_run_seal(mg: VcsCore, run_ref: str, *, cancel: bool) -> JsonObject:
 
         _update_run_record_impl(mg, run_ref, terminal, missing_message="Run disappeared during repair.")
     return {"run_ref": run_ref, "status": "cancelled" if cancel else "running", "seal": asdict(seal)}
+
+
+def _resolve_staged_writer(mg: VcsCore, current: RunRecord, *, cancel: bool) -> JsonObject:
+    """Cancel only a proven pre-fork owner whose exact staged bytes still exist."""
+    from vcs_core.spi import RawFilePut
+
+    from shepherd_dialect.workspace_control.schemas import RunTerminalization
+    from shepherd_dialect.workspace_control.text_edits import MAX_TEXT_BYTES, staging_path
+
+    if current.task_executions or current.operation_refs.runtime_operation or not current.args_ref:
+        raise RunLedgerPublishError("unexpected execution evidence for staged input")
+    run_ref = current.run_ref
+    path = staging_path(run_ref)
+    args = RunLedgerStore(mg).get_args(current.args_ref)
+    if not args or canonical_digest(args.get("payload")) != current.args_digest:
+        raise RunLedgerPublishError("staged argument identity changed")
+    _validate_run_args_record(current, args)
+    with mg.read_binding_snapshot((RUN_LEDGER_BINDING,)) as snapshot:
+        data = snapshot.read_raw_entry(RUN_LEDGER_BINDING, "data/" + path, maximum=MAX_TEXT_BYTES)
+    _validated_staging(current, args, RawFilePut(path, data), existing=False)
+    seal = {"phase": "before_fork", "scope_ref": None, "discarded": False}
+    if cancel:
+
+        def terminal(row: RunRecord) -> RunRecord:
+            if row != current:
+                raise RunLedgerPublishError("staging owner changed during repair")
+            return replace(
+                row,
+                status="cancelled",
+                finished_at=utc_now(),
+                terminalization=RunTerminalization(
+                    body_status="stopped", world_disposition="none", output_publication_status="not_applicable"
+                ),
+                error={
+                    "stage": "before_fork",
+                    "type": "InterruptedSeal",
+                    "message": "Cancelled a staged proposal before execution.",
+                    "seal": seal,
+                },
+            )
+
+        _update_run_record_impl(mg, run_ref, terminal, missing_message="Run disappeared during repair.")
+    return {"run_ref": run_ref, "status": "cancelled" if cancel else "running", "seal": seal}
 
 
 def utc_now() -> str:

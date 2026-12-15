@@ -199,6 +199,7 @@ class StaticWorkspaceRuntimeProvider:
 
             raise ExecutionAuthorityRequired("static workspace runtime provider requires execution authority")
         path = self.edit.path
+        _record_execution_scope(self.launch_metadata, execution)
         root = Path(execution.working_path)
         invocation_id = _static_runtime_invocation_id(self.provider_id, execution)
         started = ProviderEvent(
@@ -221,13 +222,11 @@ class StaticWorkspaceRuntimeProvider:
                     from vcs_core.spi import ExecutionAuthorityRequired
 
                     raise ExecutionAuthorityRequired("static workspace runtime provider requires confinement")
+                command = self.edit.command(root)
+                stdin = self.edit.input_text()
                 if self.launch_metadata is not None:
                     self.launch_metadata["launch_confined_attempted"] = True
-                proc = execution.launch_confined(
-                    self.edit.command(root),
-                    confinement,
-                    input_text=self.edit.input_text(),
-                )
+                proc = execution.launch_confined(command, confinement, input_text=stdin)
                 if proc.returncode != 0:
                     message = (
                         f"static provider confined write refused (rc={proc.returncode}): "
@@ -334,6 +333,7 @@ class ClaudeWorkspaceRuntimeProvider:
             from vcs_core.spi import ExecutionAuthorityRequired
 
             raise ExecutionAuthorityRequired("Claude workspace runtime provider requires execution authority")
+        _record_execution_scope(self.launch_metadata, execution)
         root = Path(execution.working_path)
         prompt = _claude_runtime_prompt(
             task_identity=self.task_identity,
@@ -444,6 +444,18 @@ def _static_runtime_invocation_id(provider_id: str, execution: Any) -> str:
     return f"{provider_id}:{scope_instance_id or scope_name or 'unknown'}"
 
 
+def _record_execution_scope(metadata: dict[str, object] | None, execution: Any) -> None:
+    """Retain the issued fork identity before any fallible provider work or write."""
+    if metadata is not None:
+        identity = execution.identity
+        metadata["execution_scope"] = {
+            "scope_ref": identity.scope_ref,
+            "scope_name": identity.scope_name,
+            "scope_instance_id": identity.scope_instance_id,
+            "world_id": identity.world_id,
+        }
+
+
 def _record_provider_events(
     metadata: dict[str, object] | None,
     events: tuple[ProviderEvent, ...],
@@ -493,9 +505,17 @@ def _claude_runtime_prompt(
     args_json = json.dumps(_prompt_jsonable(dict(kwargs)), indent=2, sort_keys=True, default=str)
     manifest = [artifact.manifest_entry() for artifact in input_artifacts]
     manifest_json = json.dumps(manifest, indent=2, sort_keys=True)
+    instruction = (
+        "Read and inspect only. Do not create or change files. Return a short textual summary."
+        if authority == "readonly"
+        else "Create or update only the artifacts requested by the task. "
+        "If the task asks for JSON, write a valid JSON object to the requested output path. "
+        "If the task asks for HTML, write a complete self-contained HTML document to the requested output path. "
+        "Return a short textual summary only after writing the requested file artifacts."
+    )
     return (
         "You are executing one Shepherd workspace-control task as a local Claude agent.\n"
-        "Work only in the current working directory. Create or update only the artifacts requested by the task.\n"
+        "Work only in the current working directory.\n"
         "Do not persist credentials, provider config, prompts, transcripts, or scratch files.\n"
         "The framework will retain files you write in the working directory after you exit.\n\n"
         f"Task id: {task_identity.task_id}\n"
@@ -508,9 +528,7 @@ def _claude_runtime_prompt(
         "Explicit retained-output input artifacts are materialized before launch under "
         f"`{CLAUDE_WORKSPACE_INPUT_DIR}/` and are listed here:\n"
         f"```json\n{manifest_json}\n```\n\n"
-        "If the task asks for JSON, write a valid JSON object to the requested output path. "
-        "If the task asks for HTML, write a complete self-contained HTML document to the requested output path. "
-        "Return a short textual summary only after writing the requested file artifacts."
+        f"{instruction}"
     )
 
 

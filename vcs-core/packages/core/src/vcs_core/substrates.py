@@ -52,6 +52,7 @@ from vcs_core._substrate_runtime import (
     PythonPatch,
     bootstrap_builtin_runtime,
 )
+from vcs_core._substrate_tree_read import read_substrate_workspace_file
 from vcs_core._workspace_paths import normalize_workspace_relative_path
 from vcs_core.authority import SubstrateAuthority, make_authority_aspect
 from vcs_core.spi import (
@@ -148,6 +149,7 @@ if TYPE_CHECKING:
     from vcs_core._capture_reducer import CaptureJournalEvent
     from vcs_core._patch_manager import PatchManager
     from vcs_core._workspace_materialization import FrozenWorkspaceInput
+    from vcs_core._workspace_snapshot import SelectedWorkspaceTree
     from vcs_core.materialization import InternalMaterializer
 
 
@@ -862,7 +864,9 @@ class FilesystemSubstrate:
         self._backend.create_layer(scope_id, parent_scope_id=parent_layer)
         self._overlay_scopes.add(scope_id)
 
-    def prepare_merge(self, scope: ScopeInfo, parent: ScopeInfo) -> Sequence[EffectRecord]:
+    def prepare_merge(
+        self, scope: ScopeInfo, parent: ScopeInfo, *, selected: SelectedWorkspaceTree | None = None
+    ) -> Sequence[EffectRecord]:
         del parent
         if self._backend is None or scope.name not in self._overlay_scopes:
             return []
@@ -878,6 +882,7 @@ class FilesystemSubstrate:
                 content,
                 mode=effective_mode,
                 reconcile_metadata=fallback_metadata.get(path),
+                selected=selected,
             )
             if effect is not None:
                 effects.append(effect)
@@ -1160,12 +1165,23 @@ class FilesystemSubstrate:
         *,
         mode: int | None = None,
         reconcile_metadata: dict[str, object] | None = None,
+        selected: SelectedWorkspaceTree | None = None,
     ) -> EffectRecord | None:
         if self._claim_policy_for_workspace_path(path) == "authoritative_suppress_fs":
             return None
         if mode is not None:
             mode = normalize_git_filemode(mode)
-        current = self._read_workspace_file(scope, path)
+        # A sealed child may have inherited unmaterialized selected changes.
+        # Comparing against scalar storage would lose a selected-only deletion
+        # or mistake a deliberate return to the old bytes for a no-op.
+        if selected is None:
+            current = self._read_workspace_file(scope, path)
+            current_mode = (
+                self._read_workspace_file_mode(scope, path) if current is not None and current == content else None
+            )
+        else:
+            file = read_substrate_workspace_file(selected.repo, selected.head, path)
+            current, current_mode = file if file is not None else (None, None)
         if content is None:
             if current is None:
                 return None
@@ -1183,12 +1199,9 @@ class FilesystemSubstrate:
                 workspace_changes=((path, None),),
             )
 
-        if current == content:
-            # Content unchanged — check if mode changed
-            current_mode = self._read_workspace_file_mode(scope, path) or 0o100644
-            if mode is None or mode == current_mode:
-                return None
-            # Mode-only change: fall through to produce a FilePatch
+        # A mode-only change falls through and produces a FilePatch.
+        if current == content and (mode is None or mode == (current_mode or 0o100644)):
+            return None
 
         effect_type = "FilePatch" if current is not None else "FileCreate"
         ws_change: tuple[str, bytes | None] | tuple[str, bytes | None, int]

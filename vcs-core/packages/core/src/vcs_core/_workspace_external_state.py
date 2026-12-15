@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
-from vcs_core._errors import VcsCoreError
+from vcs_core._errors import InvalidRepositoryStateError, VcsCoreError
 from vcs_core._workspace_external import (
     ExternalWorkspace,
     ExternalWorkspaceFile,
@@ -151,7 +151,10 @@ def external_workspace_blockers(
             if blocker.path not in indexed_paths and not _path_is_admitted(workspace, blocker.path, is_path_admitted)
         )
     else:
-        source = external_workspace.read_worktree_source()
+        try:
+            source = external_workspace.read_worktree_source()
+        except (ValueError, OSError) as exc:
+            raise InvalidRepositoryStateError(f"Cannot verify physical workspace. {exc}") from exc
         reason = "worktree-not-adopted"
 
     seen = {blocker.path for blocker in blockers}

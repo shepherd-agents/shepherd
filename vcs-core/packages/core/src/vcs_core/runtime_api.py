@@ -80,7 +80,7 @@ from vcs_core._preparation_request import (
     validate_preparation_launch,
 )
 from vcs_core._runtime_primer import run_confined_runtime_probe
-from vcs_core._seal_recovery import resolve_interrupted_seal
+from vcs_core._seal_recovery import fork_checkpoint, resolve_interrupted_seal, verify_unstarted_fork
 from vcs_core._shared_runtime_cache import SharedRuntimeLease
 from vcs_core._workspace_adoption import adopt_workspace_baseline
 from vcs_core._workspace_files import WorkspaceFileInput
@@ -143,6 +143,7 @@ __all__ = [
     "WorkspaceFileInput",
     "adopt_workspace_baseline",
     "build_builtin_substrate_context",
+    "fork_checkpoint",
     "host_cache_home",
     "initialize_ground_world_id",
     "native_jail_available",
@@ -156,6 +157,7 @@ __all__ = [
     "validate_preparation_environment",
     "validate_preparation_images",
     "validate_preparation_launch",
+    "verify_unstarted_fork",
     "version_surfaces",
 ]
 

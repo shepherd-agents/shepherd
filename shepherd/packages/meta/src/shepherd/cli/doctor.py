@@ -116,10 +116,8 @@ def _core_checks(*, backend: WorkspaceBackendOption) -> list[dict[str, object]]:
     if checks[-1]["ok"]:
         try:
             from shepherd_dialect.workspace_control.agent_spec import writer_spec
-            from shepherd_dialect.workspace_control.text_edits import prepare_text
 
             writer_spec()
-            assert callable(prepare_text)
         except Exception as exc:  # noqa: BLE001 - report broken installations.
             checks.append(_check("declarations", False, f"check the Shepherd installation: {exc}"))
             checks.append(_check("proposals", None, "blocked by declarations"))
@@ -177,6 +175,7 @@ def _claude_checks(*, probe: bool = False) -> list[dict[str, object]]:
 def _workspace_activation_check(cwd: Path, *, backend: WorkspaceBackendOption) -> dict[str, object]:
     try:
         from shepherd_dialect.workspace_control import ShepherdWorkspace
+        from shepherd_dialect.workspace_control.run_ledger import require_no_staged_writer
         from shepherd_dialect.workspace_control.runtime_readiness import workspace_run_ready
 
         selected_backend = None if backend == "auto" else backend
@@ -189,6 +188,9 @@ def _workspace_activation_check(cwd: Path, *, backend: WorkspaceBackendOption) -
                     "and 'shepherd run list --json'. "
                     "For an interrupted seal, inspect 'shepherd run repair --seal RUN_ID'.",
                 )
+            require_no_staged_writer(workspace.runs.show("@latest"))
+            workspace.tasks.list()
+            workspace.git_repo()
     except Exception as exc:  # noqa: BLE001
         return _check("workspace", False, f"workspace access failed: {exc}")
     return _check("workspace", True, f"opened and closed with backend={backend}")

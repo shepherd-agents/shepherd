@@ -66,6 +66,7 @@ from vcs_core._scope_parent_snapshot import (
     _capture_parent_tree_manifest_for_fork,
 )
 from vcs_core._seal_recovery import seal_metadata
+from vcs_core._selected_workspace_input import selected_workspace_tree
 from vcs_core._sibling_group_blockers import (
     list_sibling_group_blockers as _list_sibling_group_blockers,
 )
@@ -870,7 +871,11 @@ def _snapshot_seal_effects_locked(
     for substrate in owner._lifecycle_substrates:
         if not isinstance(substrate, ContainmentSubstrate):
             continue
-        effects = tuple(substrate.prepare_merge(scope, parent))
+        if isinstance(substrate, FilesystemSubstrate):
+            selected = selected_workspace_tree(owner, ref=scope.ref)
+            effects = tuple(substrate.prepare_merge(scope, parent, selected=selected))
+        else:
+            effects = tuple(substrate.prepare_merge(scope, parent))
         if substrate.name == "filesystem":
             effects = _uncaptured_workspace_effects(owner, scope, effects)
         if effects:

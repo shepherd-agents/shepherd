@@ -1921,7 +1921,9 @@ class RunControlClient:
         if task is None:
             raise TaskNotFoundError(_task_not_found_message(task_ref_id, from_callable=_task_ref_is_callable(task_ref)))
         from shepherd_dialect.workspace_control.agent_dispatch import bind_agent, check_dispatch
+        from shepherd_dialect.workspace_control.run_ledger import require_no_staged_writer
 
+        require_no_staged_writer(self.show("@latest"))
         runtime_plan = _workspace_run_runtime_plan(runtime)
         if not task.declared_dependencies:
             check_dispatch(task, runtime_plan, named=binding_roots is not None)
@@ -2060,6 +2062,12 @@ class RunControlClient:
             settlement_policy=settlement_policy,
         )
         run_execution_evidence = placement_decision.evidence()
+        if edit is not None:
+            from vcs_core.runtime_api import fork_checkpoint
+
+            key = seal_owner_key(run_ref, root_resolution.resolution_id)
+            proof = fork_checkpoint(self.mg, key=key)
+            root_resolution = replace(root_resolution, metadata={**root_resolution.metadata, "fork_checkpoint": proof})
         running = RunRecord(
             run_ref=run_ref,
             task_id=resolved.task_id,
@@ -2240,6 +2248,7 @@ class RunControlClient:
                 trace_ref=trace_ref,
                 resolved=resolved,
                 status=run_trace_terminal_status(terminal_without_trace),
+                executions=task_executions,
             )
         except (KeyboardInterrupt, SystemExit) as exc:
             exc.__dict__["_shepherd_interrupted_terminal_record"] = terminal_without_trace
@@ -2319,6 +2328,7 @@ class RunControlClient:
             execution_options=CommandExecutionOptions(
                 success_disposition="seal",
                 seal_owner=seal_owner_key(run_ref, root_resolution.resolution_id),
+                seal_checkout=edit.checkout if edit is not None else None,
             ),
             execution_provider=execution_provider,
             executor_descriptor=executor_descriptor,
@@ -2521,7 +2531,9 @@ class RunControlClient:
         trace_ref: TraceRef,
         resolved: ResolvedTask,
         status: str,
+        executions: tuple[TaskExecutionRecord, ...] = (),
     ) -> str | None:
+        proposal = next((row.metadata["proposal"] for row in executions if "proposal" in row.metadata), None)
         payload: JsonObject = {
             "trace_runtime": "shepherd.workspace_control.trace.v1",
             "trace_owner_id": f"task:{resolved.task_id}@{resolved.version}:{run_ref}",
@@ -2532,6 +2544,7 @@ class RunControlClient:
                 {
                     "id": f"{run_ref}:terminal",
                     "kind": "run.lifecycle",
+                    **({"proposal": proposal} if proposal is not None else {}),
                     "transition": status,
                     "terminal_status": status,
                     "task_id": resolved.task_id,

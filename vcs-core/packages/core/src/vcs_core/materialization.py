@@ -409,7 +409,10 @@ class _FilesystemMaterializer:
         if self._frozen is None or not isinstance(self._substrate, _WorkspaceMaterializationOwner):
             return frozenset()
         baseline, target = self._frozen.files()
-        return frozenset(self._substrate._materialization_workspace / path for path in set(baseline) | set(target))
+        # The selected history may import a new physical file and subsequently
+        # delete it. Its verified precondition is then the only record of the path.
+        verified = set(baseline) | set(target) | set(self._frozen.checkout())
+        return frozenset(self._substrate._materialization_workspace / path for path in verified)
 
     @staticmethod
     def _commit_index(pending_commits: Sequence[CommitInfo], *, diff: DiffSummary) -> int:

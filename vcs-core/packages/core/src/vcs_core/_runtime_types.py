@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from vcs_core._workspace_files import WorkspaceFileInput
     from vcs_core.types import ScopeInfo
 
 
@@ -16,8 +17,16 @@ class SealRequest:
     owner: str
     parent: str
 
-    def to_metadata(self, creation: str) -> dict[str, str]:
-        return {"owner": self.owner, "parent": self.parent, "creation": creation}
+    checkout: WorkspaceFileInput | None = None
+
+    def to_metadata(self, creation: str) -> dict[str, object]:
+        result: dict[str, object] = {"owner": self.owner, "parent": self.parent, "creation": creation}
+        if self.checkout is not None:
+            from vcs_core._regular_file import digest
+            from vcs_core._workspace_checkout import CheckoutRequirement
+
+            result["checkout"] = CheckoutRequirement(self.checkout.path, digest(self.checkout.local)).to_json()
+        return result
 
 
 @dataclass(frozen=True)

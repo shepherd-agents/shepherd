@@ -12,14 +12,36 @@ import pygit2
 from vcs_core import _regular_file
 from vcs_core._errors import InvalidRepositoryStateError
 from vcs_core._pygit2_helpers import require_blob, require_tree
-from vcs_core._selected_workspace_input import selected_workspace_tree
-from vcs_core._workspace_materialization import read_checkpoint
+from vcs_core._selected_workspace_input import selected_workspace_authority
+from vcs_core._workspace_materialization import read_checkpoint_identity
+from vcs_core._workspace_snapshot import workspace_tree_metadata
 
 if TYPE_CHECKING:
     from vcs_core.types import WorkspaceChange
     from vcs_core.vcscore import VcsCore
 
 _MAXIMUM = 1024 * 1024
+
+
+def _manifest_entry(payload: dict[str, object], path: str) -> tuple[int, str] | None:
+    """Verify a single entry in the digest-checked workspace manifest."""
+    manifest = payload.get("state_manifest")
+    if not isinstance(manifest, dict) or manifest.get("byte_authority") != "tree-backed":
+        raise InvalidRepositoryStateError("Selected workspace has no tree-backed manifest.")
+    entries = manifest.get("entries")
+    if not isinstance(entries, list):
+        raise InvalidRepositoryStateError("Selected workspace has no file manifest.")
+    matches = [item for item in entries if isinstance(item, dict) and item.get("path") == path]
+    if not matches:
+        return None
+    if len(matches) == 1:
+        item = matches[0]
+        if item.get("state") == "deleted":
+            return None
+        mode, digest = item.get("mode"), item.get("content_digest")
+        if item.get("state") == "present" and type(mode) is int and isinstance(digest, str):
+            return mode, digest
+    raise InvalidRepositoryStateError(f"Invalid manifest entry for {path!r}.")
 
 
 def _tree_file(
@@ -30,12 +52,16 @@ def _tree_file(
     *,
     writable: bool,
     allow_missing_parent: bool = False,
+    payload: dict[str, object] | None = None,
 ) -> bytes | None:
+    expected = _manifest_entry(payload, path) if payload is not None else None
     tree = require_tree(repo, pygit2.Oid(hex=tree_oid), context="workspace input")
     *ancestors, leaf = path.split("/")
     for part in ancestors:
         _regular_file.reject_alias(part, (e.name for e in tree if e.name is not None))
         if part not in tree:
+            if expected is not None:
+                raise InvalidRepositoryStateError(f"Missing parent of selected file {path!r}.")
             if allow_missing_parent:
                 return None
             raise FileNotFoundError(f"directory {part!r} absent from selected workspace")
@@ -45,6 +71,8 @@ def _tree_file(
         tree = require_tree(repo, entry.id, context=path)
     _regular_file.reject_alias(leaf, (e.name for e in tree if e.name is not None))
     if leaf not in tree:
+        if expected is not None:
+            raise InvalidRepositoryStateError(f"Missing selected file {path!r}.")
         return None
     entry = tree[leaf]
     if entry.filemode == pygit2.GIT_FILEMODE_TREE:
@@ -53,10 +81,21 @@ def _tree_file(
         writable or entry.filemode != pygit2.GIT_FILEMODE_BLOB_EXECUTABLE
     ):
         raise ValueError(f"unsupported workspace mode for {path!r}, expected a regular non-executable target")
-    blob = require_blob(repo, entry.id, context=path)
-    if blob.size > maximum:
+    try:
+        kind, size = repo.odb.read_header(entry.id)
+    except (ValueError, KeyError, pygit2.GitError) as exc:
+        raise InvalidRepositoryStateError(f"Missing selected object for {path!r}.") from exc
+    if kind != pygit2.GIT_OBJECT_BLOB:
+        raise InvalidRepositoryStateError(f"Selected file {path!r} does not name a blob.")
+    if size > maximum:
         raise ValueError(f"file exceeds {maximum} bytes")
-    return bytes(blob.data)
+    blob = require_blob(repo, entry.id, context=path)
+    if blob.size != size:
+        raise InvalidRepositoryStateError(f"Selected file {path!r} changed during read.")
+    data = bytes(blob.data)
+    if payload is not None and expected != (entry.filemode, _regular_file.digest(data)):
+        raise InvalidRepositoryStateError(f"Selected file {path!r} disagrees with its manifest.")
+    return data
 
 
 @dataclass(frozen=True)
@@ -128,23 +167,27 @@ def read_workspace_file(
     if type(maximum) is not int or not 0 <= maximum <= _MAXIMUM:
         raise ValueError("invalid workspace file byte limit")
     with owner._lock, owner._patch_manager.guard(), owner._world_storage()._publication_ownership.hold():
-        current = owner.read_selected_binding_revision_with_head("workspace")
-        if current is None or (current.binding, current.store_id, current.resource_id, current.head) != basis:
+        authority = selected_workspace_authority(owner)
+        if authority is None:
+            raise InvalidRepositoryStateError("No selected workspace revision.")
+        _, _, current, substrate = authority
+        if (current.binding, current.store_id, current.resource_id, current.head) != basis:
             raise ValueError("workspace file requires the current selected workspace binding state")
-        source = selected_workspace_tree(owner)
+        tree_oid, manifest = workspace_tree_metadata(
+            substrate, store_id=current.store_id, resource_id=current.resource_id, head=current.head
+        )
         scalar = owner.store
-        if source is None:
-            # Only the initial or explicitly digest-only binding can reach this fallback.
+        if tree_oid is None:
+            # Only an explicitly verified digest-only binding can reach this fallback.
             oid = scalar._get_workspace_tree_oid(scalar.GROUND_REF)
             if oid is None:
                 raise InvalidRepositoryStateError("selected workspace has no readable scalar tree")
-            repo, tree_oid = scalar._repo, str(oid)
+            selected = _tree_file(scalar._repo, str(oid), path, maximum, writable=writable)
         else:
-            repo, tree_oid = source.repo, source.tree_oid
-        selected = _tree_file(repo, tree_oid, path, maximum, writable=writable)
+            selected = _tree_file(substrate.repo, tree_oid, path, maximum, writable=writable, payload=manifest)
         physical = None
         if local:
-            _, baseline = read_checkpoint(scalar._repo)
+            _, baseline = read_checkpoint_identity(scalar._repo)
             identity = baseline["identity"]
             assert isinstance(identity, dict)
             if identity["binding"] != current.binding or identity["resource_id"] != current.resource_id:

@@ -86,6 +86,11 @@ def _match(owner: VcsCore, entry: ScopeRegistryEntry, key: str) -> InterruptedSe
         )
     execution = runtime.commits[-1]
     request = execution.metadata.get("seal_request")
+    if isinstance(request, dict) and "checkout" in request:
+        from vcs_core._workspace_checkout import CheckoutRequirement
+
+        request = dict(request)
+        CheckoutRequirement.parse(request.pop("checkout"))
     if snapshot is None and (not isinstance(request, dict) or request.get("owner") != key):
         return None
     _require(
@@ -235,3 +240,41 @@ def resolve_interrupted_seal(owner: VcsCore, *, key: str, cancel: bool = False) 
                 _require(completed == [entry.name], "exact child archive failed")
             return resolve_interrupted_seal(owner, key=key)
         return seal
+
+
+def fork_checkpoint(owner: VcsCore, *, key: str) -> str:
+    """Bind a pre-execution request to its session and the versioned scope registry.
+
+    Every successful fork publishes a new registry revision. Discard or archive
+    also advances it. Unchanged live scope names alone are insufficient proof.
+    """
+    with owner._lock:
+        _require(bool(key) and owner._ground is not None, "an active session and an owner are required")
+        revision = owner.store.require_scope_registry_projection().head_oid
+        return f"{owner._session_id}:{revision}:{key}"
+
+
+def verify_unstarted_fork(owner: VcsCore, *, key: str, checkpoint: str) -> bool:
+    """Prove the owning session ended before creating any child. Require exclusive activation."""
+    from vcs_core._projection_store import scope_registry_is_fresh
+
+    with owner._lock:
+        _require(owner._ground is not None and bool(key), "an active session and an owner are required")
+        session, _, suffix = checkpoint.partition(":")
+        registry = owner.store.require_scope_registry_projection()
+        if suffix != f"{registry.head_oid}:{key}":
+            return False
+        _require(bool(session) and session != owner._session_id, "the staging session has not ended")
+        _require(
+            owner._lifecycle_run is None
+            and not owner._orphaned_operations
+            and not owner._orphaned_refs
+            and not owner._sibling_group_blockers
+            and not owner._scope_registry_mismatches
+            and not owner.store.list_open_operations()
+            and scope_registry_is_fresh(owner.store._repo, registry)
+            and not owner.store.scope_registry_projection_mismatches()
+            and not probe_workspace_authority_pending(owner._repo_path),
+            "unresolved operation or scope prevents cancellation before execution",
+        )
+        return True

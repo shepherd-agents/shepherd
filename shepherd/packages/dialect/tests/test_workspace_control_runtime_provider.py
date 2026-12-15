@@ -197,7 +197,9 @@ def test_claude_workspace_runtime_provider_records_events_and_scrubs_inputs(
 
     class _FakeExecution:
         working_path = tmp_path
-        identity = SimpleNamespace(scope_instance_id="fake-scope", scope_name="fake")
+        identity = SimpleNamespace(
+            scope_instance_id="fake-scope", scope_name="fake", scope_ref="fake-ref", world_id="fake-world"
+        )
 
         def launch_confined(self, command: list[str], confinement: object) -> object:
             del command, confinement
@@ -305,7 +307,9 @@ def test_claude_workspace_runtime_provider_fails_closed_when_private_cleanup_lea
 
     class _FakeExecution:
         working_path = tmp_path
-        identity = SimpleNamespace(scope_instance_id="fake-scope", scope_name="fake")
+        identity = SimpleNamespace(
+            scope_instance_id="fake-scope", scope_name="fake", scope_ref="fake-ref", world_id="fake-world"
+        )
 
         def launch_confined(self, command: list[str], confinement: object) -> object:
             del command, confinement
@@ -1011,3 +1015,104 @@ def _assert_private_provider_paths_not_retained(run: object) -> None:
         if path == prefix or path.startswith(f"{prefix}/")
     ]
     assert retained_private_paths == []
+
+
+def test_agent_dispatch_fails_before_launch_or_run_creation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    workspace = _make_refusal_workspace(tmp_path, monkeypatch)
+    monkeypatch.setattr("shepherd_dialect.workspace_control.workspace.native_jail_available", lambda: True)
+    try:
+        task = workspace.tasks.register(_claude_task())
+        repo = _seed_selected_workspace(workspace)
+        with pytest.raises(RunStartError, match="explicit supported runtime"):
+            task.run(repo=repo)
+        with pytest.raises(RunStartError, match="exact text writer contract"):
+            task.run(repo=repo, runtime={"provider": "static"})
+        for bad in ({"output_path": 1}, {"extra": "no such parameter"}, {"candidate": {"wide": [0] * 129}}):
+            with pytest.raises(RunStartError, match="cannot bind agent"):
+                task.run(repo=repo, args=bad, runtime={"provider": "claude"})
+        unbound = workspace.tasks.register(
+            AgentSpec(name="unbound", instructions="Summarize.", parameters={"value": str})
+        )
+        with pytest.raises(RunStartError, match="GitRepo"):
+            unbound.run(repo=repo, value="abc", runtime={"provider": "claude"})
+        multi = workspace.tasks.register(
+            AgentSpec(name="multi", instructions="Compare.", parameters={"one": GitRepo, "two": GitRepo})
+        )
+        with pytest.raises(RunStartError, match="exactly one GitRepo"):
+            multi.run(repo=repo, runtime={"provider": "claude"})
+        assert workspace.runs.show("@latest") is None
+    finally:
+        workspace.close()
+
+
+def test_readonly_prompt_preserves_the_effective_grant() -> None:
+    prompt = runtime_provider_module._claude_runtime_prompt(
+        task_identity=_test_task_identity(),
+        contract=_claude_task().contract,
+        authority="readonly",
+        kwargs={},
+        input_artifacts=(),
+    )
+    assert "Effective repository authority: readonly" in prompt
+    assert "Do not create or change files" in prompt
+    assert "write a valid JSON" not in prompt
+
+
+def test_static_refusal_before_confinement_is_advisory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from shepherd_dialect.workspace_control.text_edits import TextEdit
+
+    def refuse_input(_edit: TextEdit) -> str:
+        raise ValueError("candidate not available")
+
+    workspace = _make_refusal_workspace(tmp_path, monkeypatch)
+    monkeypatch.setattr("shepherd_dialect.workspace_control.workspace.native_jail_available", lambda: True)
+    monkeypatch.setattr(TextEdit, "input_text", refuse_input)
+    try:
+        task = workspace.tasks.register(_writer())
+        repo = _seed_selected_workspace(workspace)
+        with pytest.raises((WorkspaceControlError, ProviderInvocationError), match="candidate not available"):
+            task.run(repo=repo, placement="jail", runtime={"provider": "static"}, output_path="a.txt", output_text="A")
+        record = workspace.runs.show("@latest")
+        assert record is not None
+        assert record.enforcement == "advisory"
+        assert record.execution_evidence.enforcement_basis == "prelaunch_advisory"
+        assert record.task_executions[0].metadata["launch_confined_attempted"] is False
+    finally:
+        workspace.close()
+
+
+@pytest.mark.parametrize("local", [False, True])
+@pytest.mark.parametrize("changed", [False, True])
+def test_reopened_proposal_trace_has_bounded_content_identity(tmp_path: Path, local: bool, changed: bool) -> None:
+    import hashlib
+
+    import shepherd as sp
+
+    from shepherd_dialect.host_bootstrap import initialize_workspace
+
+    path = "report.txt"
+    physical = tmp_path / path
+    physical.write_text("original text")
+    initialize_workspace(tmp_path, adopt="worktree")
+    content = "the new content" if changed else "original text"
+    if local:
+        physical.write_text(content)
+    with sp.open(tmp_path) as ws:
+        repo = ws.git_repo()
+        if local:
+            run = ws.propose_local(repo=repo, path=path)
+        else:
+            run = ws.propose(repo=repo, path=path, text=content)
+        ref = run.run_ref
+    with sp.open(tmp_path) as ws:
+        trace = ws.runs.trace(ref)
+        assert trace is not None
+        proposal = trace.events[0]["proposal"]
+        assert proposal["output_path"] == path
+        metadata = proposal["content"]
+        assert metadata["changed"] is changed
+        assert metadata["basis"]["head"] == repo.basis.head
+        assert metadata["origin"] == ("checkout" if local else "caller")
+        assert metadata["byte_length"] == len(content.encode())
+        assert metadata["content_digest"] == "sha256:" + hashlib.sha256(content.encode()).hexdigest()
+        assert content not in json.dumps(trace.payload)

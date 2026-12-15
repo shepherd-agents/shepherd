@@ -7,7 +7,7 @@ import shutil
 import stat
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -18,9 +18,10 @@ from vcs_core._pygit2_helpers import require_blob, require_commit, require_tree,
 from vcs_core._workspace_paths import normalize_workspace_relative_path
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
     from vcs_core._substrate_store import SubstrateStore
+    from vcs_core._world_types import WorldCommit
     from vcs_core.store import Store
 
 
@@ -45,22 +46,13 @@ class SelectedWorkspaceTree:
     resource_id: str
     head: str
     tree_oid: str
+    read_world: Callable[[str], WorldCommit] | None = field(default=None, repr=False, compare=False)
 
 
-def resolve_selected_workspace_tree(
-    substrate: SubstrateStore,
-    *,
-    world_oid: str,
-    binding: str,
-    store_id: str,
-    resource_id: str,
-    head: str,
-) -> SelectedWorkspaceTree | None:
-    """Validate selected input; only an explicit digest-only revision has no tree.
-
-    Tree correspondence is checked on every reconstruction, even when a rendered
-    cache already exists. The cache never supplies authority for missing objects.
-    """
+def workspace_tree_metadata(
+    substrate: SubstrateStore, *, store_id: str, resource_id: str, head: str
+) -> tuple[str | None, dict[str, object]]:
+    """Validate identity, commit, manifest digest and byte authority before any file read."""
     try:
         if (
             substrate.identity.store_id != store_id
@@ -81,13 +73,36 @@ def resolve_selected_workspace_tree(
                 raise InvalidRepositoryStateError(
                     "Selected digest-only workspace revision has contradictory byte authority."
                 )
-            return None
+            return None, payload
         if metadata.byte_authority != "tree-backed" or metadata.git_tree_oid is None:
             raise InvalidRepositoryStateError("Selected workspace revision does not carry a supported workspace tree.")
         entry = commit.tree["workspace"]
         if entry.filemode != pygit2.GIT_FILEMODE_TREE or str(entry.id) != metadata.git_tree_oid:
             raise InvalidRepositoryStateError("Selected workspace tree disagrees with its revision metadata.")
-        substrate._validate_tree_backed_correspondence(tree_oid=metadata.git_tree_oid, payload=payload)
+        return metadata.git_tree_oid, payload
+    except (KeyError, ValueError, TypeError, pygit2.GitError) as exc:
+        raise InvalidRepositoryStateError(f"Cannot resolve selected workspace revision {head!r}: {exc}") from exc
+
+
+def resolve_selected_workspace_tree(
+    substrate: SubstrateStore,
+    *,
+    world_oid: str,
+    binding: str,
+    store_id: str,
+    resource_id: str,
+    head: str,
+) -> SelectedWorkspaceTree | None:
+    """Validate selected input; only an explicit digest-only revision has no tree.
+
+    Tree correspondence is checked on every reconstruction, even when a rendered
+    cache already exists. The cache never supplies authority for missing objects.
+    """
+    try:
+        tree_oid, payload = workspace_tree_metadata(substrate, store_id=store_id, resource_id=resource_id, head=head)
+        if tree_oid is None:
+            return None
+        substrate._validate_tree_backed_correspondence(tree_oid=tree_oid, payload=payload)
         # Correspondence validates the manifest's shape and exact path set.
         # Validate those same paths before any rendered cache can be used.
         manifest = payload["state_manifest"]
@@ -107,7 +122,7 @@ def resolve_selected_workspace_tree(
             store_id=store_id,
             resource_id=resource_id,
             head=head,
-            tree_oid=metadata.git_tree_oid,
+            tree_oid=tree_oid,
         )
     except (KeyError, ValueError, TypeError, pygit2.GitError) as exc:
         raise InvalidRepositoryStateError(

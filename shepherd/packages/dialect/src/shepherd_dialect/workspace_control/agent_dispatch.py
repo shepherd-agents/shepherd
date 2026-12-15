@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
+from shepherd_dialect.workspace_control._prepared_json import MAX_BYTES, MAX_COLLECTION
 from shepherd_dialect.workspace_control.agent_spec import writer_spec
 from shepherd_dialect.workspace_control.errors import RunStartError, WorkspaceControlError
 from shepherd_dialect.workspace_control.input_refs import RunArtifactInputRef, iter_run_artifact_input_refs
@@ -16,6 +17,7 @@ from shepherd_dialect.workspace_control.runtime_provider import (
     WorkspaceRuntimeInputArtifact,
 )
 from shepherd_dialect.workspace_control.task_sources import _single_gitrepo_grant_param_contract
+from shepherd_dialect.workspace_control.task_values import MAX_VALUE_DEPTH
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -29,18 +31,21 @@ if TYPE_CHECKING:
     from shepherd_dialect.workspace_control.workspace import ShepherdWorkspace
 
 
-def _references(value: object, depth: int = 0) -> object:
+def _references(value: object, budget: list[int], depth: int = 0) -> object:
     """Project only the explicit citation type. The bounded value codec checks ordinary data."""
-    if depth > 32:
-        raise ValueError("agent input exceeds the nesting limit")
+    budget[0] -= 1
+    if depth > MAX_VALUE_DEPTH or budget[0] < 0:
+        raise ValueError("agent input exceeds structural limits")
+    if (type(value) is dict or type(value) is list or type(value) is tuple) and len(value) > MAX_COLLECTION:
+        raise ValueError("agent input exceeds the collection limit")
     if type(value) is RunArtifactInputRef:
         return value.to_json()
     if type(value) is dict:
-        return {key: _references(item, depth + 1) for key, item in value.items()}
+        return {key: _references(item, budget, depth + 1) for key, item in value.items()}
     if type(value) is list:
-        return [_references(item, depth + 1) for item in value]
+        return [_references(item, budget, depth + 1) for item in value]
     if type(value) is tuple:
-        return tuple(_references(item, depth + 1) for item in value)
+        return tuple(_references(item, budget, depth + 1) for item in value)
     return value
 
 
@@ -89,8 +94,9 @@ def bind_agent(
             # Bind the scalar shape with a placeholder. The content itself has a
             # separate byte limit and its descriptor replaces both fields below.
             values.update(output_text="", output_path=editor.path)
+        budget = [MAX_BYTES]
         bound = task.contract.bind_call(
-            (), {name: _references(value) for name, value in values.items()}, handle_slots={handle: object()}
+            (), {name: _references(value, budget) for name, value in values.items()}, handle_slots={handle: object()}
         )
         result = dict(bound.arguments)
         del result[handle]

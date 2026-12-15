@@ -68,6 +68,7 @@ from vcs_core._vcscore_seal import (
     _validate_retained_workspace_handle,
 )
 from vcs_core._workspace_authority_pins import own_tree, resolve_workspace_head, workspace_writer
+from vcs_core._workspace_checkout import checkout_transition
 from vcs_core._world_authority_finalizer import WorldAuthorityFinalizer
 from vcs_core._world_operation_builder import CandidateSelection, OperationFinalBuilder
 from vcs_core._world_refs import candidate_ref
@@ -188,6 +189,7 @@ def apply_retained_output(
 
         # The D7 authority lane: classify + decide over the candidate delta, fail closed on
         # denied/refused (no world, no receipt), pending-record the allowed decision.
+        checkout = checkout_transition(owner.store, retained, substrate.repo)
         application_authority = _prepare_and_decide_retained_selection_authority(
             owner,
             manager,
@@ -235,6 +237,7 @@ def apply_retained_output(
             merged_tree=merged_tree,
             current_head=current_head,
             cand_head=retained.head,
+            checkout=checkout,
         )
         result = _write_application_settlement(
             owner,
@@ -368,6 +371,7 @@ def _publish_application_world(
     merged_tree: pygit2.Oid | None,
     current_head: Any,
     cand_head: Any,
+    checkout: dict[str, object],
 ) -> tuple[str, str, str]:
     # child-produced selection (degenerate FF) names the retained output world as
     # a parent; a freshly-minted new-candidate (three-way) needs only the parent world.
@@ -386,6 +390,7 @@ def _publish_application_world(
             "semantic_op": _APPLICATION_SEMANTIC_OP,
             "handoff_ref": handoff.handoff_ref,
             "parent_basis_world_oid": handoff.parent_basis_world_oid,
+            **checkout,
         }
         if degenerate:
             published_head = cand_head

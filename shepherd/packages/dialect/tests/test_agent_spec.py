@@ -81,6 +81,57 @@ for fn in [body, task_body]:
     subprocess.run([sys.executable, "-I", str(script)], cwd=tmp_path, check=True)
 
 
+@pytest.mark.parametrize("postponed", [True, False])
+def test_nested_annotations_cannot_shadow_imported_repository_grants(tmp_path, postponed):
+    source = """
+import shepherd as sp
+from shepherd import GitRepo, agent
+from types import SimpleNamespace
+
+readonly = sp.May[GitRepo, sp.ReadOnly]
+
+def local_type():
+    GitRepo = readonly
+    @sp.agent
+    def inspect_docs(repo: GitRepo) -> None:
+        'Inspect only.'
+
+def outer_alias(sp):
+    def nested():
+        @agent
+        def inspect_docs(repo: sp.GitRepo) -> None:
+            'Inspect only.'
+    nested()
+
+def class_alias():
+    class Tasks:
+        sp = SimpleNamespace(GitRepo=readonly)
+        @agent
+        def inspect_docs(repo: sp.GitRepo) -> None:
+            'Inspect only.'
+
+for case in (local_type, lambda: outer_alias(SimpleNamespace(GitRepo=readonly)), class_alias):
+    try:
+        case()
+    except ValueError as exc:
+        assert 'shadowed agent annotation' in str(exc) and 'sp.AgentSpec' in str(exc)
+    else:
+        raise AssertionError('a read-only annotation was interpreted as read-write')
+
+def valid():
+    class Tasks:
+        @agent
+        def inspect_docs(repo: sp.May[GitRepo, sp.ReadOnly]) -> None:
+            'Inspect only.'
+    return Tasks.inspect_docs
+
+assert valid() == sp.AgentSpec(name='inspect_docs', instructions='Inspect only.', parameters={'repo': readonly})
+"""
+    script = tmp_path / "nested.py"
+    script.write_text(("from __future__ import annotations\n" if postponed else "") + source)
+    subprocess.run([sys.executable, "-I", str(script)], cwd=tmp_path, check=True)
+
+
 def test_grants_are_checked_by_exact_value():
     assert grant_profile(replace(sp.ReadOnly)) == "readonly"
     assert grant_profile(replace(sp.ReadWrite)) == "readwrite"

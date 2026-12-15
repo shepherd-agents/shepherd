@@ -224,7 +224,7 @@ class PreparedBindingsCapability:
             if recorded is not None and configured_bootstrap(self._owner) != recorded:
                 raise PermissionError("recorded bootstrap configuration changed or is unavailable")
 
-    def _admit(self, reference: str | None = None) -> int:
+    def _admit(self, reference: str | None = None) -> tuple[str, ...]:
         owner = self._owner
         self._check_context()
         if reference is not None:
@@ -245,6 +245,7 @@ class PreparedBindingsCapability:
         # Validate every exact owned journal before excluding its readiness item.
         # Unrelated/corrupt operations remain ordinary blockers.
         items = []
+        open_operations = []
         for owned in allowed:
             history = self._history(owned)
             self._commands_for(history)
@@ -258,6 +259,7 @@ class PreparedBindingsCapability:
                     owned, terminal_family=terminal.family
                 )
             if operation_journal_ref("open", owned) in manager.world_store.repo.references:
+                open_operations.append(owned)
                 items.append(
                     "operation_journal:"
                     + operation_journal_ref("open", owned).split("/")[-2]
@@ -269,7 +271,7 @@ class PreparedBindingsCapability:
             scope_selector=scope.ref,
             runtime_admission_context=RuntimeAdmissionContext(allowed_blocker_item_ids=tuple(items)),
         )
-        return len(items)
+        return tuple(open_operations)
 
     def _driver(self, binding: str) -> tuple[ResolvedDriverBinding, str]:
         commands = dict(self._policy.commands)
@@ -344,8 +346,12 @@ class PreparedBindingsCapability:
                 ):
                     raise ValueError("publication operation ID reused for changed input")
                 return self.inspect(reference)
-            if self._admit() >= 8:
-                raise RuntimeError("publication owner is busy")
+            pending = self._admit()
+            if len(pending) >= 8:
+                raise RuntimeError(
+                    "publication owner is busy. Inspect and finish an existing operation "
+                    f"({', '.join(sorted(pending))}) before retrying"
+                )
             if owner.world_oid() != expected_world_oid:
                 raise ValueError("stale publication input world")
             bootstrap = None if without_preparation else configured_bootstrap(owner)

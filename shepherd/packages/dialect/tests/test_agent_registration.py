@@ -134,8 +134,13 @@ def test_exact_reuse_across_authoring_forms_and_immutable_updates(project):
         assert second.task_ref == "review@v2"
         assert first.definition.status == "superseded"
         assert ws.tasks.get("review") == second.definition
-        with pytest.raises(TaskRegistrationError):
+        owner = ws.tasks._registration_preparation
+        operations = owner.publication.retained_operations()
+        assert len(operations) == 2
+        with pytest.raises(TaskRegistrationError, match=r"exact active base version.*review@v2") as refusal:
             ws.tasks.update("review", review, base_version="v1")
+        assert not isinstance(refusal.value, TaskRegistrationOutcomeError)
+        assert owner.publication.retained_operations() == operations
         assert ws.tasks.get("review") == second.definition
         assert not (project / ".vcscore/prepared-runtime").exists()
         assert not (project / ".vcscore/prepared-registration.json").exists()
@@ -190,6 +195,58 @@ def test_mixed_registration_exact_source_reuse_and_target_preservation(
         assert ws.tasks.register_file(source, entrypoint="task").task_ref == "tasks.task@v2"
         assert len(synthetic_worker) == 2
         assert ws.mg.world_oid() == world
+
+
+def test_busy_registration_identifies_existing_cleanup_without_admitting_another(
+    project, synthetic_worker, monkeypatch
+):
+    def stop(*_args):
+        raise OSError("interrupted after staging")
+
+    with sp.open(project, backend="copy") as ws:
+        with monkeypatch.context() as fault:
+            fault.setattr(RegistrationPreparationOwner, "_capability", stop)
+            with pytest.raises(TaskRegistrationOutcomeError, match="cleanup pending") as failure:
+                ws.tasks.register_source(**_WORKER)
+        ref = failure.value.operation_ref
+        owner = ws.tasks._registration_preparation
+        operations = owner.publication.retained_operations()
+        assert [op.operation_ref for op in operations] == [ref]
+        with pytest.raises(TaskRegistrationError, match="cleanup") as blocked:
+            ws.tasks.register(_spec())
+        assert not isinstance(blocked.value, TaskRegistrationOutcomeError)
+        assert f"ws.tasks.resume_registration({ref!r})" in str(blocked.value)
+        assert owner.publication.retained_operations() == operations
+        assert not ws.tasks.resume_registration(ref).to_json()["cleanup_pending"]
+        assert ws.tasks.register(_spec()).task_ref == "review@v1"
+
+
+@pytest.mark.parametrize("inspectable", [True, False])
+def test_lost_submit_reply_retains_exact_identity_even_when_journal_scan_fails(project, monkeypatch, inspectable):
+    def unavailable(*_args, **_kwargs):
+        raise OSError("journal unavailable")
+
+    with sp.open(project, backend="copy") as ws:
+        owner = ws.tasks._prepared_owner(require_runtime=False, new_declaration=True)
+        begin = owner.publication.begin
+
+        def lost_reply(*args, **kwargs):
+            begin(*args, **kwargs)
+            if not inspectable:
+                fault.setattr(owner.publication, "retained_operations", unavailable)
+                fault.setattr(owner, "inspect", unavailable)
+            raise ValueError("lost admission reply")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(owner.publication, "begin", lost_reply)
+            outcome = "pending" if inspectable else "unobserved"
+            with pytest.raises(TaskRegistrationOutcomeError, match=f"{outcome}.*inspect or resume") as failure:
+                ws.tasks.register(_spec())
+        ref = failure.value.operation_ref
+        assert str(failure.value.__cause__) == "lost admission reply"
+        assert [op.operation_ref for op in owner.publication.retained_operations()] == [ref]
+        assert ws.tasks.resume_registration(ref).to_json()["outcome"] == "published"
+        assert ws.tasks.get("review").version == "v1"
 
 
 @pytest.mark.parametrize("interrupt", ["admission", "staged", "reply"])

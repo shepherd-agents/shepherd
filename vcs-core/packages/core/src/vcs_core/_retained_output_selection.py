@@ -59,6 +59,7 @@ from vcs_core._vcscore_seal import (
     _scope_selector,
     _validate_retained_workspace_handle,
 )
+from vcs_core._workspace_checkout import checkout_transition
 from vcs_core._world_authority_finalizer import WorldAuthorityFinalizer
 from vcs_core._world_operation_builder import CandidateSelection, OperationFinalBuilder
 from vcs_core._world_types import WORLD_TRANSITION_SCHEMA, WorldSnapshot
@@ -223,6 +224,7 @@ def _select_retained_candidate_set(
                 f"{handoff.scope_name!r}: parent binding {handoff.binding!r} advanced since child fork basis"
             )
 
+        checkout = checkout_transition(owner.store, retained, manager.store(retained.head.store_id).repo)
         selection_authority = _prepare_and_decide_retained_selection_authority(
             owner,
             manager,
@@ -268,6 +270,7 @@ def _select_retained_candidate_set(
                 "semantic_op": "retained-output-selection",
                 "handoff_ref": handoff.handoff_ref,
                 "parent_basis_world_oid": handoff.parent_basis_world_oid,
+                **checkout,
             }
             if archived_retained:
                 transition["archived_handoff_refs"] = [item.loaded.handoff.handoff_ref for item in archived_retained]

@@ -218,8 +218,10 @@ def register_captured_source(
     reference = owner.operation_reference(request)
     version = None
     receipt = None
+    submitted = False
     try:
         owner.submit(request)
+        submitted = True
         owner.prepare_candidate(reference)
         version = owner.read_candidate_version(reference)
         receipt = owner.publish_candidate(reference)
@@ -230,6 +232,10 @@ def register_captured_source(
     except TaskRegistrationOutcomeError:
         raise
     except Exception as exc:
+        # submit() also reads back the new journal. A lost reply can therefore
+        # look just like a failed preflight until we check the durable identity.
+        if not submitted and _admission_absent(owner, reference):
+            raise TaskRegistrationError(str(exc)) from exc
         # Reading the exact journal is side-effect free. Never resume or infer publication
         # from a candidate, the selected version, or an earlier intermediate receipt.
         try:
@@ -242,8 +248,18 @@ def register_captured_source(
             reference, receipt=receipt, candidate=version, worker_refusal=isinstance(exc, PreparationAttemptError)
         ) from exc
     except BaseException as exc:
-        exc.add_note(f"Registration operation {reference}; inspect/resume this identity before resubmitting")
+        if submitted or not _admission_absent(owner, reference):
+            exc.add_note(f"Registration operation {reference}; inspect/resume this identity before resubmitting")
         raise
+
+
+def _admission_absent(owner: RegistrationPreparationOwner, reference: str) -> bool:
+    """Only a complete scan of open and terminal operations can prove non-admission."""
+    try:
+        operations = owner.publication.retained_operations()
+    except Exception:  # noqa: BLE001 - journal unavailability leaves the outcome uncertain
+        return False
+    return all(operation.operation_ref != reference for operation in operations)
 
 
 def _dotted_name(value: object, label: str) -> None:

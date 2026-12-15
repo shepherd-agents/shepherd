@@ -72,7 +72,14 @@ def propose(ws: sp.ShepherdWorkspace, label: str, *, prepared: bool) -> sp.RunOu
         run = ws.propose(repo=repo, path=f"src/data/{name}.txt", text=text)
         assert run.record.enforcement == "advisory"
         assert not Path(".vcscore/prepared-runtime").exists()
-    assert ws.runs.trace(run.run_ref) is not None
+    trace = ws.runs.trace(run.run_ref)
+    assert trace is not None
+    if not prepared:
+        descriptor = trace.events[0]["proposal"]
+        assert descriptor["output_path"] == path
+        assert descriptor["content"]["basis"]["head"] == repo.basis.head
+        assert descriptor["content"]["byte_length"] == len(expected.encode())
+        assert descriptor["content"]["changed"]
     assert run.changeset().changed_paths == (path,)
     out = run.output()
     assert out.read_text(path) == expected

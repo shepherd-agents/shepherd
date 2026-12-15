@@ -366,9 +366,13 @@ def run_repair(json_output: bool, seal: str | None, cancel: bool) -> None:
                     child = result["seal"]["scope_ref"]
                     click.echo(f"Run {seal} ({result['status']})")
                     discarded = result["seal"]["discarded"]
-                    click.echo(f"{'Discarded' if discarded else 'Unsealed'} child {child}.")
-                    if result["status"] == "running":
+                    if child is None:
+                        click.echo("Execution stopped before creating a child.")
+                        action = "cancel this staged proposal"
+                    else:
+                        click.echo(f"{'Discarded' if discarded else 'Unsealed'} child {child}.")
                         action = "finish cancelling this run" if discarded else "discard this child"
+                    if result["status"] == "running":
                         click.echo(f"To {action}, run 'shepherd run repair --seal {seal} --cancel'.")
                 return
             if cancel:
@@ -425,7 +429,9 @@ def task_register(source: str, task_id: str | None, may_default: str | None, met
     workspace = _open_workspace(activate=True)
     metadata = _json_object(metadata_json, label="--metadata")
     try:
-        task_handle = workspace.tasks.register(source, task_id=task_id, may_default=may_default, metadata=metadata)
+        task_handle = _query(
+            lambda: workspace.tasks.register(source, task_id=task_id, may_default=may_default, metadata=metadata)
+        )
         _emit_json(task_handle.definition)
     finally:
         _close_workspace(workspace)

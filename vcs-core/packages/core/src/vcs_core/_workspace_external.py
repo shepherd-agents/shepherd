@@ -88,7 +88,7 @@ def is_control_path(path: str | Path) -> bool:
 
 def _mode_for_physical_file(path: Path) -> int:
     file_stat = path.stat()
-    if not stat.S_ISREG(file_stat.st_mode):
+    if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_nlink != 1:
         raise ValueError(f"Cannot adopt unsupported filesystem entry: {path}")
     return posix_to_git_mode(file_stat.st_mode)
 
@@ -136,7 +136,7 @@ class ExternalWorkspace:
             return ExactPhysicalState(path=normalized, kind="symlink")
         if stat.S_ISDIR(file_stat.st_mode):
             return ExactPhysicalState(path=normalized, kind="directory")
-        if not stat.S_ISREG(file_stat.st_mode):
+        if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_nlink != 1:
             return ExactPhysicalState(path=normalized, kind="unsupported")
         try:
             return ExactPhysicalState(

@@ -301,14 +301,19 @@ class RegistrationPreparationOwner:
 
     def _available(self, *, exclude: str | None = None, operations: Any = None, admission_only: bool = False) -> None:
         if not admission_only and self._running and exclude not in self._running:
-            raise RegistrationBusyError("registration owner already has a running preparation")
+            raise RegistrationBusyError(
+                f"registration owner already has a running preparation. Wait for {next(iter(self._running))} to finish"
+            )
         for observed in self.publication.retained_operations() if operations is None else operations:
             if observed.operation_ref == exclude:
                 continue
             if admission_only and observed.operation_ref in self._running and observed.outcome == "pending":
                 continue
             if self.inspect(observed.operation_ref).to_json()["cleanup_pending"]:
-                raise RegistrationBusyError("registration owner retains unresolved preparation cleanup")
+                raise RegistrationBusyError(
+                    "registration owner retains unresolved preparation cleanup. "
+                    f"Resume the existing operation with ws.tasks.resume_registration({observed.operation_ref!r})"
+                )
 
     @staticmethod
     def _ledger(snapshot: BindingSnapshot) -> tuple[dict[str, Any], str | None]:
@@ -397,10 +402,15 @@ class RegistrationPreparationOwner:
             raise ValueError(
                 "task creation requires an absent task identity, use update with the exact active base version"
             )
-        if base is not None and not any(
-            v["status"] == "active" and v["lock"]["node"]["version"] == base for v in versions
-        ):
-            raise ValueError("task update requires the exact active base version")
+        if base is not None:
+            active = next((v["lock"]["node"]["version"] for v in versions if v["status"] == "active"), None)
+            if base != active:
+                remedy = (
+                    f"Review {data['task_id']}@{active} before updating"
+                    if active is not None
+                    else f"No active version of {data['task_id']!r} exists"
+                )
+                raise ValueError(f"task update requires the exact active base version, received {base!r}. {remedy}")
         for dependency in data["declared_dependencies"].values():
             candidates = tasks.get(dependency["task_id"], [])
             selector = dependency["selector"]

@@ -194,7 +194,7 @@ def test_callable_registration_refuses_before_prepared_or_selected_state(
     monkeypatch.setattr(workspace.tasks, "_prepared_owner", unexpected_owner)
     with pytest.raises(
         TaskRegistrationError,
-        match=r"callable registration is unsupported; pass a canonical 'module:qualname' import path",
+        match=r"callable registration is unsupported; choose @sp\.agent .*'module:qualname' import path or register_file",
     ):
         if method == "register":
             workspace.tasks.register(source)  # type: ignore[arg-type]

@@ -75,6 +75,10 @@ class TextEdit:
     _run_ref: str | None = field(default=None, init=False)
 
     @property
+    def checkout(self) -> WorkspaceFileInput | None:
+        return self._source if self._source.local is not None else None
+
+    @property
     def path(self) -> str:
         return self._source.path
 

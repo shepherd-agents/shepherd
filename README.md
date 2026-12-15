@@ -93,6 +93,8 @@ These commands operate locally. If you edit an adopted file such as `demo.py`,
 inspect the physical edit before introducing it to the selected workspace.
 
 ```python
+import shepherd as sp
+
 with sp.open(".") as ws:
     local = ws.propose_local(repo=ws.git_repo(), path="demo.py")
     print(local.run_ref, local.output().changed_paths)
@@ -115,7 +117,12 @@ describe its own proposal even after a merge. If you already use an editor or
 model client, pass it only the selected text you choose to share.
 
 ```python
-def propose_readme(edit):
+from collections.abc import Callable
+
+import shepherd as sp
+
+
+def propose_readme(edit: Callable[[str], str]) -> str:
     with sp.open(".") as ws:
         repo = ws.git_repo()
         original = ws.read_text(repo=repo, path="README.md")
@@ -198,14 +205,16 @@ Use `shepherd run list --json` for full run IDs. If execution completed but the 
 stopped before retaining the proposal, inspect the run with `shepherd run repair --seal RUN_ID`.
 This also works when the task wrote no files. Add `--json` for machine-readable output.
 If the command identifies the child you want to discard, repeat with `--cancel` to archive
-that child and cancel its run. This cannot settle a retained proposal or recover arbitrary
+that child and cancel its run. For an interrupted text proposal the command can also
+identify staged input before any child started. Inspect and cancel that proposal before
+starting another run. The command cannot settle a retained proposal or recover arbitrary
 process failures.
 
 ## Permissions: the signature is the permission surface
 
 For registered declarations, a parameter annotated with `GitRepo` requests read-write
 access. Use `May[GitRepo, ReadOnly]` to request read access. Annotate every parameter
-and the return value. In a prepared workspace, register a read-only task with
+and the return value. Register a read-only agent in any initialized workspace.
 
 ```python
 import shepherd as sp

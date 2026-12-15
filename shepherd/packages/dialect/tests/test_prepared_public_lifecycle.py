@@ -1082,7 +1082,9 @@ def test_linked_workspace_execution_refuses_before_transport(tmp_path, monkeypat
             pytest.fail("linked task reached execution")
 
         monkeypatch.setattr(facade, "enter_retained_admission", forbidden)
-        monkeypatch.setattr("shepherd_dialect.workspace_control.agent_dispatch.StaticWorkspaceRuntimeProvider", forbidden)
+        monkeypatch.setattr(
+            "shepherd_dialect.workspace_control.agent_dispatch.StaticWorkspaceRuntimeProvider", forbidden
+        )
         kwargs = (
             {} if provider == "python" else {"runtime": {"provider": provider}, "args": {"output_path": "note.txt"}}
         )
