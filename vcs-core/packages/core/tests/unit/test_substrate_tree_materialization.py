@@ -313,11 +313,11 @@ def test_missing_selected_objects_refuse_materialization_without_scalar_fallback
         path.unlink()
     # Reopen every ODB handle so cached objects cannot satisfy the refusal oracle.
     fresh = make_marker_filesystem_vcscore(root, activate=False)
-    diagnostic = (
-        "tree-backed substrate revision references unknown tree"
-        if missing == "workspace-tree"
-        else "Cannot reconstruct selected workspace"
-    )
+    diagnostic = {
+        "workspace-tree": "tree-backed substrate revision references unknown tree",
+        "metadata": f"Cannot resolve selected workspace revision {source.head!r}",
+        "blob": "Cannot reconstruct selected workspace",
+    }[missing]
     with pytest.raises(InvalidRepositoryStateError, match=diagnostic):
         fresh.push()
     assert (root / "shared.txt").read_bytes() == b"from-scalar\n"
