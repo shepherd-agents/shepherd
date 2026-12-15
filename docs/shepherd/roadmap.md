@@ -21,7 +21,7 @@
 | Route | Requirements |
 | --- | --- |
 | Local task | CPython 3.11–3.14 in a virtual environment. |
-| Prepared workspace | CPython 3.12 on ARM64 macOS with Seatbelt, or ARM64 Linux with Landlock ABI 7 or later, unprivileged with no active capabilities. |
+| Prepared workspace | CPython 3.12 on ARM64 macOS with Seatbelt, or ARM64 Linux with Landlock ABI 7 or later (upstream Linux 6.15+), unprivileged with no active capabilities. |
 | Optional live Claude demo | A fresh prepared project on ARM64 macOS, the Claude CLI and an authorized account. |
 
 The [quickstart](start/index.md) works without provider credentials. The

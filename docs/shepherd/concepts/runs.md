@@ -50,10 +50,13 @@ This is a local checkout operation and does not publish to a Git remote.
 
 ## After an interruption
 
-- **Unfinished seal.** Inspect `shepherd run repair --seal RUN_ID`. If it
-  identifies an unsealed child you intend to abandon, repeat with `--cancel`.
-  This archives the child and cancels its run. It cannot settle a retained
-  proposal.
+- **Unfinished seal.** If the task completed but the coordinator stopped before
+  retaining its proposal, inspect `shepherd run repair --seal RUN_ID`. This
+  includes tasks that wrote no files. Add `--json` for machine-readable output.
+  If Shepherd identifies the child you intend to abandon, repeat with
+  `--cancel`. This archives that child and cancels its run. If cancellation
+  was interrupted, repeat the same command to finish it. This cannot settle
+  a retained proposal or recover an arbitrary process failure.
 - **Interrupted checkout.** Preserve your files and the workspace store.
   `vcs-core recover-materialization --mode verify` checks the original
   target without writing checkout files. Use `--mode repair` to resume.

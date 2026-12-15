@@ -19,8 +19,10 @@ walks through the decisions in a temporary project.
   `shepherd doctor` to check runtime assembly and confined imports on this host.
 - Preview local checkout updates with `vcs-core push --dry-run`. The
   `shepherd-ai` distribution now includes the `vcs-core` command.
-- Inspect an interrupted seal with `shepherd run repair --seal RUN_ID`.
-  Add `--cancel` to abandon the identified unsealed child and resume work.
+- Inspect a completed task interrupted before its proposal was retained
+  with `shepherd run repair --seal RUN_ID`, even when the task wrote no files.
+  Use `--json` for scripts. Add `--cancel` to abandon the identified child
+  and resume work. You can safely repeat an interrupted cancellation.
 
 ### Changed
 

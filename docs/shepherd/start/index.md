@@ -33,8 +33,11 @@ credentials, initialized project or prepared runtime.
 ## Prepare a workspace
 
 Use CPython 3.12 on ARM64 macOS with Seatbelt or ARM64 Linux with Landlock
-ABI 7 or later. Run Linux tasks unprivileged with no active capabilities.
-Choose a fresh directory.
+ABI 7 or later (introduced in upstream Linux 6.15). Run Linux tasks
+unprivileged with no active capabilities. Choose a fresh directory.
+Shepherd adopts regular files, including executables. Keep symbolic links
+and Git submodules outside the files you adopt. Git-ignored untracked files
+are excluded.
 
 ```bash
 mkdir shepherd-demo && cd shepherd-demo
