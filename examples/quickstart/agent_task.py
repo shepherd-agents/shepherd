@@ -1,8 +1,15 @@
-"""Your first agent task: explicit source implemented by a Claude agent.
+"""Register a task and ask Claude to propose a program.
 
-Run from an initialized workspace (``shepherd init``; ``shepherd doctor claude`` checks readiness).
-The agent's work is kept as a retained output for review—nothing touches your files unless you select
-or apply it.
+This makes a live request. In a fresh project on macOS ARM64 with CPython 3.12
+and the signed-in Claude CLI, run
+
+    shepherd runtime install
+    shepherd init
+    shepherd doctor claude
+    python agent_task.py
+
+Review the retained proposal before selecting it. Selecting advances the managed
+workspace. Updating files in your checkout is a separate step.
 """
 
 from __future__ import annotations
@@ -70,10 +77,10 @@ def main() -> None:
         changed = ", ".join(output.changeset().changed_paths)
         print(f"retained: {run.run_ref} wrote {changed} (nothing applied to your files)")
         print()
-        print("run the agent's program straight from the retained output:")
-        print("  shepherd run changeset --latest --read donut.py | python3 -")
+        print("Review the proposed program before running any generated code.")
+        print(f"  shepherd run changeset {run.run_ref} --read donut.py")
         print()
-        print("keep it, or not:")
+        print("Choose one action after review.")
         print(f"  shepherd run select {run.run_ref}")
         print(f"  shepherd run discard {run.run_ref}")
 

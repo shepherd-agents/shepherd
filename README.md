@@ -31,12 +31,15 @@ proposed files and see which decision changed the workspace.
 
 **Early alpha, fresh projects only.** Start in a new directory. Keep earlier stores and ordinary
 files intact. An unsupported schema requires a fresh workspace. No migration is provided.
+Shepherd adopts regular files (including executables) in directories. Keep symbolic links and
+Git submodules outside the adopted files. Git-ignored untracked files are excluded.
 
 ## Installation
 
 Use a virtual environment and CPython 3.11–3.14 for local tasks. Prepared execution requires
-CPython 3.12 on ARM64 macOS with Seatbelt or ARM64 Linux with Landlock ABI 7+ running
-unprivileged with no active capabilities. Run the checks below before registering tasks.
+CPython 3.12 on ARM64 macOS with Seatbelt or ARM64 Linux with Landlock ABI 7+
+(introduced in upstream Linux 6.15). On Linux, run as a non-root user with no active
+capabilities. Run the checks below before registering tasks.
 
 ```bash
 python -m pip install shepherd-ai
@@ -106,10 +109,12 @@ This command updates local files only.
 
 ### Inspect an interrupted run
 
-Use `shepherd run list --json` for full run IDs. After an interruption while sealing a task,
-inspect the exact run with `shepherd run repair --seal RUN_ID`. When it identifies an unsealed
-child you want to discard, repeat with `--cancel`. This archives that child and closes its run.
-It cannot settle a retained proposal or recover arbitrary process failures.
+Use `shepherd run list --json` for full run IDs. If execution completed but the coordinator
+stopped before retaining the proposal, inspect the run with `shepherd run repair --seal RUN_ID`.
+This also works when the task wrote no files. Add `--json` for machine-readable output.
+If the command identifies the child you want to discard, repeat with `--cancel` to archive
+that child and cancel its run. This cannot settle a retained proposal or recover arbitrary
+process failures.
 
 ### Optional Claude example
 
@@ -130,8 +135,25 @@ has advanced independently, `shepherd run apply RUN_ID` can merge disjoint paths
 ## Permissions: the signature is the permission surface
 
 For registered declarations, a parameter annotated with `GitRepo` requests read-write
-access. Use `May[GitRepo, ReadOnly]` to request read access. An unannotated parameter
-is an ordinary value. Inspect the resolved declaration with `shepherd task show TASK_ID`.
+access. Use `May[GitRepo, ReadOnly]` to request read access. Annotate every parameter
+and the return value. In a prepared workspace, register a read-only task with
+
+```python
+import shepherd as sp
+
+source = """from shepherd import GitRepo, May, ReadOnly
+
+def review(repo: May[GitRepo, ReadOnly], topic: str) -> str:
+    '''Summarize what the README says about the requested topic.'''
+"""
+with sp.open(".") as workspace:
+    workspace.tasks.register_source(
+        task_id="docs.review", module="docs_review", source_text=source, entrypoint="review"
+    )
+```
+
+Run `shepherd task show docs.review` to inspect the grant. Registration records the
+declaration without calling an agent.
 
 Assign disjoint roots to named bindings and inspect each change with
 `run.changeset(name="backend")`. The supervisor settles the entire proposal once.

@@ -1,7 +1,11 @@
-"""Optional live Claude workspace-control quickstart.
+"""Ask Claude to propose an edit to README.md.
 
-Run from an initialized Shepherd workspace on a jail-capable host:
-    sp doctor claude
+This makes a live request. Start with a fresh project containing README.md.
+On macOS ARM64 with CPython 3.12 and the signed-in Claude CLI, run
+
+    shepherd runtime install
+    shepherd init
+    shepherd doctor claude
     python claude_readme.py
 """
 
@@ -79,8 +83,8 @@ def main() -> None:
                     "changed_paths": list(changeset.changed_paths),
                     "state": output.state,
                     "next": [
-                        "sp run changeset --latest",
-                        f"sp run select {run.run_ref}",
+                        "shepherd run changeset --latest",
+                        f"shepherd run select {run.run_ref}",
                     ],
                 },
                 indent=2,

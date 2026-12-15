@@ -45,6 +45,7 @@ from vcs_core.runtime_api import (
     CommandRequest,
     DriverContext,
     DriverIngressResult,
+    resolve_interrupted_seal,
 )
 from vcs_core.spi import (
     BaseSubstrateDriver,
@@ -432,6 +433,92 @@ def test_reversible_run_forks_isolated_and_merges_on_success(
     # implicit (the carrier's merge diff IS the capture), nothing left live.
     assert (call["scope_name"], "ground") in backend.committed
     assert call["scope_name"] not in mg._scope_parents
+
+
+def test_plain_activity_cannot_supply_seal_ownership(env: tuple[VcsCore, _RunDriver, MockOverlayBackend]) -> None:
+    mg, _, _ = env
+    child = mg.fork(mg.ground, "plain", hints=ForkHints(isolated=True))
+    request = {"owner": "request", "parent": mg.ground.ref, "creation": child.creation_oid}
+    with (
+        pytest.raises(ValueError, match="Reserved seal_request"),
+        mg.runtime_activity(
+            scope=child,
+            operation_label="plain",
+            operation_kind="test.activity",
+            operation_metadata={"reversible_run": True, "seal_request": request},
+        ),
+    ):
+        pytest.fail("caller-supplied seal ownership was accepted")
+    mg.discard(child)
+
+
+@pytest.mark.parametrize("stop", ["before_snapshot", "noop", "before_pin", "published"])
+def test_only_exact_completed_seal_can_be_cancelled_after_restart(
+    env: tuple[VcsCore, _RunDriver, MockOverlayBackend],
+    monkeypatch: pytest.MonkeyPatch,
+    stop: str,
+) -> None:
+    mg, _, _ = env
+    mg.exec("filesystem", "write", scope=mg.ground, path="base.txt", content=b"base\n")
+    selected = mg.world_oid(mg.ground)
+    key = "request-1"
+
+    def interrupt(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("interrupted")
+
+    with monkeypatch.context() as patch:
+        # Preserve the abandoned child as on process exit. Installed tests
+        # independently kill the real coordinator and reopen via the CLI.
+        patch.setattr(mg, "discard", lambda *_: None)
+        if stop == "before_snapshot":
+            patch.setattr(lifecycle, "_snapshot_seal_effects_locked", interrupt)
+        elif stop == "before_pin":
+            patch.setattr(mg, "_workspace_state_payload_for_selection", interrupt)
+        else:
+            patch.setattr(type(mg._seal), "prepare_seal_handoff", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            mg.execute_recorded(
+                "runprobe",
+                "run",
+                scope=mg.ground,
+                behavior="noop" if stop == "noop" else "write",
+                execution_options=CommandExecutionOptions(success_disposition="seal", seal_owner=key),
+            )
+    with pytest.raises(InvalidRepositoryStateError, match="child is live"):
+        resolve_interrupted_seal(mg, key=key, cancel=True)
+
+    mg.deactivate()
+    mg.activate()
+    (ref,) = mg.list_orphaned_scope_refs()
+    with pytest.raises(InvalidRepositoryStateError, match="exactly one"):
+        resolve_interrupted_seal(mg, key="request-2", cancel=True)
+    info = resolve_interrupted_seal(mg, key=key)
+    assert info.scope_ref == ref
+    assert not info.discarded
+    assert (info.snapshot_operation is None) == (stop in {"before_snapshot", "noop"})
+    assert (info.workspace_operation is None) == (info.snapshot_operation is None)
+    with monkeypatch.context() as patch:
+        patch.setattr(type(mg._world_storage()), "fork_origin_world_oid", lambda *_, **kw: "0" * 40)
+        with pytest.raises(InvalidRepositoryStateError, match="world changed"):
+            resolve_interrupted_seal(mg, key=key, cancel=True)
+    assert resolve_interrupted_seal(mg, key=key) == info
+    if stop == "noop":
+        with monkeypatch.context() as patch:
+            patch.setattr(mg, "_discard_v2_scope_world", interrupt)
+            with pytest.raises(InvalidRepositoryStateError, match="exact child archive failed"):
+                resolve_interrupted_seal(mg, key=key, cancel=True)
+        mg.deactivate()
+        mg.activate()
+        with mg.runtime_activity(scope=mg.ground, operation_label="active", operation_kind="test.active"):
+            with pytest.raises(InvalidRepositoryStateError, match="operation is still open"):
+                resolve_interrupted_seal(mg, key=key, cancel=True)
+            assert mg._world_storage().read_world(ref) is not None
+    cancelled = resolve_interrupted_seal(mg, key=key, cancel=True)
+    assert cancelled.discarded
+    assert cancelled.runtime_operation == info.runtime_operation
+    assert resolve_interrupted_seal(mg, key=key, cancel=True) == cancelled
+    assert not mg.list_orphaned_scope_refs()
+    assert mg.world_oid(mg.ground) == selected
 
 
 def test_reversible_run_can_seal_on_success_without_advancing_parent_world(

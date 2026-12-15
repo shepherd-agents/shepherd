@@ -10,6 +10,17 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
+class SealRequest:
+    """Execution-only ownership marker, distinct from caller-provided JSON."""
+
+    owner: str
+    parent: str
+
+    def to_metadata(self, creation: str) -> dict[str, str]:
+        return {"owner": self.owner, "parent": self.parent, "creation": creation}
+
+
+@dataclass(frozen=True)
 class OperationRefInfo:
     """Internal live handle for one in-flight operation ref."""
 

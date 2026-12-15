@@ -1,10 +1,13 @@
-"""Deterministic workspace-control quickstart.
+"""Deterministic workspace quickstart.
 
-Run from an initialized Shepherd workspace:
-    sp init
+In a fresh project on a supported CPython 3.12 host, run
+
+    shepherd runtime install
+    shepherd init
+    shepherd doctor
     python world_channel.py
-    sp run show --latest
-    sp run trace --latest --events
+    shepherd run show --latest
+    shepherd run trace --latest --events
 """
 
 from __future__ import annotations
@@ -56,10 +59,10 @@ def main() -> None:
                     "preview": output.read_text("SHEPHERD_QUICKSTART.txt"),
                     "settlement": settlement.settlement.action,
                     "inspect": [
-                        "sp run list",
-                        "sp run show --latest",
-                        "sp run trace --latest --events",
-                        "sp run changeset --latest",
+                        "shepherd run list",
+                        "shepherd run show --latest",
+                        "shepherd run trace --latest --events",
+                        "shepherd run changeset --latest",
                     ],
                 },
                 indent=2,

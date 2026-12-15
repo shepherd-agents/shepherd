@@ -35,10 +35,10 @@ Example:
     >>> if result.passed:
     ...     print("Transformation verified!")
     >>>
-    >>> # One-step reconstruction and grounding
+    >>> # Only use function source you trust to run in the current process.
     >>> result, new_class = ground_transformation(
     ...     original_class=Calculator,
-    ...     transformed_source=llm_generated_code,
+    ...     transformed_source=trusted_function_source,
     ...     test_cases=test_cases,
     ... )
 

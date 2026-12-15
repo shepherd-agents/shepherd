@@ -31,6 +31,19 @@ def test_quickstart_templates_match_checked_in_examples() -> None:
         )
 
 
+@pytest.mark.parametrize("demo", ["quickstart", "agent-task", "claude-readme"])
+def test_prepared_demos_include_setup_instructions(demo: str) -> None:
+    """Each generated prepared demo explains installation and readiness in order."""
+    result = CliRunner().invoke(shepherd_cli, ["demo", "write", demo])
+    assert result.exit_code == 0, result.output
+    doctor = "shepherd doctor" if demo == "quickstart" else "shepherd doctor claude"
+    assert (
+        result.output.index("shepherd runtime install")
+        < result.output.index("shepherd init")
+        < result.output.index(doctor)
+    )
+
+
 def test_quickstart_generator_emits_compilable_demo() -> None:
     """`sp demo write quickstart` emits a compilable standalone script."""
     result = CliRunner().invoke(shepherd_cli, ["demo", "write", "quickstart"])

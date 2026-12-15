@@ -61,7 +61,8 @@ def require_prepared_host() -> dict[str, str]:
     if not preparation_profile_available(profile):
         if profile == LINUX_PROFILE:
             raise RuntimeError(
-                "Linux preparation requires Landlock ABI 7+ and a non-root user with no active capabilities"
+                "Linux preparation requires Landlock ABI 7+ (introduced in upstream Linux 6.15) "
+                "and a non-root user with no active capabilities"
             )
         raise RuntimeError("macOS preparation requires the Seatbelt sandbox-exec launcher")
     return facts

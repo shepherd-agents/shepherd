@@ -359,7 +359,17 @@ def run_repair(json_output: bool, seal: str | None, cancel: bool) -> None:
             if seal is not None:
                 from shepherd_dialect.workspace_control.run_ledger import resolve_run_seal
 
-                _emit_json(_query(lambda: resolve_run_seal(workspace.mg, seal, cancel=cancel)))
+                result = _query(lambda: resolve_run_seal(workspace.mg, seal, cancel=cancel))
+                if json_output:
+                    _emit_json(result)
+                else:
+                    child = result["seal"]["scope_ref"]
+                    click.echo(f"Run {seal} ({result['status']})")
+                    discarded = result["seal"]["discarded"]
+                    click.echo(f"{'Discarded' if discarded else 'Unsealed'} child {child}.")
+                    if result["status"] == "running":
+                        action = "finish cancelling this run" if discarded else "discard this child"
+                        click.echo(f"To {action}, run 'shepherd run repair --seal {seal} --cancel'.")
                 return
             if cancel:
                 raise click.UsageError("--cancel requires --seal RUN_ID")

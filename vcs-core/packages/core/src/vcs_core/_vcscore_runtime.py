@@ -35,7 +35,7 @@ from vcs_core._fork_hints import ForkHints
 from vcs_core._python_runtime_capture_adapter import (
     PYTHON_RUNTIME_EFFECT_TYPE,
 )
-from vcs_core._runtime_types import ExecutionContext
+from vcs_core._runtime_types import ExecutionContext, SealRequest
 from vcs_core._schema_errors import SchemaValidationError
 from vcs_core._substrate_driver import CapabilitySet, CommandRequest, DriverContext, SubstrateDriver
 from vcs_core._world_transition_coordinator import dispatch_driver
@@ -231,6 +231,8 @@ def build_operation_metadata(
     durable_operation_id = operation_id or new_operation_id()
     op_kind = operation_kind or default_kind
     op_metadata = dict(operation_metadata or {})
+    if "seal_request" in op_metadata:
+        raise ValueError("Reserved seal_request must come from execution options.")
     return handle_id, op_kind, durable_operation_id, owner._session_id, op_metadata
 
 
@@ -433,6 +435,7 @@ def opened_runtime_operation(
     operation_kind: str | None = None,
     operation_label: str | None = None,
     operation_metadata: dict[str, object] | None = None,
+    seal_request: SealRequest | None = None,
     nested_parent: NestedParentAuthorization | None = None,
 ) -> Iterator[OperationRefInfo]:
     nested_parent = nested_parent or _nested_parent_authorization(owner, scope)
@@ -455,7 +458,7 @@ def opened_runtime_operation(
         operation_id=durable_operation_id,
         operation_label=operation_label or default_label,
         session_id=session_id,
-        metadata=op_metadata,
+        metadata=op_metadata if seal_request is None else {**op_metadata, "seal_request": seal_request},
         scope=scope,
         nested_parent=nested_parent,
         world_disposition=world_disposition,
@@ -505,6 +508,7 @@ def runtime_operation_boundary(
     operation_kind: str | None = None,
     operation_label: str | None = None,
     operation_metadata: dict[str, object] | None = None,
+    seal_request: SealRequest | None = None,
     nested_parent: NestedParentAuthorization | None = None,
 ) -> Iterator[OperationRefInfo | None]:
     current_operation = owner._pipeline.current_operation()
@@ -544,6 +548,7 @@ def runtime_operation_boundary(
         operation_kind=operation_kind,
         operation_label=operation_label,
         operation_metadata=operation_metadata,
+        seal_request=seal_request,
         nested_parent=nested_parent,
     ) as operation:
         yield operation
@@ -1046,6 +1051,7 @@ def _execute_execution_bound_driver(
         run_scope = owner.fork(scope, f"run-{uuid.uuid4().hex[:12]}", hints=ForkHints(isolated=True))
         isolation = "isolated"
     operation_metadata = {**(operation_metadata or {}), "reversible_run": not non_reversible}
+    seal_owner = execution_options.seal_owner
 
     capability = ExecutionCapability(
         identity=ExecutionContext.from_scope(run_scope, session_id=owner._session_id),
@@ -1066,6 +1072,7 @@ def _execute_execution_bound_driver(
                 operation_id=operation_id,
                 operation_kind=operation_kind,
                 operation_label=operation_label,
+                seal_request=SealRequest(seal_owner, scope.ref) if seal_owner else None,
                 operation_metadata=operation_metadata,
             ) as operation,
         ):

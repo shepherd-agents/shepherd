@@ -1,15 +1,16 @@
-"""Resolve a single interrupted isolated seal from its committed snapshot chain."""
+"""Resolve a single interrupted isolated seal from its completed execution chain."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from vcs_core._errors import InvalidRepositoryStateError
+from vcs_core._errors import InvalidRepositoryStateError, OrphanedOperationsError
 from vcs_core._operation_projection import project_pointer_history
 from vcs_core._projection_store import scope_status_is_runtime_open, scope_status_owns_ref
 from vcs_core._seal_handoff import seal_handoff_ref
 from vcs_core._workspace_authority import pending_workspace_authority_records
+from vcs_core._workspace_authority_inventory import probe_workspace_authority_pending
 from vcs_core._world_authority_finalizer import MAX_AUTHORITY_RETRY_ATTEMPTS, WorldAuthorityFinalizer
 from vcs_core.git_store import read_effect_json
 
@@ -33,14 +34,14 @@ def seal_metadata(origin: tuple[str, str] | None, scope: ScopeInfo, parent: Scop
 
 @dataclass(frozen=True)
 class InterruptedSeal:
-    """Verified identity of a snapshot, before custody or after explicit cancellation."""
+    """Verified identity of a completed execution, before custody or after explicit cancellation."""
 
     scope_ref: str
     scope_instance_id: str
     world_id: str
     runtime_operation: str
-    snapshot_operation: str
-    workspace_operation: str
+    snapshot_operation: str | None
+    workspace_operation: str | None
     scalar_head: str
     discarded: bool
 
@@ -62,33 +63,41 @@ def _match(owner: VcsCore, entry: ScopeRegistryEntry, key: str) -> InterruptedSe
     tip = owner.store.resolve_to_commit(ref)
     if (
         tip is None
-        or read_effect_json(owner.store._repo, tip).get("mg", {}).get("operation", {}).get("kind")
-        != "filesystem.seal_snapshot"
+        or read_effect_json(owner.store._repo, tip).get("mg", {}).get("operation", {}).get("phase") != "completed"
     ):
         return None
-    snapshot = project_pointer_history(owner.store._repo, tip)
-    start = snapshot.commits[-1]
-    if start.metadata.get("seal_owner") != key:
+    last = project_pointer_history(owner.store._repo, tip)
+    snapshot = last if last.kind == "filesystem.seal_snapshot" else None
+    runtime = last
+    if snapshot is not None:
+        start = snapshot.commits[-1]
+        if start.metadata.get("seal_owner") != key:
+            return None
+        _require(len(start.parent_oids) == 1, "ambiguous execution")
+        previous = owner.store.resolve_to_commit(start.parent_oids[0])
+        if previous is None:
+            raise InvalidRepositoryStateError("Missing runtime execution commit")
+        runtime = project_pointer_history(owner.store._repo, previous)
+        _require(
+            runtime.operation_id == start.metadata.get("execution_id")
+            and entry.parent_ref == start.metadata.get("seal_parent")
+            and entry.creation_oid == start.metadata.get("seal_creation"),
+            "snapshot origin changed",
+        )
+    execution = runtime.commits[-1]
+    request = execution.metadata.get("seal_request")
+    if snapshot is None and (not isinstance(request, dict) or request.get("owner") != key):
         return None
     _require(
-        entry.parent_ref == owner.ground.ref == start.metadata.get("seal_parent")
+        request == {"owner": key, "parent": owner.ground.ref, "creation": entry.creation_oid}
+        and entry.parent_ref == owner.ground.ref
         and entry.isolation_mode == "isolated"
-        and entry.creation_oid == start.metadata.get("seal_creation"),
-        "parent or isolated fork changed",
-    )
-    _require(len(start.parent_oids) == 1, "ambiguous execution")
-    previous = owner.store.resolve_to_commit(start.parent_oids[0])
-    if previous is None:
-        raise InvalidRepositoryStateError("Missing runtime execution commit")
-    runtime = project_pointer_history(owner.store._repo, previous)
-    _require(
-        runtime.operation_id == start.metadata.get("execution_id")
-        and runtime.commits[-1].metadata.get("reversible_run") is True
-        and tuple(runtime.commits[-1].parent_oids) == (entry.creation_oid,),
-        "runtime operation changed",
+        and execution.metadata.get("reversible_run") is True
+        and tuple(execution.parent_oids) == (entry.creation_oid,),
+        "execution owner, parent or isolated fork changed",
     )
     world = {"ref": entry.ref, "instance_id": entry.instance_id, "id": entry.world_id}
-    for operation in (runtime, snapshot):
+    for operation in (runtime, snapshot) if snapshot else (runtime,):
         _require(
             operation.phase == "completed"
             and operation.result == "ok"
@@ -102,21 +111,27 @@ def _match(owner: VcsCore, entry: ScopeRegistryEntry, key: str) -> InterruptedSe
         entry.instance_id,
         entry.world_id,
         runtime.operation_id,
-        snapshot.operation_id,
-        f"wv_overlay_merge_{snapshot.operation_id}_{snapshot.anchor_oid[:12]}",
-        snapshot.anchor_oid,
+        snapshot.operation_id if snapshot else None,
+        f"wv_overlay_merge_{snapshot.operation_id}_{snapshot.anchor_oid[:12]}" if snapshot else None,
+        last.anchor_oid,
         archived,
     )
 
 
 def resolve_interrupted_seal(owner: VcsCore, *, key: str, cancel: bool = False) -> InterruptedSeal:
-    """Inspect or cancel one proven abandoned snapshot. Requires exclusive activation.
+    """Inspect or cancel one proven abandoned execution. Requires exclusive activation.
 
     The scalar archive retains the same owner proof if ledger publication must be retried.
     No retained output, shared child or unrelated publication can enter this path.
     """
     with owner._lock:
         _require(bool(key) and owner._ground is not None, "active session and exact identity required")
+        if owner._orphaned_operations:
+            raise OrphanedOperationsError(
+                attempted="resolve interrupted seal", operations=[op.ref for op in owner._orphaned_operations]
+            )
+        _require(not owner.store.list_open_operations(), "an operation is still open")
+        _require(owner._lifecycle_run is None, "lifecycle recovery is pending")
         registry = owner.store.require_scope_registry_projection()
         matches = [found for row in registry.entries if (found := _match(owner, row, key)) is not None]
         _require(len(matches) == 1, "expected exactly one interrupted seal for this owner")
@@ -145,15 +160,20 @@ def resolve_interrupted_seal(owner: VcsCore, *, key: str, cancel: bool = False) 
                 for m in owner._scope_registry_mismatches
             )
             and not owner._sibling_group_blockers
-            and not owner._orphaned_operations
             and not any(e.parent_ref == ref and scope_status_owns_ref(e.status) for e in registry.entries),
             "child is live, protected or has unresolved dependents",
         )
+        # An invalid pending record must never look like an unpublished fork.
+        inventory = probe_workspace_authority_pending(owner._repo_path)
         pending = pending_workspace_authority_records(owner._repo_path)
+        _require(len(inventory) == len(pending), "invalid workspace publication")
+        origin = manager.fork_origin_world_oid(ref, expected_forked_from_ref=owner.ground.ref)
         if pending:
             _require(not archived, "archived child has pending publication")
+            _require(seal.snapshot_operation is not None, "publication without a snapshot")
             _require(len(pending) == 1, "unrelated pending publications")
             item = pending[0]
+            _require(item.expected_input_world_oid == origin, "workspace publication basis changed")
             _require(
                 (
                     item.scope_ref,
@@ -182,17 +202,26 @@ def resolve_interrupted_seal(owner: VcsCore, *, key: str, cancel: bool = False) 
             if not cancel:
                 return seal
             owner.recover_workspace_authority()
-        world = manager.read_world(ref)
+        # Pin reconciliation runs at activation. Before protection there is
+        # no workspace operation to finish. Require the exact unchanged fork,
+        # never merely an absent transition or the parent's current world.
+        world_oid = current.current_world_oid(ref)
+        if world_oid is None:
+            raise InvalidRepositoryStateError("Missing interrupted child world")
+        world = manager.read_world(world_oid)
         expected = seal.workspace_operation
-        _require(
-            world.transition.get("semantic_op") == "workspace-overlay-merge-selection"
-            and world.transition.get("operation_id")
-            in {
-                expected,
-                *(current.retry_operation_id(expected, n) for n in range(1, MAX_AUTHORITY_RETRY_ATTEMPTS + 1)),
-            },
-            "published world changed",
-        )
+        if pending or world_oid != origin:
+            _require(
+                expected is not None
+                and world.transition.get("input_world") == origin
+                and world.transition.get("semantic_op") == "workspace-overlay-merge-selection"
+                and world.transition.get("operation_id")
+                in {
+                    expected,
+                    *(current.retry_operation_id(expected, n) for n in range(1, MAX_AUTHORITY_RETRY_ATTEMPTS + 1)),
+                },
+                "published world changed",
+            )
         if cancel:
             if archived:
                 from vcs_core._vcscore_lifecycle import _publish_scope_registry_status_locked

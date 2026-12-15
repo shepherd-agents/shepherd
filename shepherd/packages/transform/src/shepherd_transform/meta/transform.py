@@ -87,7 +87,10 @@ def build_transform_proposal(
     extra_namespace: dict[str, Any] | None = None,
     validate: bool = True,
 ) -> TransformProposal:
-    """Execute trusted function source supplied by the caller to build a proposal."""
+    """Execute trusted function source and imports in this process to build a proposal.
+
+    The optional syntax checks cannot make untrusted source safe to execute.
+    """
     reconstructed = reconstruct_task(
         transformed_source,
         imports=imports,

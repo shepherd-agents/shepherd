@@ -69,11 +69,11 @@ class SourceExtractionError(Exception):
 
 
 class SourceValidationError(Exception):
-    """Raised when task source fails transform-facing validation."""
+    """Raised when task source fails the advisory syntax checks."""
 
     def __init__(self, violations: list[str]) -> None:
         self.violations = violations
-        super().__init__(f"Source validation failed: {violations}")
+        super().__init__(f"Advisory task source checks failed: {violations}")
 
 
 class ReconstructionError(Exception):
@@ -240,7 +240,7 @@ def extract_task_with_imports(task: object) -> tuple[str, list[str]]:
 
 
 def validate_task_source(source: str, *, strict: bool = True) -> list[str]:
-    """Validate task source code for dangerous patterns."""
+    """Report selected syntax patterns. A clean result cannot establish that code is safe to run."""
     return _runtime_validate_task_source(source, strict=strict)
 
 
@@ -257,7 +257,7 @@ def reconstruct_task_class(
             raise ReconstructionError(
                 "CALLABLE_TASK_SOURCE",
                 "Function-form @task source cannot be reconstructed with reconstruct_task_class().",
-                "Use reconstruct_task() for callable-spine task source.",
+                "Use reconstruct_task() only for trusted function source.",
             )
 
     try:
@@ -281,6 +281,9 @@ def reconstruct_task(
     validate: bool = True,
 ) -> object:
     """Load trusted, locally supplied function-form @task source. This runs Python code.
+
+    Only supply code and imports you trust to run in the current process.
+    ``validate=True`` checks selected syntax patterns. It provides no isolation.
 
     Function-form reconstruction uses the syntax nucleus owner paths
     (`shepherd_runtime.nucleus` and `shepherd_runtime.effects`) and returns
@@ -308,7 +311,7 @@ def try_reconstruct_task(
     imports: list[str] | None = None,
     extra_namespace: dict[str, Any] | None = None,
 ) -> ReconstructionResult:
-    """Attempt class-form or function-form reconstruction without throwing."""
+    """Run trusted function source in this process and return the result or error. Class source is refused."""
     try:
         task_obj = reconstruct_task(source, imports, extra_namespace)
         return ReconstructionResult(success=True, task=task_obj)

@@ -46,7 +46,7 @@ from vcs_core._projection_store import (
     scope_registry_mismatches,
 )
 from vcs_core._pygit2_helpers import topological_commits
-from vcs_core._runtime_types import OperationRefInfo
+from vcs_core._runtime_types import OperationRefInfo, SealRequest
 from vcs_core._sibling_groups import (
     SiblingGroupListing,
     SiblingGroupRecord,
@@ -542,6 +542,11 @@ class Store:
             begin_metadata = dict(metadata or {})
             self._reject_legacy_lifecycle_aliases(begin_metadata)
             self._reject_reserved_lifecycle_metadata(begin_metadata)
+            if "seal_request" in begin_metadata:
+                request = begin_metadata["seal_request"]
+                if not isinstance(request, SealRequest):
+                    raise ValueError("Reserved seal_request must come from execution options.")
+                begin_metadata["seal_request"] = request.to_metadata(base_oid)
             if "nested" in begin_metadata:
                 raise ValueError("Reserved nested operation metadata is store-owned; remove 'nested'.")
             if "world_disposition" in begin_metadata:

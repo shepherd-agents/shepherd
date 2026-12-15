@@ -151,6 +151,10 @@ def test_wrong_abi_and_privileged_linux_cannot_download(monkeypatch):
     assert denied.exit_code == 1
     assert "Landlock ABI 7+" in denied.output
     assert "non-root" in denied.output
+    doctor = runner.invoke(main, ["doctor"])
+    assert doctor.exit_code == 1
+    assert "Landlock ABI 7+" in doctor.output
+    assert "Linux 6.15" in doctor.output
     assert not calls
 
 
