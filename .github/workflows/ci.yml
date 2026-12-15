@@ -131,32 +131,4 @@ jobs:
       - name: Run clean consumers outside the checkout
         env:
           TEST_PYTHON: ${{ matrix.python }}
-        run: |
-          unset PYTHONPATH PYTHONHOME VIRTUAL_ENV VCS_CORE_NESTED_OPERATIONS
-          for file in "$PWD"/dist/shepherd_ai-*; do
-            (
-              scratch=$(mktemp -d)
-              cd "$scratch"
-              uv venv --python "$TEST_PYTHON" env
-              uv pip install --python env/bin/python "$file"
-              uv pip check --python env/bin/python
-              smoke="$GITHUB_WORKSPACE/packaging/shepherd-ai/smoke.py"
-              if [[ "$RUNNER_ARCH" == ARM64 ]]; then
-                export SHEPHERD_INTERPRETER_LAYERS="$scratch/layers"
-                env/bin/shepherd runtime install
-                env/bin/python -I "$smoke" --prepared
-                env/bin/python -I "$GITHUB_WORKSPACE/examples/workspace-handles/continue_after_apply.py" --prepared
-              else
-                env/bin/python -I "$smoke"
-              fi
-              for backend in "" "--backend copy"; do
-                env/bin/python -I "$GITHUB_WORKSPACE/examples/workspace-handles/continue_after_apply.py" $backend
-              done
-              if [[ "$TEST_PYTHON" == 3.12 ]]; then
-                uv venv --python "$TEST_PYTHON" extras
-                uv pip install --python extras/bin/python "$file" "shepherd-ai[all]"
-                uv pip check --python extras/bin/python
-                extras/bin/python -I "$smoke" --extras
-              fi
-            )
-          done
+        run: bash packaging/shepherd-ai/qualify.sh dist "$TEST_PYTHON"

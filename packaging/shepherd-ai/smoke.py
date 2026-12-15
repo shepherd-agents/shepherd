@@ -18,6 +18,7 @@ def main() -> None:
     """Verify installation, discovery and the documented starts without provider calls."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prepared", action="store_true")
+    parser.add_argument("--help-fixture", type=Path)
     parser.add_argument("--extras", action="store_true")
     args = parser.parse_args()
     if not __debug__ or not sys.flags.isolated or sys.prefix == sys.base_prefix:
@@ -77,6 +78,14 @@ def main() -> None:
             command = [Path(sys.executable).parent / name, *argv]
             return subprocess.check_output(command, cwd=project, env=env, text=True, timeout=240)
 
+        if args.help_fixture:
+            env.update(COLUMNS="80", NO_COLOR="1")
+            commands = json.loads(args.help_fixture.read_text())["commands"]
+            assert commands
+            for entry in commands:
+                program, *arguments = entry["name"].split()
+                assert program in scripts
+                assert run(program, *arguments, "--help").rstrip() == entry["help"], entry["name"]
         for command in sorted(scripts):
             assert "--help" in run(command, "--help")
             assert dist.version in run(command, "--version")
