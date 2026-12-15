@@ -105,12 +105,36 @@ def main() -> None:
             "    assert sys.version_info[:3] == (3, 12, 13)\n"
             "    repo.write('seen.txt', repo.read('SHEPHERD_QUICKSTART.txt'))\n"
         )
+        declaration = project / "review.py"
+        declaration.write_text(
+            """import shepherd as sp
+@sp.agent
+def review(repo: sp.May[sp.GitRepo, sp.ReadOnly], goal: str = "Review.") -> None:
+    'Read the project and summarize concerns.'
+    ...
+
+@sp.task
+def local_task(value: str) -> str:
+    return value
+
+with sp.open(".") as ws:
+    assert ws.tasks.register(review).task_ref == "review@v1"
+    assert ws.tasks.register(review).task_ref == "review@v1"
+    try:
+        ws.tasks.register(local_task)
+    except RuntimeError as exc:
+        assert "@sp.agent" in str(exc) and "register_file" in str(exc)
+    else:
+        raise AssertionError("trusted local task accepted as an agent")
+"""
+        )
         run("shepherd", "init")
         report = json.loads(run("sp", "doctor", "--json"))
         assert report["ok"]
         assert report["workflow"] == "portable-quickstart"
         result = json.loads(run("python", "demo.py"))
         assert result["output_state"] == "unconsumed"
+        run("python", "-I", "review.py")
         assert result["run_ref"] in run("shepherd", "run", "list", "--json")
         note = "SHEPHERD_QUICKSTART.txt"
         assert note in run("shepherd", "run", "changeset", "--latest")
@@ -141,6 +165,22 @@ with sp.open(".") as ws:
     assert ws.tasks.get("_shepherd_propose").version == "v1"
 """,
         )
+        local_file = project / "local.txt"
+        local_file.unlink()
+        stopped = subprocess.run(
+            [Path(sys.executable).parent / "vcs-core", "push"],
+            cwd=project,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=240,
+            check=False,
+        )
+        assert stopped.returncode
+        assert "local.txt" in stopped.stdout + stopped.stderr
+        assert "Traceback" not in stopped.stdout + stopped.stderr
+        assert not local_file.exists()
+        local_file.write_bytes(b"new local file\r\n")
         run("vcs-core", "push")
         assert "Materialized 0 operations." in run("vcs-core", "push")
         assert not (folder / "absent").exists()
