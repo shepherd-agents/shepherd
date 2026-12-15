@@ -16,10 +16,12 @@ hide:
 
 # Review agent work before it changes your files
 
-Run a task in Python, inspect its proposed edits, then choose which results
-later tasks should see. Your checkout can wait until you approve the changes.
+Two tasks can start from the same files. Review their edits, keep both and
+reopen the workspace. A third task can read the combined result before you
+change a single file in your checkout.
 
 [Get started](start/index.md){ .md-button .md-button--primary }
+[Try two edits and a restart](start/index.md#combine-two-edits){ .md-button }
 
 </div>
 

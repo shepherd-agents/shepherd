@@ -79,6 +79,43 @@ The packaged variant uses a different filename. Run
 `shepherd demo write quickstart > demo.py` and `python demo.py` in a fresh
 prepared project, then read `SHEPHERD_QUICKSTART.txt` with the same CLI.
 
+## Combine two edits
+
+What if a second task has already finished by the time you accept the first
+proposal? When they touch different files, you can combine their work and
+give the result to a third task.
+
+After [preparing the runtime](#prepare-a-workspace), save the
+[continuation script](https://github.com/shepherd-agents/shepherd/blob/main/examples/workspace-handles/continue_after_apply.py)
+as `continue_after_apply.py`. Use the same Python environment. The script
+creates and removes its own temporary project. It uses jailed Python tasks
+and needs no provider credentials.
+
+```bash
+python -I continue_after_apply.py
+```
+
+Follow the decisions and run IDs printed by the script. The table tracks
+the new files only. The project's original `keep.txt` stays intact.
+
+| Decision | What the next task sees | New files in the checkout |
+| --- | --- | --- |
+| Run two tasks on the original files | Neither proposal yet | None |
+| Select the first result | `A.txt` | None |
+| Apply the second result | `A.txt` and `B.txt` | None |
+| Reopen the workspace, then select the third result | Both inputs and `C.txt` containing `AB` | None |
+| Preview with `vcs-core push --dry-run` | The same three files | None |
+| Write with `vcs-core push` | The same three files | `A.txt`, `B.txt`, `C.txt` |
+
+The script also tries an overlapping change to `A.txt`. Shepherd refuses
+that merge and leaves the proposal available for review. The script releases
+it and discards another edit. After updating the checkout, it runs one more
+task in a fresh process to verify that the combined work is still readable.
+
+In your own workspace, use [the run commands](../concepts/runs.md) to read
+each proposal and decide what to keep. Review the preview before writing
+to your checkout.
+
 ## Continue
 
 - [Grant a task repository access](../guides/grant-repo-access.md) to try a jailed Python body.

@@ -1,18 +1,58 @@
 # Changelog
 
-## 0.4.0 (unreleased)
-
-- Prepare a fresh project with `shepherd runtime install` and verify it with `shepherd doctor`.
-- Continue with another task after combining disjoint proposals. Inspect an interrupted seal by full run ID.
-- Submit explicit task source or a unique import path. Producer attribution and linked execution are unsupported.
-- Start with a fresh workspace. Preserve earlier stores separately. Citation checking is outside this distribution.
-- Class reconstruction from source is disabled, including direct local loading.
-  Use declared local tasks or prepared registration.
-
 All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.4.0]
+
+Two tasks can propose changes to the same project. Choose one result,
+merge a disjoint edit and reopen the workspace. A third task can use both
+changes before you update the checkout. The
+[continuation example](../../../examples/workspace-handles/continue_after_apply.py)
+walks through the decisions in a temporary project.
+
+### Added
+
+- Install the verified interpreter with `shepherd runtime install`. Run
+  `shepherd doctor` to check runtime assembly and confined imports on this host.
+- Preview local checkout updates with `vcs-core push --dry-run`. The
+  `shepherd-ai` distribution now includes the `vcs-core` command.
+- Inspect an interrupted seal with `shepherd run repair --seal RUN_ID`.
+  Add `--cancel` to abandon the identified unsealed child and resume work.
+
+### Changed
+
+- Start with a fresh workspace. Preserve older stores separately. This
+  early alpha provides no migration for previous workspace formats.
+- Use CPython 3.11–3.14 for local tasks. Prepared work requires CPython 3.12
+  on ARM64 macOS with Seatbelt or unprivileged ARM64 Linux with Landlock
+  ABI 7 or later and no active capabilities.
+- Register explicit source or a unique import path. Registration refuses
+  producer attribution, and linked tasks cannot be executed as a graph.
+
+### Fixed
+
+- Preserve both accepted edits across a restart and retain the decision
+  records needed to retry an interrupted application.
+- Give the Claude CLI a writable per-run temporary directory for project
+  shell checks on macOS ARM64.
+
+### Removed
+
+- The legacy `shepherd.agent` module. Use `shepherd.open()` and
+  `workspace.run(...)` to run a registered task.
+- The `citation-checker` extra and `shepherd-check-citations` command from
+  the bundled distribution.
+
+### Security
+
+- Loading task classes from source is disabled for direct calls, provider
+  responses, cached results and transforms. Declare local tasks in trusted
+  Python or register source for prepared execution.
+- Linux confinement now protects existing file sizes outside permitted
+  write locations. Unsupported Landlock versions fail the readiness check.
 
 ## [0.3.1] - 2026-09-09
 

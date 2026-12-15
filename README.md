@@ -20,10 +20,14 @@
   <a href="#citation">Citation</a>
 </p>
 
-**Shepherd** is a runtime substrate for agent work that needs inspection,
-reversibility, and supervision. It records agent runs as durable, inspectable
-execution traces, with retained workspace outputs that can be reviewed before
-they are selected, applied, released, or discarded.
+**Shepherd** lets you review agent work before it changes your files. Start two
+tasks from the same project, inspect their proposals and combine the edits you want.
+Close the workspace and open it again. A third task can work from the combined
+result while your checkout still contains the original files.
+
+[Try the three-task example](#combine-two-edits-and-keep-working) with local Python
+and no provider credentials. For each run you can inspect the trace, read the
+proposed files and see which decision changed the workspace.
 
 **Early alpha, fresh projects only.** Start in a new directory. Keep earlier stores and ordinary
 files intact. An unsupported schema requires a fresh workspace. No migration is provided.
@@ -47,7 +51,8 @@ shepherd demo write offline-task > local.py
 python local.py
 ```
 
-The result is a release-note string. Local Python executes with your own privileges.
+You should see `world channel: retained outputs can be inspected before settlement`.
+This local task runs with your own privileges.
 
 ### Prepared workspace
 
@@ -71,9 +76,35 @@ matching pinned archive. The installer verifies its digest and can repair a dama
 
 The quickstart registers explicit source and uses the deterministic static provider with
 advisory placement. It releases the note without changing the checkout. You can still read the
-retained bytes. The [continuation example](examples/workspace-handles/continue_after_apply.py)
-uses jailed Python tasks. It selects one result, merges another and shows what the next task sees.
-Only `vcs-core push` writes selected content to the checkout. Preview it with `vcs-core push --dry-run`.
+retained bytes.
+
+### Combine two edits and keep working
+
+After `shepherd runtime install`, save the
+[continuation example](examples/workspace-handles/continue_after_apply.py)
+as `continue_after_apply.py` and run it with the same virtual environment.
+
+```bash
+python -I continue_after_apply.py
+```
+
+The script creates a temporary project and runs jailed Python tasks. Follow the
+run IDs and decisions in its output.
+
+1. Two tasks start from the same files. Select the proposal that adds `A.txt`
+   and apply a second proposal that adds `B.txt`. A competing edit to `A.txt`
+   is refused. Discard another proposal and check that its file stays out.
+2. A fresh Python process reopens the workspace. It reads both accepted files
+   and selects a third result, `C.txt`, containing `AB`. The checkout is still
+   unchanged.
+3. The script previews the update with `vcs-core push --dry-run`, then writes
+   the three files with `vcs-core push`. A later task sees the same combined
+   state. The script removes the temporary project on exit.
+
+In your own project, review the preview before running `vcs-core push`.
+This command updates local files only.
+
+### Inspect an interrupted run
 
 Use `shepherd run list --json` for full run IDs. After an interruption while sealing a task,
 inspect the exact run with `shepherd run repair --seal RUN_ID`. When it identifies an unsealed
