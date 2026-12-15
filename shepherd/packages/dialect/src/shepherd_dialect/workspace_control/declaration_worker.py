@@ -13,9 +13,10 @@ import types
 import typing
 from typing import Any
 
-import typing_extensions
-from shepherd import GitRepo, ReadOnly, ReadWrite
+from shepherd import GitRepo
 
+from shepherd_dialect.workspace_control._declaration_types import declaration_parameter
+from shepherd_dialect.workspace_control._grant_values import TaskRepo, grant_profile
 from shepherd_dialect.workspace_control._prepared_json import canonical_bytes, fields, read_json, record
 from shepherd_dialect.workspace_control.prepared_contracts import (
     DERIVE_CEILING_INTENT,
@@ -24,7 +25,7 @@ from shepherd_dialect.workspace_control.prepared_contracts import (
     PreparedTaskContract,
     derive_prepared_ceiling_from_parameters,
 )
-from shepherd_dialect.workspace_control.prepared_types import PREPARED_TYPE_SCHEMA, normalize_type, parameter_grant
+from shepherd_dialect.workspace_control.prepared_types import PREPARED_TYPE_SCHEMA, normalize_type
 from shepherd_dialect.workspace_control.task_values import encode_value
 
 _KINDS = {
@@ -37,7 +38,13 @@ _KINDS = {
 _BASES = tuple(
     (value, "builtins." + value.__name__) for value in (bool, int, float, str, list, dict, tuple, type(None))
 )
-_ALIASES = (getattr(typing, "TypeAliasType", None), typing_extensions.TypeAliasType)
+# CPython 3.11 only imports this module in client-side compiler tests.
+# The pinned worker always uses the native 3.12 type alias implementation.
+if sys.version_info >= (3, 12):
+    from typing import TypeAliasType
+else:
+    from typing_extensions import TypeAliasType
+
 _BARE_CONTAINERS = (typing.List, typing.Dict, typing.Tuple)  # noqa: UP006 — runtime object identities, not annotations
 
 
@@ -54,12 +61,17 @@ def _node(value: Any, bindings: tuple[tuple[Any, Any], ...] = (), depth: int = 0
             return _node(replacement, remaining, depth + 1)
     if value is None:
         value = type(None)
-    for base, symbol in (*_BASES, (GitRepo, "shepherd.GitRepo"), (Ellipsis, "typing.Ellipsis")):
+    for base, symbol in (
+        *_BASES,
+        (GitRepo, "shepherd.GitRepo"),
+        (TaskRepo, "shepherd.GitRepo"),
+        (Ellipsis, "typing.Ellipsis"),
+    ):
         if value is base:
             return {"schema": PREPARED_TYPE_SCHEMA, "kind": "name", "symbol": symbol}
     origin, args = typing.get_origin(value), typing.get_args(value)
-    alias = value if type(value) in _ALIASES else origin
-    if type(alias) in _ALIASES:
+    alias = value if type(value) is TypeAliasType else origin
+    if type(alias) is TypeAliasType:
         parameters = alias.__type_params__
         if origin is not None and len(args) != len(parameters):
             raise UnsupportedDeclarationError("parameterized alias has invalid arity")
@@ -67,13 +79,13 @@ def _node(value: Any, bindings: tuple[tuple[Any, Any], ...] = (), depth: int = 0
         return _node(alias.__value__, nested, depth + 1)
     result: dict[str, Any] = {"schema": PREPARED_TYPE_SCHEMA}
     if origin is typing.Annotated:
-        if len(args) != 2 or args[1] not in (ReadOnly, ReadWrite):
+        if len(args) != 2:
             raise UnsupportedDeclarationError("only repository grant metadata is supported")
         return {
             **result,
             "kind": "annotated",
             "args": [_node(args[0], bindings, depth + 1)],
-            "metadata": [{"kind": "gitrepo_grant", "profile": "readonly" if args[1] is ReadOnly else "readwrite"}],
+            "metadata": [{"kind": "gitrepo_grant", "profile": grant_profile(args[1])}],
         }
     if origin is typing.Union or origin is types.UnionType:
         return {**result, "kind": "union", "args": [_node(arg, bindings, depth + 1) for arg in args]}
@@ -111,34 +123,21 @@ def normalize_declaration(fn: Any, *, intrinsic_policy: object, derive_policy: b
     for parameter in inspect.signature(fn).parameters.values():
         if parameter.name not in hints:
             raise UnsupportedDeclarationError("every prepared parameter requires an annotation")
-        annotation = _node(hints[parameter.name])
-        if annotation == {"schema": PREPARED_TYPE_SCHEMA, "kind": "name", "symbol": "shepherd.GitRepo"}:
-            if derive_policy:
-                profile = "readwrite"
-            elif selected_policy not in ({"may_default": "ReadOnly"}, {"may_default": "ReadWrite"}):
-                raise UnsupportedDeclarationError("GitRepo requires an admitted repository ceiling")
-            else:
-                profile = "readonly" if selected_policy["may_default"] == "ReadOnly" else "readwrite"
-            annotation = {
-                "schema": PREPARED_TYPE_SCHEMA,
-                "kind": "annotated",
-                "args": [annotation],
-                "metadata": [{"kind": "gitrepo_grant", "profile": profile}],
-            }
-        annotation = normalize_type(annotation, allow_handle=True)
-        has_default = parameter.default is not inspect.Parameter.empty
-        item: dict[str, Any] = {
-            "name": parameter.name,
-            "kind": _KINDS[parameter.kind],
-            "annotation": annotation,
-            "has_default": has_default,
-        }
-        if has_default:
-            item["default"] = encode_value(parameter.default)
-        grant = parameter_grant(annotation, parameter.name)
-        if grant is not None:
-            item["grant"] = grant
-        parameters.append(item)
+        bare_repo = (
+            "readwrite"
+            if derive_policy
+            else {"ReadOnly": "readonly", "ReadWrite": "readwrite"}.get(str(selected_policy.get("may_default")))
+        )
+        parameters.append(
+            declaration_parameter(
+                parameter.name,
+                _node(hints[parameter.name]),
+                kind=_KINDS[parameter.kind],
+                has_default=parameter.default is not inspect.Parameter.empty,
+                default=parameter.default,
+                bare_repo=bare_repo,
+            )
+        )
     if "return" not in hints:
         raise UnsupportedDeclarationError("prepared declaration requires a result annotation")
     if derive_policy:

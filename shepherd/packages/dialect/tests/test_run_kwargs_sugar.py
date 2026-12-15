@@ -91,7 +91,7 @@ def _register(workspace: ShepherdWorkspace, source: str, name: str) -> str:
         module=f"kwargs_{name}",
         source_text=textwrap.dedent(source),
         entrypoint=name,
-    )
+    ).definition
     return version.task_id
 
 

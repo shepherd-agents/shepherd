@@ -8,9 +8,13 @@ import sys
 import traceback
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from shepherd_dialect.workspace_control.task_values import TaskValue, decode_call
+
+if TYPE_CHECKING:
+    from shepherd_dialect.workspace_control._grant_values import TaskRepo
+
 
 _REQUEST_SCHEMA = "shepherd.prepared_task_execution.v2"
 _RESULT_SCHEMA = "shepherd.prepared_task_result.v1"
@@ -91,7 +95,7 @@ def main() -> int:
             if type(slot) not in {int, str} or slot in injected:
                 raise ValueError("invalid or duplicate handle slot")
             injected.add(slot)
-            handle = _GitRepo(Path(root), writable, binding)
+            handle: TaskRepo = _GitRepo(Path(root), writable, binding)
             if type(slot) is int:
                 if not 0 <= slot < len(positional) or positional[slot] is not None:
                     raise ValueError("invalid positional handle slot")

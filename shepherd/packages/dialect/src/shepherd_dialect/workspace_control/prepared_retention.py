@@ -10,8 +10,9 @@ from vcs_core.runtime_api import (
     validate_preparation_launch,
 )
 
-from shepherd_dialect.workspace_control._prepared_json import array, record
+from shepherd_dialect.workspace_control._prepared_json import array, canonical_bytes, record
 from shepherd_dialect.workspace_control.prepared_task_records import (
+    WRITER_NAME,
     PreparedTaskArtifact,
     validate_artifact_ref,
     validate_ledger,
@@ -57,6 +58,20 @@ def validate_retained_ledger(value: object) -> dict[str, Any]:
         for raw in array(versions):
             item = record(raw)
             lock = record(item["lock"])
+            if lock["kind"] == "agent":
+                if record(lock["node"])["task_id"] == WRITER_NAME:
+                    from shepherd_dialect.workspace_control.agent_spec import writer_spec
+
+                    if (
+                        record(lock["node"])["version"] != "v1"
+                        or item["status"] != "active"
+                        or item["base_version"] is not None
+                        or record(lock["revision"])["declared_dependencies"]
+                        or record(lock["validation"])["derived_from"]
+                        or writer_spec().contract.canonical_bytes != canonical_bytes(lock["contract"])
+                    ):
+                        raise ValueError("reserved declaration differs from the built-in writer")
+                continue
             validate_retained_artifact_ref(item["artifact_ref"], PreparedTaskArtifact.from_json(lock["artifact"]))
     return data
 

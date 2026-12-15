@@ -34,6 +34,8 @@ from pathlib import Path, PurePosixPath
 from vcs_core.file_images import FileImageManifest, capture_file_image, remove_host_tree
 from vcs_core.runtime_api import host_cache_home
 
+from shepherd_dialect.workspace_control._worker_target import WORKER_ABIS, WORKER_VERSION
+
 SELECTION_POLICY = "shepherd.interpreter_layer.v1"
 ARCHIVE_ENV = "SHEPHERD_INTERPRETER_ARCHIVE"
 #: Overrides the layer directory. Test sessions pin it to the real per-user location before they
@@ -70,8 +72,8 @@ RELEASES: dict[tuple[str, str], InterpreterRelease] = {
         sha256="38f71c324ae14ee5ef844c62e06b6faa5ba3040c898b4c1d03b8b6e88794356b",
         os="darwin",
         arch="arm64",
-        python_version="3.12.13",
-        abi="cpython-312-darwin",
+        python_version=WORKER_VERSION,
+        abi=WORKER_ABIS["darwin"],
     ),
     ("linux", "aarch64"): InterpreterRelease(
         tag="20260414",
@@ -79,8 +81,8 @@ RELEASES: dict[tuple[str, str], InterpreterRelease] = {
         sha256="953dcf67ff395d5baff77ef60bc852aaadad4c169e9b8d65dbc40ab9461a13e3",
         os="linux",
         arch="aarch64",
-        python_version="3.12.13",
-        abi="cpython-312-aarch64-linux-gnu",
+        python_version=WORKER_VERSION,
+        abi=WORKER_ABIS["linux"],
     ),
 }
 

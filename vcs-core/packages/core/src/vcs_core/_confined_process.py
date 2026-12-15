@@ -8,15 +8,28 @@ import subprocess
 _INTERRUPTED_CHILD_WAIT_SECONDS = 5.0
 
 
-def run_confined_process(command: list[str], *, cwd: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+def run_confined_process(
+    command: list[str], *, cwd: str, env: dict[str, str], input_text: str | None = None
+) -> subprocess.CompletedProcess[str]:
     """Capture one owned child; preserve an interrupt after bounded kill/reap cleanup.
 
     Unlike ``subprocess.run``'s special KeyboardInterrupt path, this boundary kills its
     still-live child before waiting. It makes no process-group or descendant guarantee.
     """
-    child = subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if input_text is None:
+        child = subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    else:
+        child = subprocess.Popen(
+            command,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+        )
     try:
-        stdout, stderr = child.communicate()
+        stdout, stderr = child.communicate() if input_text is None else child.communicate(input_text)
     except BaseException as primary:  # launch owns the child for every caught unwind.
         errors: list[dict[str, str]] = []
         reaped = False
@@ -31,7 +44,11 @@ def run_confined_process(command: list[str], *, cwd: str, env: dict[str, str]) -
         except BaseException as exc:  # noqa: BLE001 - bound cleanup and retain its exact live owner.
             errors.append({"phase": "child_reap", "type": type(exc).__name__, "message": str(exc)})
         pending_pipes = []
-        for name, pipe in (("stdout", child.stdout), ("stderr", child.stderr)):
+        for name, pipe in (
+            ("stdin", getattr(child, "stdin", None)),
+            ("stdout", child.stdout),
+            ("stderr", child.stderr),
+        ):
             if pipe is not None:
                 try:
                     pipe.close()

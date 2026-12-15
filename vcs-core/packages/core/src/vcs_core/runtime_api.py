@@ -83,6 +83,7 @@ from vcs_core._runtime_primer import run_confined_runtime_probe
 from vcs_core._seal_recovery import resolve_interrupted_seal
 from vcs_core._shared_runtime_cache import SharedRuntimeLease
 from vcs_core._workspace_adoption import adopt_workspace_baseline
+from vcs_core._workspace_files import WorkspaceFileInput
 
 # --- Group B: the run / command seam (shared with the SPI; consumer send-side) ---
 from vcs_core.spi import (
@@ -139,6 +140,7 @@ __all__ = [
     "Store",
     "StoredFileImage",
     "VcsCore",
+    "WorkspaceFileInput",
     "adopt_workspace_baseline",
     "build_builtin_substrate_context",
     "host_cache_home",

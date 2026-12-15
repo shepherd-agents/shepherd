@@ -56,6 +56,7 @@ if TYPE_CHECKING:
     )
     from vcs_core._runtime_types import OperationRefInfo
     from vcs_core._substrate_driver import ActiveSurface
+    from vcs_core._workspace_files import WorkspaceFileInput
     from vcs_core._workspace_snapshot import SelectedWorkspaceTree
     from vcs_core._world_storage_manager import WorldStorageManager
     from vcs_core._world_types import SubstrateRevisionMetadata
@@ -2063,40 +2064,14 @@ class VcsCore:
         return ground_workspace_head_and_metadata(self)
 
     def _read_v2_workspace_file_for_materialization(self, path: str) -> tuple[bytes, int] | None:
-        """Return ``(content, filemode)`` from the ground v2 workspace tree when tree-backed.
+        from vcs_core._selected_workspace_input import materialization_file
 
-        Tranche 3 byte-source for filesystem materialization. Returns ``None``
-        (and the caller falls back to scalar ``Store.read_workspace_file``)
-        when:
-
-        - the default world storage installation does not exist yet;
-        - the ground authority ref is unset (no v2 ground world published);
-        - the world has no workspace binding;
-        - the selected substrate revision is digest-only;
-        - the path does not resolve in the substrate's workspace tree.
-        """
-        from vcs_core._substrate_tree_read import read_substrate_workspace_file
-
-        resolved = self._ground_workspace_head_and_metadata()
-        if resolved is None:
-            return None
-        manager, head, metadata = resolved
-        if metadata.byte_authority != "tree-backed":
-            return None
-        substrate = manager.store("store_workspace")
-        return read_substrate_workspace_file(substrate.repo, head, path)
+        return materialization_file(self, path)
 
     def _ground_workspace_is_tree_backed(self) -> bool:
-        """Return ``True`` when the ground world's workspace head is tree-backed.
+        from vcs_core._selected_workspace_input import materialization_uses_tree
 
-        Companion query to ``_read_v2_workspace_file_for_materialization``: the
-        filesystem substrate calls this once per materialization to decide
-        whether a byte-source miss on a diff path should emit a diagnostic
-        warning. Returns ``False`` for digest-only revisions and for any
-        situation in which the byte source would also return ``None``.
-        """
-        resolved = self._ground_workspace_head_and_metadata()
-        return resolved is not None and resolved[2].byte_authority == "tree-backed"
+        return materialization_uses_tree(self)
 
     def _fork_v2_scope_world(self, scope: ScopeInfo, parent: ScopeInfo) -> None:
         from vcs_core._world_storage_installation import default_world_storage_exists
@@ -2305,9 +2280,9 @@ class VcsCore:
         return issue_binding_publication_capability(self, policy)
 
     def configure_registration_preparation(
-        self, publication: BindingPublicationPolicy, bootstrap: PreparationBootstrapPolicy
+        self, publication: BindingPublicationPolicy, bootstrap: PreparationBootstrapPolicy | None = None
     ) -> None:
-        """Install exact lazy host configuration before issuance; never replace authority."""
+        """Install exact publication policy and optionally add bootstrap authority once."""
         from vcs_core._preparation_bootstrap import configure_registration_preparation
 
         configure_registration_preparation(self, publication, bootstrap)
@@ -2389,6 +2364,14 @@ class VcsCore:
         from vcs_core._binding_snapshot import BindingSnapshot
 
         return BindingSnapshot(self._world_storage(), self.world_oid(scope), bindings)
+
+    def read_workspace_input(
+        self, path: str, *, maximum: int, basis: tuple[str, str, str, str], writable: bool = False, local: bool = False
+    ) -> WorkspaceFileInput:
+        """Read a bounded file at the exact selected binding, optionally comparing a local edit."""
+        from vcs_core._workspace_files import read_workspace_file
+
+        return read_workspace_file(self, path, maximum, basis, writable=writable, local=local)
 
     def read_selected_binding_revision(
         self,

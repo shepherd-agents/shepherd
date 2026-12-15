@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from typing import Annotated as May
 
-    from shepherd_dialect.workspace_control.authority import GitRepoGrant, ReadOnly, ReadWrite
+    from shepherd_dialect.workspace_control._grant_values import GitRepoGrant, ReadOnly, ReadWrite, TaskRepo
+    from shepherd_dialect.workspace_control.agent_spec import AgentSpec, agent
     from shepherd_dialect.workspace_control.authority_read_model import (
         RunAuthority,
         RunOutputSettlementEvidence,
@@ -125,6 +126,9 @@ if TYPE_CHECKING:
 
 
 _EXPORTS: dict[str, tuple[str, str]] = {
+    "AgentSpec": ("shepherd_dialect.workspace_control.agent_spec", "AgentSpec"),
+    "agent": ("shepherd_dialect.workspace_control.agent_spec", "agent"),
+    "TaskRepo": ("shepherd_dialect.workspace_control._grant_values", "TaskRepo"),
     "Changeset": ("shepherd_dialect.workspace_control.changesets", "Changeset"),
     "ChangesetStat": ("shepherd_dialect.workspace_control.changesets", "ChangesetStat"),
     "DeclaredTaskDependency": ("shepherd_dialect.workspace_control.schemas", "DeclaredTaskDependency"),
@@ -256,6 +260,7 @@ __all__ = [
     "TASK_LEDGER_SCHEMA",
     "TASK_REF_SCHEMA",
     "WORKSPACE_REF_SCHEMA",
+    "AgentSpec",
     "Changeset",
     "ChangesetStat",
     "DeclaredTaskDependency",
@@ -303,6 +308,7 @@ __all__ = [
     "TaskNotFoundError",
     "TaskRef",
     "TaskRegistrationError",
+    "TaskRepo",
     "TaskResolutionRecord",
     "TaskSummary",
     "TraceDescriptorNotResolvedError",
@@ -312,6 +318,7 @@ __all__ = [
     "WorkspaceRef",
     "WorkspaceRun",
     "WorkspaceTask",
+    "agent",
     "get_run",
     "get_run_args",
     "get_task",

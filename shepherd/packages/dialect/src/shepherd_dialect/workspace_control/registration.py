@@ -53,17 +53,20 @@ from shepherd_dialect.workspace_control.prepared_task_records import (
     ARTIFACT_SCHEMA,
     ATTESTATION_SCHEMA,
     LEDGER_SCHEMA,
+    WRITER_NAME,
     PreparedTaskArtifact,
     PreparedTaskAttestation,
     PreparedTaskLock,
     PreparedTaskVersion,
     declaration_inputs,
+    declaration_record,
     prepared_task_lock,
     procedure_digest,
     validate_artifact_envelope,
 )
 from shepherd_dialect.workspace_control.registration_records import (
     ADMITTED_SCHEMA,
+    AGENT_REQUEST_SCHEMA,
     CEILING_INTENT_DERIVE,
     CEILING_INTENT_EXPLICIT,
     CEILING_INTENT_LITERAL,
@@ -128,7 +131,7 @@ class RegistrationPreparationOwner:
         client: TaskLibraryClient,
         *,
         publication: BindingPublicationPolicy,
-        bootstrap: PreparationBootstrapPolicy,
+        bootstrap: PreparationBootstrapPolicy | None,
         runtime: CapturedFileImage | None,
         ledger_authority: LedgerWriteAuthority,
     ) -> None:
@@ -136,23 +139,48 @@ class RegistrationPreparationOwner:
             raise ValueError("task library already has its registration owner")
         self.core: VcsCore = client.mg
         self.publication = self.core.binding_publication_capability(publication)
-        self.core.preparation_bootstrap_record(bootstrap)
+        self.policy = publication
+        if publication.without_preparation is not None and publication.without_preparation != (
+            (TASK_LEDGER_BINDING, "publish"),
+        ):
+            raise ValueError("declaration registration requires the exact ledger publication profile")
+        if bootstrap is not None:
+            self.core.preparation_bootstrap_record(bootstrap)
         require_ledger_write_authority(ledger_authority)
-        if bootstrap.artifact_binding != TASK_ARTIFACT_BINDING or publication.commands != (
+        if (bootstrap is not None and bootstrap.artifact_binding != TASK_ARTIFACT_BINDING) or publication.commands != (
             (TASK_ARTIFACT_BINDING, "put"),
             (TASK_LEDGER_BINDING, "publish"),
         ):
             raise ValueError("registration requires the exact artifact and ledger binding pair")
         if runtime is not None and (
-            type(runtime) is not CapturedFileImage or runtime.manifest.ref != bootstrap.runtime_image
+            bootstrap is None
+            or type(runtime) is not CapturedFileImage
+            or runtime.manifest.ref != bootstrap.runtime_image
         ):
             raise ValueError("selected runtime does not match bootstrap authority")
-        self.bootstrap, self.runtime, self.authority = bootstrap, runtime, ledger_authority
-        self.attempt_root = bootstrap.control_root / "dialect-attempts"
+        self._bootstrap, self.runtime, self.authority = bootstrap, runtime, ledger_authority
+        self.attempt_root = publication.control_root / "dialect-attempts"
         self._control = RLock()
         self._running: dict[str, PreparationCancellation] = {}
         self._capabilities: dict[str, PreparationCapability] = {}
         client._registration_preparation = self
+
+    @property
+    def bootstrap(self) -> PreparationBootstrapPolicy:
+        if self._bootstrap is None:
+            raise PermissionError("Python preparation requires matching host configuration")
+        return self._bootstrap
+
+    def provision(self, bootstrap: PreparationBootstrapPolicy, runtime: CapturedFileImage) -> None:
+        """Add the independently provisioned worker without replacing existing capabilities."""
+        with self._control:
+            if self._bootstrap is not None and bootstrap is not self._bootstrap:
+                raise PermissionError("registration cannot replace an issued bootstrap")
+            if runtime.manifest.ref != bootstrap.runtime_image or bootstrap.artifact_binding != TASK_ARTIFACT_BINDING:
+                raise ValueError("runtime does not match the configured registration target")
+            self.core.configure_registration_preparation(self.policy, bootstrap)
+            self._bootstrap = bootstrap
+            self.runtime = runtime
 
     def operation_reference(self, request: RegistrationRequest) -> str:
         """Name the operation before submission, including interrupted-submission recovery."""
@@ -166,6 +194,20 @@ class RegistrationPreparationOwner:
             or admitted.digest != self.publication.inspect(reference).request_digest
         ):
             raise ValueError("registration journal and admitted identity disagree")
+        recorded = self.publication.admitted_preparation(reference)
+        expected = admitted.to_json()["bootstrap"]
+        if expected is None:
+            if recorded is not None or self.policy.without_preparation is None:
+                raise ValueError("declaration changed publication profile")
+        elif (
+            recorded is None
+            or recorded["artifact_binding"] != TASK_ARTIFACT_BINDING
+            or {key: recorded[key] for key in expected} != expected
+        ):
+            raise ValueError("admission disagrees with recorded preparation")
+        with self.publication.read_input_snapshot(reference) as snapshot:
+            if admitted.request.to_json()["expected_world_oid"] != snapshot.world_oid:
+                raise ValueError("admission changed the input world")
         return admitted
 
     def _attempt(self, admitted: AdmittedRegistration) -> PreparationAttempt | None:
@@ -192,8 +234,8 @@ class RegistrationPreparationOwner:
         if expected_request is not None and admitted.request.canonical_bytes != expected_request.canonical_bytes:
             raise ValueError("registration operation belongs to a different request")
         observed = self.publication.inspect(reference)
-        attempt = self._attempt(admitted)
-        staged = TASK_ARTIFACT_BINDING in self.publication.staged_bindings(reference)
+        attempt = None if admitted.request.is_agent else self._attempt(admitted)
+        staged = not admitted.request.is_agent and TASK_ARTIFACT_BINDING in self.publication.staged_bindings(reference)
         pending = (staged or attempt is not None) and not (
             self._process_clean(attempt)
             and attempt is not None
@@ -230,23 +272,30 @@ class RegistrationPreparationOwner:
                     raise ValueError("registration operation ID reused for changed input")
                 return self.inspect(reference)
             self._available(operations=operations, admission_only=True)
-            self.core.preparation_bootstrap_record(self.bootstrap)
             if data["context_id"] != self.publication.context_id:
                 raise PermissionError("registration input belongs to another context")
-            if self.runtime is None:
-                raise ValueError("new admission requires explicitly captured runtime bytes")
+            agent = request.is_agent
             with self.core.read_binding_snapshot((TASK_LEDGER_BINDING, TASK_ARTIFACT_BINDING)) as snapshot:
                 if snapshot.world_oid != data["expected_world_oid"]:
                     raise ValueError("stale registration input world")
                 self._preflight(data, snapshot)
-                # Validate the full namespace, including runtime/task collisions, before staging.
-                validate_preparation_images(self.bootstrap, self.runtime.manifest, request.captured_image().manifest)
-                validate_task_import_names(self.runtime.manifest, request.captured_image().manifest)
+                bootstrap = None
+                if not agent:
+                    self.core.preparation_bootstrap_record(self.bootstrap)
+                    if self.runtime is None:
+                        raise ValueError("new admission requires explicitly captured runtime bytes")
+                    manifest = request.captured_image().manifest
+                    validate_preparation_images(self.bootstrap, self.runtime.manifest, manifest)
+                    validate_task_import_names(self.runtime.manifest, manifest)
+                    bootstrap = bootstrap_projection(self.bootstrap)
                 admitted = AdmittedRegistration.from_json(
-                    {"schema": ADMITTED_SCHEMA, "input": data, "bootstrap": bootstrap_projection(self.bootstrap)}
+                    {"schema": ADMITTED_SCHEMA, "input": data, "bootstrap": bootstrap}
                 )
                 self.publication.begin(
-                    data["operation_id"], expected_world_oid=snapshot.world_oid, request_bytes=admitted.canonical_bytes
+                    data["operation_id"],
+                    expected_world_oid=snapshot.world_oid,
+                    request_bytes=admitted.canonical_bytes,
+                    without_preparation=agent,
                 )
             return self.inspect(reference)
 
@@ -270,6 +319,59 @@ class RegistrationPreparationOwner:
             else ({"schema": LEDGER_SCHEMA, "tasks": {}}, None)
         )
 
+    def identical_active(self, request: RegistrationRequest) -> PreparedTaskVersion | None:
+        """Reuse only a complete active definition in this workspace and target.
+
+        A new create request may ignore transport IDs. The pending-operation
+        path in submit still compares every original byte, including the world.
+        """
+        data = request.to_json()
+        if data["base_version"] is not None:
+            return None
+        if data["context_id"] != self.publication.context_id:
+            raise PermissionError("registration input belongs to another context")
+        with self.core.read_binding_snapshot((TASK_LEDGER_BINDING,)) as snapshot:
+            if snapshot.world_oid != data["expected_world_oid"]:
+                raise ValueError("stale registration input world")
+            ledger, _ = self._ledger(snapshot)
+            versions = ledger["tasks"].get(data["task_id"], ())
+            for raw in versions:
+                if raw["status"] != "active":
+                    continue
+                current = PreparedTaskVersion.from_json(raw)
+                if (current.kind == "agent") != request.is_agent:
+                    raise ValueError("changing task implementation kind requires a new task name")
+                if (
+                    bounded_bytes(current.metadata) != bounded_bytes(_published_metadata(data, current.contract))
+                    or current.lock.to_json()["revision"]["declared_dependencies"] != data["declared_dependencies"]
+                    or current.derived_from != tuple(data["provenance"]["derived_from"] or ())
+                ):
+                    break
+                if request.is_agent:
+                    if current.contract == PreparedTaskContract.from_json(data["contract"]):
+                        return current
+                    break
+                implementation = current.artifact.to_json()
+                target = self.bootstrap.to_json()
+                if (
+                    implementation["entrypoint"] == data["entrypoint"]
+                    and implementation["task_image"] == request.captured_image().manifest.ref.to_json()
+                    and implementation["environment"] == data["environment"]
+                    and implementation["runtime_image"] == target["runtime_image"]
+                    and implementation["launch"] == target["launch"]
+                    and implementation["platform"]["system_profile"] == target["profile"]
+                    and (
+                        _derives_ceiling(data)
+                        or data["intrinsic_policy"] == current.contract.to_json()["intrinsic_policy"]
+                    )
+                ):
+                    return current
+            if versions:
+                raise ValueError(
+                    f"task {data['task_id']!r} already exists with a different definition. Use update with the exact active base version"
+                )
+        return None
+
     def _preflight(self, data: dict[str, Any], snapshot: BindingSnapshot) -> None:
         ledger, _head = self._ledger(snapshot)
         selected_artifact = snapshot.read_selected(TASK_ARTIFACT_BINDING)
@@ -278,8 +380,23 @@ class RegistrationPreparationOwner:
         tasks = ledger["tasks"]
         versions = tasks.get(data["task_id"], [])
         base = data["base_version"]
+        if data["task_id"] == WRITER_NAME:
+            from shepherd_dialect.workspace_control.agent_spec import writer_spec
+
+            if (
+                canonical_bytes(data.get("contract")) != writer_spec().contract.canonical_bytes
+                or base is not None
+                or data["declared_dependencies"]
+                or data["provenance"]["derived_from"]
+                or data["metadata"]
+            ):
+                raise ValueError("the workspace writer name is reserved")
+        if versions and (versions[0]["lock"]["kind"] == "agent") != (data["schema"] == AGENT_REQUEST_SCHEMA):
+            raise ValueError("changing task implementation kind requires a new task name")
         if base is None and versions:
-            raise ValueError("task creation requires an absent task identity")
+            raise ValueError(
+                "task creation requires an absent task identity, use update with the exact active base version"
+            )
         if base is not None and not any(
             v["status"] == "active" and v["lock"]["node"]["version"] == base for v in versions
         ):
@@ -357,6 +474,19 @@ class RegistrationPreparationOwner:
             self._available(exclude=reference)
             if reference in self._running:
                 raise RegistrationBusyError("registration preparation is already running")
+            if admitted.request.is_agent:
+                observed = self.publication.resume(reference)
+                if (
+                    observed.state == "opened"
+                    and self.publication.read_staged_binding(reference, TASK_LEDGER_BINDING) is None
+                ):
+                    ledger, head = self._declaration_candidate(reference, admitted)
+                    self.publication.stage_binding_revision(
+                        reference,
+                        TASK_LEDGER_BINDING,
+                        params={"payload": ledger, "expected_head": head, "authority": self.authority},
+                    )
+                return self.inspect(reference)
             if bootstrap_projection(self.bootstrap) != admitted.to_json()["bootstrap"]:
                 raise PermissionError("current bootstrap cannot replace recorded admission")
             self.core.preparation_bootstrap_record(self.bootstrap)
@@ -546,10 +676,39 @@ class RegistrationPreparationOwner:
                 params={"payload": ledger, "expected_head": head, "authority": self.authority},
             )
 
+    def _declaration_candidate(
+        self, reference: str, admitted: AdmittedRegistration
+    ) -> tuple[dict[str, Any], str | None]:
+        """Reconstruct the entire expected ledger using only admitted declaration bytes."""
+        data = admitted.request.to_json()
+        with self.publication.read_input_snapshot(reference) as snapshot:
+            ledger, head = self._ledger(snapshot)
+        versions = ledger["tasks"].setdefault(data["task_id"], [])
+        version = "v" + str(max((int(v["lock"]["node"]["version"][1:]) for v in versions), default=0) + 1)
+        contract = PreparedTaskContract.from_json(data["contract"])
+        lock = declaration_record(
+            name=data["task_id"],
+            version=version,
+            contract=contract,
+            declared_dependencies=data["declared_dependencies"],
+            derived_from=data["provenance"]["derived_from"] or [],
+        )
+        for previous in versions:
+            if previous["status"] == "active":
+                previous["status"] = "superseded"
+        versions.append(
+            {
+                "lock": lock,
+                "base_version": data["base_version"],
+                "status": "active",
+                "metadata": _published_metadata(data, contract),
+            }
+        )
+        return ledger, head
+
     def read_candidate(self, reference: str) -> PreparedTaskLock:
         """Reconstruct from retained candidates and observed attempts without source imports."""
         admitted = self._admitted(reference)
-        images = self._image_request(reference, admitted, verify_images=True)
         staged = self.publication.read_staged_binding(reference, TASK_LEDGER_BINDING)
         if staged is None:
             raise ValueError("registration has no prepared ledger candidate")
@@ -558,6 +717,12 @@ class RegistrationPreparationOwner:
         item = ledger["tasks"][data["task_id"]][-1]
         lock = PreparedTaskLock.from_json(item["lock"])
         record = item["lock"]
+        if admitted.request.is_agent:
+            expected, _head = self._declaration_candidate(reference, admitted)
+            if bounded_bytes(expected) != bounded_bytes(ledger):
+                raise ValueError("candidate changed admitted declaration or unrelated versions")
+            return lock
+        images = self._image_request(reference, admitted, verify_images=True)
         if (item["artifact_ref"]["runtime_image"], item["artifact_ref"]["task_image"]) != (
             images.runtime_image.to_json(),
             images.task_image.to_json(),
@@ -630,8 +795,20 @@ class RegistrationPreparationOwner:
     def cancel(self, reference: str) -> RegistrationReceipt:
         """Record cancellation promptly; cleanup uncertainty remains visible after archival."""
         with self._control:
-            self._admitted(reference)
+            admitted = self._admitted(reference)
+            if self._bootstrap is None and not admitted.request.is_agent:
+                attempt = self._attempt(admitted)
+                if (
+                    attempt is not None
+                    and not self._process_clean(attempt)
+                    and self.publication.inspect(reference).state in {"opened", "prepared"}
+                ):
+                    raise RegistrationBusyError(
+                        "restore matching preparation authority to reconcile process liveness before cancellation"
+                    )
             self.publication.cancel(reference)
+            if admitted.request.is_agent or self._bootstrap is None:
+                return self.inspect(reference)
             if reference in self._running:
                 self._running[reference].cancel()
                 return self.inspect(reference)
@@ -643,6 +820,9 @@ class RegistrationPreparationOwner:
         """Reconcile the exact recorded attempt; never launch an existing claim again."""
         with self._control:
             admitted = self._admitted(reference)
+            if admitted.request.is_agent:
+                self.publication.resume(reference)
+                return self.inspect(reference)
             if bootstrap_projection(self.bootstrap) != admitted.to_json()["bootstrap"]:
                 raise PermissionError("current bootstrap cannot replace recorded admission")
             observed = self.publication.resume(reference)

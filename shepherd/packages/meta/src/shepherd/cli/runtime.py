@@ -21,8 +21,9 @@ def runtime() -> None:
 def install(archive: Path | None) -> None:
     """Install or repair the verified interpreter layer for this host.
 
-    Requires CPython 3.12 on a supported ARM64 host. Downloads the pinned
-    release if needed. Local offline tasks do not need this step.
+    Use CPython 3.11 through 3.14 on a supported ARM64 host. Downloads the pinned
+    CPython 3.12.13 worker interpreter if needed. Proposals, agent
+    declarations and local tasks do not need this step.
     """
     from shepherd_dialect.workspace_control.runtime_readiness import HOST_HINT, require_prepared_host
     from shepherd_dialect.workspace_control.runtime_release import (
@@ -42,4 +43,4 @@ def install(archive: Path | None) -> None:
         raise click.ClickException(f"Runtime installation failed: {exc}") from exc
     release = current_release()
     click.echo(f"Verified {release.archive} (SHA-256 {release.sha256}) at {tree}")
-    click.echo("In your project, run `shepherd init` then `shepherd doctor`.")
+    click.echo("Check managed Python with `shepherd doctor python`.")

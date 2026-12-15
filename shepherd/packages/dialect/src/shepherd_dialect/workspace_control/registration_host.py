@@ -51,6 +51,15 @@ class RegistrationHost:
         return image
 
 
+def registration_publication(workspace: Path, *, existing: bool = False) -> BindingPublicationPolicy:
+    """Fixed host profiles share one durable context, independent of the worker install."""
+    control = workspace.resolve() / ".vcscore" / _CONTROL_NAME
+    identity = control / "context.json"
+    if identity.is_symlink() or (existing and not identity.is_file()):
+        raise ValueError("registration inspection requires the original ownership context")
+    return BindingPublicationPolicy(control, _COMMANDS, ((TASK_LEDGER_BINDING, "publish"),))
+
+
 def load_registration_host(workspace: Path) -> RegistrationHost | None:
     """Load strict host configuration without reading the captured runtime bytes."""
     repo = workspace.resolve() / ".vcscore"
@@ -83,7 +92,7 @@ def load_registration_host(workspace: Path) -> RegistrationHost | None:
     # Recovery uses retained images, not the local provisioning copy. Validate that copy only
     # when admitting new preparation; its loss must not prevent opening the recovery owner.
     runtime_root = repo / _RUNTIME_NAME
-    return RegistrationHost(BindingPublicationPolicy(control, _COMMANDS), bootstrap, runtime_root, configuration)
+    return RegistrationHost(registration_publication(workspace), bootstrap, runtime_root, configuration)
 
 
 def provision_registration_host(workspace: Path) -> tuple[RegistrationHost, CapturedFileImage]:
@@ -101,18 +110,21 @@ def provision_registration_host(workspace: Path) -> tuple[RegistrationHost, Capt
         if existing is not None:
             return existing, existing.captured_runtime()
         selected = repo / _RUNTIME_NAME
-        if selected.exists():
-            if selected.is_symlink() or not selected.is_dir():
-                raise ValueError("incomplete registration runtime selection is invalid")
-            image = capture_file_image(selected)
-        else:
-            staging = Path(tempfile.mkdtemp(prefix=".prepared-runtime-", dir=repo))
-            destination = staging / "image"
-            try:
-                image = assemble_preparation_runtime(destination)
+        if selected.is_symlink() or (selected.exists() and not selected.is_dir()):
+            raise ValueError("incomplete registration runtime selection is invalid")
+        staging = Path(tempfile.mkdtemp(prefix=".prepared-runtime-", dir=repo))
+        destination = staging / "image"
+        try:
+            image = assemble_preparation_runtime(destination)
+            if selected.exists():
+                # Lost selection response or interrupted configuration. Never
+                # derive authority from the orphan's bytes or overwrite them.
+                if capture_file_image(selected).manifest.ref != image.manifest.ref:
+                    raise PermissionError("unconfigured registration runtime differs from the verified target")
+            else:
                 destination.replace(selected)
-            finally:
-                remove_host_tree(staging, ignore_errors=True)
+        finally:
+            remove_host_tree(staging, ignore_errors=True)
         facts = runtime_platform()
         config = {
             "schema": _CONFIG_SCHEMA,
@@ -139,4 +151,5 @@ __all__ = [
     "configure_registration_core",
     "load_registration_host",
     "provision_registration_host",
+    "registration_publication",
 ]

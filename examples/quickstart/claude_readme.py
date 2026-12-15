@@ -3,7 +3,6 @@
 This makes a live request. Start with a fresh project containing README.md.
 On macOS ARM64 with CPython 3.12 and the signed-in Claude CLI, run
 
-    shepherd runtime install
     shepherd init
     shepherd doctor claude
     python claude_readme.py
@@ -17,27 +16,19 @@ import sys
 
 import shepherd as sp
 
-TASK_ID = "quickstart.update_readme"
-UPDATE_README_SOURCE = '''
-import shepherd as sp
 
+@sp.agent
 def update_readme(repo: sp.GitRepo, goal: str, output_path: str = "README.md") -> None:
     """Use Claude to make the README clearer for a first-time developer.
 
     Keep the edit small. Preserve existing factual claims. Write the proposed
     README to output_path inside the retained workspace output.
     """
-'''
 
 
-def register_task(workspace: sp.ShepherdWorkspace) -> object:
-    """Register the exact source used by the live demo."""
-    return workspace.tasks.register_source(
-        task_id=TASK_ID,
-        module="quickstart_claude_readme",
-        source_text=UPDATE_README_SOURCE,
-        entrypoint="update_readme",
-    )
+def register_task(workspace: sp.ShepherdWorkspace) -> sp.WorkspaceTask:
+    """Register the declaration without invoking the provider."""
+    return workspace.tasks.register(update_readme)
 
 
 def _live_ready() -> tuple[bool, str]:
@@ -65,9 +56,8 @@ def main() -> None:
         return
 
     with sp.open(".") as workspace:
-        register_task(workspace)
-        run = workspace.run(
-            TASK_ID,
+        task = register_task(workspace)
+        run = task.run(
             repo=workspace.git_repo(),
             goal="tighten the quickstart section",
             placement="jail",

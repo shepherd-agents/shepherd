@@ -532,6 +532,9 @@ class VcsCoreApp:
             return PushResult(plan=self._mg.push(dry_run=dry_run, up_to=up_to), dry_run=dry_run)
         except ExternalWorkspaceStateError as exc:
             raise AppCommandBlocked(command="push", blockers=_physical_workspace_blockers(exc.blockers)) from exc
+        except InvalidRepositoryStateError as exc:
+            blocker = AppBlocker(kind="physical_workspace", subject="workspace", detail=str(exc))
+            raise AppCommandBlocked(command="push", blockers=(blocker,)) from exc
         except MaterializationPreflightError as exc:
             raise AppCommandBlocked(command="push", blockers=_materialization_preflight_blockers(exc.blockers)) from exc
         except (
@@ -936,7 +939,10 @@ def _physical_workspace_blockers(blockers: tuple[ExternalStateBlocker, ...]) -> 
             kind="physical_workspace",
             subject=blocker.path,
             detail=f"Physical workspace path {blocker.path!r} is not cleanly adopted ({blocker.reason}).",
-            hint="Run `vcs-core init --adopt git-head --all` or `vcs-core init --adopt worktree --all` after cleaning the workspace.",
+            hint=(
+                "Review new or modified local files and explicitly include the edits you want in the selected state. "
+                "Preserve other work outside the project before retrying."
+            ),
         )
         for blocker in blockers
     )

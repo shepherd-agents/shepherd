@@ -102,3 +102,14 @@ def test_every_suffix_this_interpreter_imports_is_a_task_module_name(tmp_path: P
     """The path rule covers the running interpreter's source, bytecode and extension suffixes."""
     task = _image(tmp_path / "task", ("task/shepherd" + suffix,))
     assert importable_names(task, TASK_ROOT) == {"shepherd"}
+
+
+def test_target_names_are_independent_of_client_stdlib(tmp_path, runtime, monkeypatch):
+    import sys
+
+    monkeypatch.setattr(sys, "stdlib_module_names", frozenset({"client_only"}))
+    for name in ("time", "audioop", "_xxsubinterpreters"):
+        source = _image(tmp_path / name, (f"task/{name}.py",))
+        with pytest.raises(ValueError, match="standard-library"):
+            validate_task_import_names(runtime, source)
+    validate_task_import_names(runtime, _image(tmp_path / "client", ("task/client_only.py",)))

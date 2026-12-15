@@ -1,10 +1,8 @@
-"""Select the prepared runtime's packages from the running environment's installed distributions.
+"""Select only the first-party worker inputs from this Shepherd installation.
 
-The distribution list is the lock closure of ``shepherd-dialect`` plus the ``shepherd`` facade,
-which the declaration worker imports. ``integration-tests/test_runtime_layers.py`` keeps it equal
-to ``uv.lock``. Selection copies bytes and never edits them: a regular installation contributes
-exactly the files its ``RECORD`` lists, each checked against the recorded size and SHA-256; an
-editable workspace package contributes its source root. Nothing is imported to find a package.
+Installed files are checked against their owning RECORD while copying. An editable
+source installation uses the same exact inventory with path-mode source roots.
+No import, ambient dependency scan or package resolution supplies guest code.
 """
 
 from __future__ import annotations
@@ -16,67 +14,63 @@ import importlib.metadata
 import io
 import json
 import os
-import shutil
 import stat
-import sys
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-#: The ``uv.lock`` closure of ``shepherd-dialect`` on the supported platforms (``colorama`` is
-#: Windows-only). ``psutil`` is deliberately absent: vcs-core imports it optionally.
-RUNTIME_DISTRIBUTIONS = (
-    "annotated-types",
-    "cffi",
-    "click",
-    "commons-vcs",
-    "pycparser",
-    "pydantic",
-    "pydantic-core",
-    "pygit2",
+from shepherd_dialect.workspace_control._worker_target import WORKER_STDLIB
+
+_CONTROL = "shepherd_dialect/workspace_control"
+# image path -> distribution member. Each file is copied without modification.
+GUEST_FILES = {
+    "worker/declaration_worker.py": f"{_CONTROL}/declaration_worker.py",
+    "packages/shepherd/__init__.py": f"{_CONTROL}/_guest_api.py",
+    "packages/shepherd_runtime/__init__.py": f"{_CONTROL}/_guest_package.py",
+    "packages/shepherd_runtime/nucleus/__init__.py": f"{_CONTROL}/_guest_nucleus.py",
+    "packages/shepherd_runtime/nucleus/handles.py": "shepherd_runtime/nucleus/handles.py",
+    "packages/shepherd_dialect/__init__.py": f"{_CONTROL}/_guest_package.py",
+    f"packages/{_CONTROL}/__init__.py": f"{_CONTROL}/_guest_api.py",
+    **{
+        f"packages/{_CONTROL}/{name}.py": f"{_CONTROL}/{name}.py"
+        for name in (
+            "_declaration_types",
+            "_grant_values",
+            "_prepared_json",
+            "_prepared_task_runner",
+            "_worker_target",
+            "prepared_contracts",
+            "prepared_types",
+            "task_values",
+            "task_wire",
+        )
+    },
+}
+_INDIVIDUAL = {
+    "shepherd-dialect": "shepherd_dialect",
+    "shepherd-runtime": "shepherd_runtime",
+}
+# Also reject ambiguous public installations where a separately installed
+# controller component can change the module that actually runs this selector.
+_COMPONENTS = (
+    *_INDIVIDUAL,
+    "shepherd",
     "shepherd-core",
-    "shepherd-dialect",
     "shepherd-kernel-v3-reference",
-    "shepherd-runtime",
+    "commons-vcs",
     "shepherd2",
-    "tomli-w",
-    "typing-extensions",
-    "typing-inspection",
     "vcs-core",
 )
-#: Distributions whose own files the runtime needs without their requirements.
-FACADE_DISTRIBUTIONS = ("shepherd",)
-# The public artifact owns these same modules in one real distribution. This does
-# not add optional bundled packages to the prepared runtime's selected closure.
-BUNDLE_MODULES = {
-    "commons-vcs": "commons_vcs",
-    "shepherd": "shepherd",
-    "shepherd-core": "shepherd_core",
-    "shepherd-dialect": "shepherd_dialect",
-    "shepherd-kernel-v3-reference": "shepherd_kernel_v3_reference",
-    "shepherd-runtime": "shepherd_runtime",
-    "shepherd2": "shepherd2",
-    "vcs-core": "vcs_core",
-}
 
 
 @dataclass(frozen=True)
 class SelectedEntry:
-    """One top-level entry of ``packages/``: an installed wheel's files or an editable source root."""
+    """One verified source address and its target location in a fresh runtime."""
 
-    distribution: str
-    name: str
-    source: Path
-    #: ``(path relative to the installation root, urlsafe-base64 SHA-256, size)`` for regular
-    #: installations; ``None`` for an editable source root, which has no recorded hashes.
-    files: tuple[tuple[str, str, int], ...] | None
-
-    @property
-    def module(self) -> str | None:
-        """The importable top-level name, or ``None`` for data such as ``pygit2.libs``."""
-        if self.name.isidentifier():
-            return self.name
-        stem, _, rest = self.name.partition(".")
-        return stem if stem.isidentifier() and rest.rsplit(".", 1)[-1] in {"py", "so", "pyd"} else None
+    target: str
+    root: Path
+    relative: str
+    # SHA-256 (urlsafe base64) and recorded size. Editable sources have no RECORD inputs.
+    expected: tuple[str, int] | None
 
 
 def _editable_roots(distribution: importlib.metadata.Distribution) -> list[Path] | None:
@@ -112,148 +106,145 @@ def _editable_roots(distribution: importlib.metadata.Distribution) -> list[Path]
     return roots
 
 
-def _editable_entries(name: str, roots: list[Path]) -> list[SelectedEntry]:
-    entries = []
-    for root in roots:
-        for child in sorted(root.iterdir()):
-            if child.name.startswith(".") or child.name == "__pycache__" or child.suffix in {".egg-info", ".dist-info"}:
-                continue
-            if (child.is_dir() and child.name.isidentifier()) or (child.suffix == ".py" and child.stem.isidentifier()):
-                entries.append(SelectedEntry(name, child.name, child, None))
-    if not entries:
-        raise ValueError(f"editable distribution {name} exposes no package")
-    return entries
-
-
-def _installed_entries(name: str, distribution: importlib.metadata.Distribution) -> list[SelectedEntry]:
-    base = Path(str(distribution.locate_file("")))
-    groups: dict[str, list[tuple[str, str, int]]] = {}
-    record = distribution.read_text("RECORD")
-    if record is None:
-        raise ValueError(f"installed distribution {name} has no RECORD")
-    # Distribution.files may omit missing files; use the original RECORD so the
-    # copy verifier sees every selected path, including one removed after install.
-    for row in csv.reader(io.StringIO(record), strict=True):
-        if len(row) != 3 or not row[0]:
-            raise ValueError(f"{name} has a malformed RECORD row")
-        relative, digest, size = row
-        file = PurePosixPath(relative)
-        parts = file.parts
-        top = parts[0]
-        if top == "..":
-            # Scripts and data installed beside site-packages are not part of the runtime.
-            continue
-        if top.endswith((".dist-info", ".data")) or (len(parts) == 1 and top.endswith(".pth")):
-            continue
-        if "__pycache__" in parts or file.name.endswith((".pyc", ".pyo")):
-            continue
-        if PurePosixPath(str(file)).is_absolute() or any(part in {"", ".", ".."} or "\\" in part for part in parts):
-            raise ValueError(f"{name} RECORD names a path outside its installation root: {file}")
-        if not digest.startswith("sha256=") or not size:
-            raise ValueError(f"{name} file {file} has no recorded SHA-256 and size")
-        groups.setdefault(top, []).append((str(PurePosixPath(*parts)), digest.removeprefix("sha256="), int(size)))
-    if not groups:
-        raise ValueError(f"installed distribution {name} exposes no package")
-    return [SelectedEntry(name, top, base / top, tuple(sorted(rows))) for top, rows in sorted(groups.items())]
-
-
-def _bundle_entries(names: tuple[str, ...]) -> dict[str, SelectedEntry]:
-    """Resolve an unambiguous regular public bundle using its actual RECORD owner."""
-    requested = set(names) & BUNDLE_MODULES.keys()
-    if not requested:
-        return {}
+def _installation() -> dict[str, importlib.metadata.Distribution]:
+    """Resolve one public distribution, or matching individual workspace packages."""
     try:
         bundle = importlib.metadata.distribution("shepherd-ai")
     except importlib.metadata.PackageNotFoundError:
-        return {}
-    for name in BUNDLE_MODULES:
-        try:
-            importlib.metadata.distribution(name)
-        except importlib.metadata.PackageNotFoundError:
+        bundle = None
+    if bundle is not None:
+        for component in _COMPONENTS:
+            try:
+                importlib.metadata.distribution(component)
+            except importlib.metadata.PackageNotFoundError:
+                continue
+            raise ValueError(f"runtime installation mixes shepherd-ai and individual distribution {component}")
+        if _editable_roots(bundle) is not None:
+            raise ValueError("runtime public bundle must be a regular RECORD-backed installation")
+        return {"shepherd-ai": bundle}
+    try:
+        installed = {name: importlib.metadata.distribution(name) for name in _INDIVIDUAL}
+    except importlib.metadata.PackageNotFoundError as exc:
+        raise ValueError(f"missing Shepherd worker source distribution: {exc}") from exc
+    if len({dist.version for dist in installed.values()}) != 1:
+        raise ValueError("runtime installation mixes Shepherd component versions")
+    return installed
+
+
+def _validate_path(relative: str) -> None:
+    path = PurePosixPath(relative)
+    if (
+        not relative
+        or not path.parts
+        or path.is_absolute()
+        or path.as_posix() != relative
+        or ".." in path.parts
+        or "\\" in relative
+    ):
+        raise ValueError(f"runtime file {relative} escapes its installation root or is not canonical")
+
+
+def _members(
+    distribution: importlib.metadata.Distribution,
+    required: set[str],
+) -> dict[str, tuple[Path, tuple[str, int] | None]]:
+    editable = _editable_roots(distribution)
+    selected: dict[str, tuple[Path, tuple[str, int] | None]] = {}
+    if editable is not None:
+        for relative in sorted(required):
+            roots = [root for root in editable if (root / relative).is_file()]
+            if len(roots) != 1:
+                raise ValueError(f"expected one editable worker source for {relative}")
+            selected[relative] = (roots[0], None)
+        return selected
+    record = distribution.read_text("RECORD")
+    if record is None:
+        raise ValueError("installed worker source distribution has no RECORD")
+    root = Path(str(distribution.locate_file("")))
+    for row in csv.reader(io.StringIO(record), strict=True):
+        if len(row) != 3 or not row[0]:
+            raise ValueError("malformed worker installation RECORD row")
+        relative, digest, size = row
+        if relative.startswith("../"):
+            # Console scripts may legitimately be installed outside site-packages.
             continue
-        raise ValueError(f"runtime installation mixes shepherd-ai and individual distribution {name}")
-    if _editable_roots(bundle) is not None:
-        raise ValueError("runtime public bundle must be a regular RECORD-backed installation")
-    entries = {entry.name: entry for entry in _installed_entries("shepherd-ai", bundle)}
-    selected = {}
-    for name in requested:
-        module = BUNDLE_MODULES[name]
-        entry = entries.get(module)
-        if (
-            entry is None
-            or entry.files is None
-            or not any(path == f"{module}/__init__.py" for path, _, _ in entry.files)
-        ):
-            raise ValueError(f"runtime public bundle is missing package {module}")
-        selected[name] = entry
+        _validate_path(relative)
+        if relative in required:
+            if relative in selected or not digest.startswith("sha256=") or not size.isdecimal():
+                raise ValueError(f"missing or ambiguous RECORD identity for {relative}")
+            selected[relative] = (root, (digest.removeprefix("sha256="), int(size)))
+    missing = required - selected.keys()
+    if missing:
+        raise ValueError(f"installation RECORD is missing worker source {min(missing)}")
     return selected
 
 
-def select_runtime_packages(
-    distributions: tuple[str, ...] = RUNTIME_DISTRIBUTIONS, facades: tuple[str, ...] = FACADE_DISTRIBUTIONS
-) -> tuple[SelectedEntry, ...]:
-    """Locate every runtime distribution's files; refuse a missing distribution or a name collision."""
-    selected: dict[str, SelectedEntry] = {}
-    bundled = _bundle_entries((*distributions, *facades))
-    for name in (*distributions, *facades):
-        if name in bundled:
-            entries = [bundled[name]]
-        else:
-            try:
-                distribution = importlib.metadata.distribution(name)
-            except importlib.metadata.PackageNotFoundError as exc:
-                raise ValueError(f"runtime distribution {name} is not installed in this environment") from exc
-            roots = _editable_roots(distribution)
-            entries = _editable_entries(name, roots) if roots is not None else _installed_entries(name, distribution)
-        for entry in entries:
-            if entry.module is not None and entry.module in sys.stdlib_module_names:
-                raise ValueError(f"runtime distribution {name} provides {entry.module!r}, a standard-library name")
-            if entry.name in selected:
-                raise ValueError(f"{entry.name} is provided by both {selected[entry.name].distribution} and {name}")
-            selected[entry.name] = entry
-    return tuple(selected[name] for name in sorted(selected))
+def select_runtime_packages() -> tuple[SelectedEntry, ...]:
+    """Locate the reviewed worker files, independently of controller dependency versions."""
+    addresses = {}
+    for name, dist in _installation().items():
+        required = {
+            path for path in GUEST_FILES.values() if name == "shepherd-ai" or path.startswith(_INDIVIDUAL[name] + "/")
+        }
+        for path in required:
+            _validate_path(path)
+        addresses.update(_members(dist, required))
+    selected = []
+    for target, source in sorted(GUEST_FILES.items()):
+        _validate_path(target)
+        top, module, *_ = PurePosixPath(target).parts
+        if top == "packages" and module in WORKER_STDLIB:
+            raise ValueError(f"worker package {module} is a standard-library name")
+        root, expected = addresses[source]
+        selected.append(SelectedEntry(target, root, source, expected))
+    return tuple(selected)
 
 
 def runtime_modules(selection: tuple[SelectedEntry, ...]) -> tuple[str, ...]:
-    """The importable top-level modules the selection provides."""
-    return tuple(sorted({entry.module for entry in selection if entry.module is not None}))
+    """The top-level modules exposed to a task, excluding the standalone bootstrap."""
+    return tuple(sorted({entry.target.split("/")[1] for entry in selection if entry.target.startswith("packages/")}))
 
 
 def _recorded_digest(raw: bytes) -> str:
     return base64.urlsafe_b64encode(hashlib.sha256(raw).digest()).rstrip(b"=").decode()
 
 
+def _read(entry: SelectedEntry) -> bytes:
+    _validate_path(entry.relative)
+    source = entry.root / entry.relative
+    for parent in source.parents:
+        if parent.is_symlink():
+            raise ValueError(f"worker source {entry.relative} traverses a link")
+        if parent == entry.root:
+            break
+    try:
+        info = source.lstat()
+    except FileNotFoundError as exc:
+        raise ValueError(f"installed worker source {entry.relative} is missing") from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"installed worker source {entry.relative} is not a regular file")
+    fd = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as stream:
+        raw = stream.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise ValueError(f"worker source {entry.relative} exceeds the file bound")
+    if entry.expected is not None and (_recorded_digest(raw), len(raw)) != entry.expected:
+        raise ValueError(f"installed worker source {entry.relative} differs from its RECORD")
+    return raw
+
+
 def copy_runtime_packages(selection: tuple[SelectedEntry, ...], destination: Path) -> None:
-    """Copy the selection into a fresh ``destination``; an installed file that differs from its RECORD refuses."""
-    destination.mkdir(parents=True)
+    """Populate the reviewed package and bootstrap paths from verified bytes once."""
+    if tuple((item.target, item.relative) for item in selection) != tuple(sorted(GUEST_FILES.items())):
+        raise ValueError("worker file selection differs from its reviewed inventory")
+    for name in ("packages", "worker"):
+        (destination / name).mkdir()
+    sources: dict[str, bytes] = {}
     for entry in selection:
-        if entry.files is None:
-            if entry.source.is_symlink() or any(path.is_symlink() for path in entry.source.rglob("*")):
-                raise ValueError(f"editable package {entry.name} contains links")
-            target = destination / entry.name
-            if entry.source.is_dir():
-                shutil.copytree(entry.source, target, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-            else:
-                shutil.copyfile(entry.source, target)
-            continue
-        base = entry.source.parent
-        for relative, digest, size in entry.files:
-            parts = PurePosixPath(relative).parts
-            if PurePosixPath(relative).is_absolute() or any(part in {"", ".", ".."} for part in parts):
-                raise ValueError(f"installed file {relative} of {entry.distribution} escapes its installation root")
-            source = base / relative
-            target = destination / relative
-            try:
-                info = source.lstat()
-            except FileNotFoundError as exc:
-                raise ValueError(f"installed file {relative} of {entry.distribution} is missing") from exc
-            if not stat.S_ISREG(info.st_mode):
-                raise ValueError(f"installed file {relative} of {entry.distribution} is not a regular file")
-            fd = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            with os.fdopen(fd, "rb") as stream:
-                raw = stream.read(size + 1)
-            if len(raw) != size or _recorded_digest(raw) != digest:
-                raise ValueError(f"installed file {relative} of {entry.distribution} differs from its RECORD")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with target.open("xb") as stream:
-                stream.write(raw)
+        _validate_path(entry.target)
+        if entry.relative not in sources:
+            sources[entry.relative] = _read(entry)
+        target = destination / entry.target
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("xb") as stream:
+            stream.write(sources[entry.relative])

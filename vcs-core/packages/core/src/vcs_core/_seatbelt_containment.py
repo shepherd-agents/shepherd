@@ -133,7 +133,13 @@ class SeatbeltContainmentBackend:
             )
 
     def launch(
-        self, profile: str, working_root: Any, command: list[str], *, env: dict[str, str] | None = None
+        self,
+        profile: str,
+        working_root: Any,
+        command: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        input_text: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         """The launch (containment-and-carriers.md §5): `sandbox-exec -p <profile> <command>`."""
         from vcs_core._confined_process import run_confined_process
@@ -142,4 +148,5 @@ class SeatbeltContainmentBackend:
             ["/usr/bin/sandbox-exec", "-p", profile, *command],
             cwd=os.path.realpath(str(working_root)),
             env=env if env is not None else dict(os.environ),
+            input_text=input_text,
         )

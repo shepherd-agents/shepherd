@@ -57,6 +57,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from shepherd_dialect.workspace_control import (
+        AgentSpec,
         Changeset,
         ChangesetStat,
         Flow,
@@ -67,8 +68,10 @@ if TYPE_CHECKING:
         ReadWrite,
         RunOutput,
         ShepherdWorkspace,
+        TaskRepo,
         WorkspaceRun,
         WorkspaceTask,
+        agent,
     )
 
 __version__ = "0.4.0"
@@ -90,6 +93,9 @@ _LAZY: frozenset[str] = frozenset(
         "ReadOnly",
         "ReadWrite",
         "GitRepoGrant",
+        "agent",
+        "AgentSpec",
+        "TaskRepo",
         "Flow",
         "FlowControlClient",
     }
@@ -183,6 +189,9 @@ __all__ = [  # noqa: RUF022
     "ReadOnly",
     "ReadWrite",
     "GitRepoGrant",
+    "agent",
+    "AgentSpec",
+    "TaskRepo",
     "Flow",
     "FlowControlClient",
 ]

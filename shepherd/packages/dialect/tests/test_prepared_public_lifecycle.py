@@ -78,7 +78,7 @@ def _workspace(tmp_path, monkeypatch, contract, *, baseline=True):
         limits=limits,
         profile=SYNTHETIC_PLATFORM["system_profile"],
     )
-    publication = BindingPublicationPolicy(bootstrap.control_root, COMMANDS)
+    publication = BindingPublicationPolicy(bootstrap.control_root, COMMANDS, without_preparation=(COMMANDS[1],))
     store = Store(str(root / ".vcscore"))
     context = build_builtin_substrate_context(store=store, workspace=root, config={"backend": "copy"})
     core = VcsCore(
@@ -186,7 +186,7 @@ def test_admitted_prompt_source_keeps_exact_version_after_selector_moves(tmp_pat
     try:
         version = workspace.tasks.register_source(
             task_id="review", module="review_task", entrypoint="work", source_text=source_v1
-        )
+        ).definition
         workspace.tasks.update_source(
             "review",
             base_version=version.version,
@@ -215,7 +215,7 @@ def test_admitted_prompt_source_keeps_exact_version_after_selector_moves(tmp_pat
 def _register_review_source(workspace, source="def work(repo) -> str: return 'v1'\n"):
     return workspace.tasks.register_source(
         task_id="review", module="review_task", entrypoint="work", source_text=source
-    )
+    ).definition
 
 
 def _admit_review(workspace, version):
@@ -354,64 +354,52 @@ def _run_review_with_claude(workspace, task_ref="review"):
     )
 
 
-def test_claude_source_read_fault_fails_run_before_transport(tmp_path, monkeypatch):
+def _review_spec(instructions):
+    from shepherd import AgentSpec, GitRepo
+
+    return AgentSpec(
+        name="agent_review",
+        instructions=instructions,
+        parameters={"repo": GitRepo, "output_path": str},
+        defaults={"output_path": "index.html"},
+    )
+
+
+def test_claude_refuses_python_before_transport_and_never_reads_its_source(tmp_path, monkeypatch):
     workspace, calls = _claude_fake_transport_workspace(tmp_path, monkeypatch)
-    admissions_closed = []
-    close = prepared_execution.ExecutableTaskAdmission.close
-
-    def close_observed(admission):
-        close(admission)
-        admissions_closed.append(True)
-
-    monkeypatch.setattr(prepared_execution.ExecutableTaskAdmission, "close", close_observed)
-    try:
+    with workspace:
         _register_review_source(workspace)
         with monkeypatch.context() as patch:
             roots = _inject_source_read_fault(patch, "undecodable")
-            with pytest.raises(RunStartError, match="not readable UTF-8 source"):
+            with pytest.raises(RunStartError, match="provider override"):
                 _run_review_with_claude(workspace)
-        failed = workspace.runs.show("@latest")
-        assert failed is not None
-        assert failed.status == "failed"
-        assert failed.error == {"type": "ValueError", "message": "selected task module is not readable UTF-8 source"}
-        assert failed.terminalization.world_disposition == "discarded"
-        assert failed.terminalization.output_publication_status == "not_applicable"
-        assert failed.outputs == {}
-        assert failed.task_executions == ()
         assert calls == {"prompts": [], "launches": 0}
-        assert admissions_closed == [True]
-        assert len(roots) == 1
-        assert not roots[0].exists()
+        assert roots == []
+        assert workspace.runs.show("@latest") is None
         assert workspace.mg.list_orphaned_operations() == ()
-
-        recovered = _run_review_with_claude(workspace)
+        workspace.tasks.register(_review_spec("Generate a report."))
+        recovered = _run_review_with_claude(workspace, "agent_review")
         assert recovered.output().read_text("index.html") == "<h1>selected</h1>"
         assert len(calls["prompts"]) == 1
-        assert "def work(repo) -> str: return 'v1'" in calls["prompts"][0]
-    finally:
-        workspace.close()
+        assert "Generate a report." in calls["prompts"][0]
 
 
-def test_claude_uses_selected_admitted_source_after_selector_moves(tmp_path, monkeypatch):
+def test_claude_uses_exact_admitted_declaration_after_selector_moves(tmp_path, monkeypatch):
     workspace, calls = _claude_fake_transport_workspace(tmp_path, monkeypatch)
-    source_v1 = "raise RuntimeError('HOST_IMPORT_FORBIDDEN')\ndef work(repo) -> str: return 'v1'\n"
-    try:
-        version = _register_review_source(workspace, source_v1)
-        workspace.tasks.update_source(
-            "review",
-            base_version=version.version,
-            module="review_task",
-            entrypoint="work",
-            source_text=source_v1.replace("'v1'", "'v2'"),
-        )
-        run = _run_review_with_claude(workspace, f"review@{version.version}")
+    with workspace:
+        spec = _review_spec("Generate the original report.")
+        task = workspace.tasks.register(spec)
+        updated = workspace.tasks.update("agent_review", _review_spec("Generate the replacement."), base_version="v1")
+        assert task.task_ref == "agent_review@v1"
+        assert updated.task_ref == "agent_review@v2"
+        run = task.run(repo=workspace.git_repo(), placement="jail", runtime={"provider": "claude"})
         assert run.output().read_text("index.html") == "<h1>selected</h1>"
         (prompt,) = calls["prompts"]
-        assert source_v1 in prompt
-        assert "return 'v2'" not in prompt
-        assert "(no source text available)" not in prompt
-    finally:
-        workspace.close()
+        assert spec.contract.canonical_bytes.decode() in prompt
+        assert "Generate the replacement." not in prompt
+        assert '"output_path": "index.html"' in prompt
+        _run_review_with_claude(workspace, "agent_review")
+        assert "Generate the replacement." in calls["prompts"][-1]
 
 
 def _interrupt_prepared_run_at_launch(tmp_path, monkeypatch):
@@ -458,9 +446,7 @@ def test_prepared_host_interrupt_releases_admission_and_allows_next_run(tmp_path
         assert interrupted is not None
         assert admission_closed
         assert workspace.mg.list_orphaned_operations() == ()
-        followup = workspace.run(
-            "review", repo=workspace.git_repo(), placement="advisory", runtime={"provider": "static"}
-        )
+        followup = workspace.propose(repo=workspace.git_repo(), path="recovered.txt", text="ok")
         assert followup.status == "retained"
     finally:
         workspace.close()
@@ -516,7 +502,7 @@ def test_public_prepared_registration_query_restart_and_value_run(tmp_path, monk
             module="work",
             source_text="def work(value: int) -> int: return value + 1\n",
             entrypoint="work",
-        )
+        ).definition
         assert version.task_id == "work"
         assert version.metadata[CEILING_PROVENANCE_METADATA_KEY] == "default"
         assert workspace.tasks.get("work").lock.canonical_bytes == version.lock.canonical_bytes
@@ -577,7 +563,7 @@ def test_public_prepared_readonly_repo_grant_reaches_execution_boundary(tmp_path
             source_text="def work(repo): return repo.read('base.txt').decode()\n",
             entrypoint="work",
             may_default="ReadOnly",
-        )
+        ).definition
         assert version.metadata[CEILING_PROVENANCE_METADATA_KEY] == "explicit"
         run = workspace.run("read", repo=workspace.git_repo(), placement="jail")
         assert run.status == "retained"
@@ -729,12 +715,16 @@ SOURCE = "def work() -> int: return 1\n"
 def test_reopened_registration_reuses_discovery_authority(tmp_path, monkeypatch):
     workspace = _workspace(tmp_path, monkeypatch, VALUE_CONTRACT)
     with workspace:
-        first = workspace.tasks.register_source(task_id="work", module="work", entrypoint="work", source_text=SOURCE)
+        first = workspace.tasks.register_source(
+            task_id="work", module="work", entrypoint="work", source_text=SOURCE
+        ).definition
     with ShepherdWorkspace.discover(tmp_path / "workspace", backend="copy") as reopened:
-        second = reopened.tasks.register_source(task_id="second", module="work", entrypoint="work", source_text=SOURCE)
+        second = reopened.tasks.register_source(
+            task_id="second", module="work", entrypoint="work", source_text=SOURCE
+        ).definition
         updated = reopened.tasks.update_source(
             "work", base_version=first.version, module="work", entrypoint="work", source_text=SOURCE
-        )
+        ).definition
         assert (first.version, second.version, updated.version) == ("v1", "v1", "v2")
         configuration = tmp_path / "workspace/.vcscore/prepared-registration.json"
         configuration.write_bytes(configuration.read_bytes() + b" ")
@@ -754,7 +744,9 @@ def test_registration_returns_own_version_after_intervening_writer(tmp_path, mon
 
     monkeypatch.setattr(prepared_ingress, "register_captured_source", intervening)
     with workspace:
-        first = workspace.tasks.register_source(task_id="work", module="work", entrypoint="work", source_text=SOURCE)
+        first = workspace.tasks.register_source(
+            task_id="work", module="work", entrypoint="work", source_text=SOURCE
+        ).definition
         assert first.version == "v1"
         assert workspace.tasks.get("work").version == "v2"
         assert workspace.tasks.get("work@v1").lock == first.lock
@@ -997,7 +989,9 @@ def test_restarted_registration_recovery_does_not_require_provisioning_bytes(
         if runtime.exists():
             shutil.rmtree(runtime)
         shutil.copytree(tmp_path / "runtime-image", runtime)
-        successor = reopened.tasks.register_source(task_id="next", module="work", entrypoint="work", source_text=SOURCE)
+        successor = reopened.tasks.register_source(
+            task_id="next", module="work", entrypoint="work", source_text=SOURCE
+        ).definition
         assert successor.version == "v1"
         assert reopened.tasks._registration_preparation is owner
         assert owner.runtime is not None
@@ -1005,7 +999,6 @@ def test_restarted_registration_recovery_does_not_require_provisioning_bytes(
 
 def test_registration_inspection_does_not_provision_a_new_host(tmp_path, monkeypatch):
     from shepherd_dialect.workspace_control import registration_host
-    from shepherd_dialect.workspace_control.errors import TaskRegistrationError
 
     workspace = _workspace(tmp_path, monkeypatch, VALUE_CONTRACT)
     workspace.close()
@@ -1020,7 +1013,7 @@ def test_registration_inspection_does_not_provision_a_new_host(tmp_path, monkeyp
     with ShepherdWorkspace.discover(root, backend="copy") as reopened:
         before = reopened.mg.world_oid()
         for operation in (reopened.tasks.inspect_registration, reopened.tasks.resume_registration):
-            with pytest.raises(TaskRegistrationError, match="existing host configuration"):
+            with pytest.raises(ValueError, match="another context"):
                 operation("unknown")
         assert reopened.mg.world_oid() == before
         assert not (root / ".vcscore/prepared-registration.json").exists()
@@ -1053,22 +1046,20 @@ def test_registration_inspection_failure_preserves_original_error_and_identity(t
     assert error.candidate.version == "v1"
 
 
-def test_claude_refuses_changed_utf8_source_before_transport(tmp_path, monkeypatch):
+def test_changed_utf8_source_refused_and_no_provider_fallback(tmp_path, monkeypatch):
     workspace, calls = _claude_fake_transport_workspace(tmp_path, monkeypatch)
     with workspace:
         version = _register_review_source(workspace)
-        with monkeypatch.context() as patch:
+        with _admit_review(workspace, version) as admission, monkeypatch.context() as patch:
             roots = _inject_source_read_fault(patch, "changed")
-            with pytest.raises(RunStartError, match="differs from its admitted image"):
-                _run_review_with_claude(workspace)
-        assert calls == {"prompts": [], "launches": 0}
+            with pytest.raises(ValueError, match="differs from its admitted image"):
+                admission.source_files()
         assert len(roots) == 1
         assert not roots[0].exists()
-        refused = workspace.runs.show("@latest")
-        assert refused.task_version == version.version
-        assert refused.status == "failed"
-        assert refused.task_executions == ()
-        assert refused.outputs == {}
+        with pytest.raises(RunStartError, match="provider override"):
+            _run_review_with_claude(workspace)
+        assert calls == {"prompts": [], "launches": 0}
+        assert workspace.runs.show("@latest") is None
         assert workspace.tasks.resolve("review") == version.lock
 
 
@@ -1085,13 +1076,13 @@ def test_linked_workspace_execution_refuses_before_transport(tmp_path, monkeypat
             entrypoint="work",
             source_text="def work(repo) -> str: return 'unreachable'\n",
             declared_dependencies={"child": child.task_id},
-        )
+        ).definition
 
         def forbidden(*args, **kwargs):
             pytest.fail("linked task reached execution")
 
         monkeypatch.setattr(facade, "enter_retained_admission", forbidden)
-        monkeypatch.setattr(facade, "StaticWorkspaceRuntimeProvider", forbidden)
+        monkeypatch.setattr("shepherd_dialect.workspace_control.agent_dispatch.StaticWorkspaceRuntimeProvider", forbidden)
         kwargs = (
             {} if provider == "python" else {"runtime": {"provider": provider}, "args": {"output_path": "note.txt"}}
         )
@@ -1119,7 +1110,7 @@ def test_inflight_admission_keeps_locked_images_when_active_selector_moves(tmp_p
                 module="review_task",
                 entrypoint="work",
                 source_text=source.replace("v1", "v2"),
-            )
+            ).definition
             assert workspace.tasks.resolve("review") == moved.lock
             assert workspace.mg.world_oid() != selected_world
             assert admission.lock == version.lock

@@ -105,10 +105,6 @@ def value_task(value: int) -> int:
 def custom_task(value: int) -> int:
     return value
 
-@sp.task
-def decorated_note(repo: sp.May[sp.GitRepo, sp.ReadWrite], text: str) -> None:
-    """Framework decoration requires a future qualified adapter."""
-
 def target(value: int) -> int:
     return value
 
@@ -125,16 +121,27 @@ local_task = factory()
 '''
 
 
+_LOCAL_SOURCE = '''
+import shepherd as sp
+
+@sp.task
+def decorated_note(repo: sp.May[sp.GitRepo, sp.ReadWrite], text: str) -> None:
+    """Framework decoration requires a future qualified adapter."""
+'''
+
+
 @pytest.fixture
 def hero_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
     module_dir = tmp_path / "mod"
     module_dir.mkdir()
     (module_dir / "hero_ergo_tasks.py").write_text(_MODULE_SOURCE, encoding="utf-8")
+    (module_dir / "local_tasks.py").write_text(_LOCAL_SOURCE, encoding="utf-8")
     monkeypatch.syspath_prepend(str(module_dir))
     import importlib
     import sys
 
     sys.modules.pop("hero_ergo_tasks", None)
+    sys.modules.pop("local_tasks", None)
     importlib.import_module("hero_ergo_tasks")
     return "hero_ergo_tasks"
 
@@ -164,7 +171,9 @@ def test_callable_registration_refuses_before_prepared_or_selected_state(
     if shape == "plain":
         source = hero_ergo_tasks.plain_note
     elif shape == "decorated":
-        source = hero_ergo_tasks.decorated_note
+        import local_tasks
+
+        source = local_tasks.decorated_note
     elif shape == "main":
         source = define_in_main("def main_task() -> None:\n    pass\n", "main_task")
     else:
@@ -207,7 +216,7 @@ def test_callable_registration_refuses_before_prepared_or_selected_state(
 def test_module_import_path_registers_and_callable_queries_resolve(workspace, hero_module) -> None:
     import hero_ergo_tasks
 
-    version = workspace.tasks.register("hero_ergo_tasks:plain_note")
+    version = workspace.tasks.register("hero_ergo_tasks:plain_note").definition
     assert version.task_id == "hero_ergo_tasks.plain_note"
     assert workspace.tasks.get(hero_ergo_tasks.plain_note).lock == version.lock
     assert workspace.tasks.resolve(hero_ergo_tasks.plain_note) == version.lock
@@ -221,7 +230,7 @@ def test_explicit_source_registers_a_standalone_declaration(workspace) -> None:
         module="standalone_note",
         source_text="def note(value: str) -> str:\n    return value\n",
         entrypoint="note",
-    )
+    ).definition
     assert version.task_id == "standalone.note"
     assert version.import_path == "standalone_note:note"
     assert "shepherd.derived_from_callable" not in version.metadata
@@ -229,10 +238,14 @@ def test_explicit_source_registers_a_standalone_declaration(workspace) -> None:
 
 @pytest.mark.prepared_native
 def test_decorated_wrapped_and_local_module_declarations_refuse(workspace, hero_module) -> None:
-    for name in ("decorated_note", "wrapped", "local_task"):
+    for module, name in (
+        ("local_tasks", "decorated_note"),
+        ("hero_ergo_tasks", "wrapped"),
+        ("hero_ergo_tasks", "local_task"),
+    ):
         with pytest.raises(TaskRegistrationOutcomeError):
-            workspace.tasks.register(f"hero_ergo_tasks:{name}")
-        assert workspace.tasks.get(f"hero_ergo_tasks.{name}") is None
+            workspace.tasks.register(f"{module}:{name}")
+        assert workspace.tasks.get(f"{module}.{name}") is None
 
 
 @pytest.mark.prepared_native
@@ -240,7 +253,7 @@ def test_decorated_wrapped_and_local_module_declarations_refuse(workspace, hero_
 def test_registered_callable_reference_runs_the_selected_import_path(workspace, hero_module) -> None:
     import hero_ergo_tasks
 
-    version = workspace.tasks.register("hero_ergo_tasks:value_task")
+    version = workspace.tasks.register("hero_ergo_tasks:value_task").definition
     run = workspace.run(hero_ergo_tasks.value_task, args={"value": 4}, placement="jail")
     assert run.status == "retained"
     execution = run.record.task_executions[0]
@@ -251,8 +264,9 @@ def test_registered_callable_reference_runs_the_selected_import_path(workspace, 
 
 def test_task_id_for_callable_matches_default_lookup_identity(hero_module: str) -> None:
     import hero_ergo_tasks
+    import local_tasks
 
-    assert task_id_for_callable(hero_ergo_tasks.decorated_note) == "hero_ergo_tasks.decorated_note"
+    assert task_id_for_callable(local_tasks.decorated_note) == "local_tasks.decorated_note"
     assert coerce_task_ref(hero_ergo_tasks.plain_note) == "hero_ergo_tasks.plain_note"
 
 

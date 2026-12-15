@@ -202,7 +202,7 @@ def test_alias_elaboration_and_default_order():
 
     namespace = {}
     exec(
-        "from typing import TypeVar\nfrom typing_extensions import TypeAliasType\n"
+        "from typing import TypeVar\ntry:\n    from typing import TypeAliasType\nexcept ImportError:\n    from typing_extensions import TypeAliasType\n"
         "T = TypeVar('T')\nValues = TypeAliasType('Values', dict[str, tuple[T, ...]], type_params=(T,))\n"
         "def work(value: Values[int] = {'z': (3,), 'a': (1,)}) -> int: pass",
         namespace,

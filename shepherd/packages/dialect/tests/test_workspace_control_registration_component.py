@@ -135,9 +135,9 @@ def test_task_register_publishes_versioned_selected_task_ledger(registration, tm
     ws = state.workspace
     source = _import_source(tmp_path, monkeypatch)
     _expect(state, policy="ReadOnly")
-    v1 = ws.tasks.register(source, may_default="ReadOnly", metadata={"owner": "tests"})
+    v1 = ws.tasks.register(source, may_default="ReadOnly", metadata={"owner": "tests"}).definition
     _expect(state, policy="ReadWrite")
-    v2 = ws.tasks.update(v1.task_id, source, base_version=v1.version, may_default="ReadWrite")
+    v2 = ws.tasks.update(v1.task_id, source, base_version=v1.version, may_default="ReadWrite").definition
     assert v1.task_id == "registration_tasks.work"
     assert v1.version == "v1"
     assert v1.artifact_digest == v1.artifact.digest
@@ -156,14 +156,14 @@ def test_task_update_rejects_missing_or_stale_base_version(registration, tmp_pat
     ws = state.workspace
     source = _import_source(tmp_path, monkeypatch)
     _expect(state, policy="ReadOnly")
-    v1 = ws.tasks.register(source, may_default="ReadOnly")
+    v1 = ws.tasks.register(source, may_default="ReadOnly").definition
     _expect(state)
     before = _selected(state)
     with pytest.raises(TaskRegistrationError) as refusal:
         ws.tasks.update(v1.task_id, source, base_version="v404")
     assert "task update requires the exact active base version" in _refusal_detail(refusal.value)
     assert _selected(state) == before
-    v2 = ws.tasks.update(v1.task_id, source, base_version=v1.version)
+    v2 = ws.tasks.update(v1.task_id, source, base_version=v1.version).definition
     assert v2.version == "v2"
     assert ws.tasks.get(v1.task_id) == v2
     before = _selected(state)
@@ -178,11 +178,11 @@ def test_update_source_derives_from_active_base_and_rejects_stale_base(registrat
     ws = state.workspace
     _expect(state, policy="ReadWrite")
     options = {"module": "registration_tasks", "entrypoint": "work", "source_text": _SOURCE, "may_default": "ReadWrite"}
-    v1 = ws.tasks.register_source(task_id="source_update.repair", **options)
+    v1 = ws.tasks.register_source(task_id="source_update.repair", **options).definition
     source_v2 = _SOURCE + "# updated source\n"
     options.update(module="registration_tasks_v2", source_text=source_v2)
     _expect(state, module="registration_tasks_v2", source=source_v2, policy="ReadWrite")
-    v2 = ws.tasks.update_source(v1.task_id, base_version=v1.version, **options)
+    v2 = ws.tasks.update_source(v1.task_id, base_version=v1.version, **options).definition
     assert v2.version == "v2"
     assert v2.base_version == "v1"
     assert ws.tasks.get(v1.task_id) == v2
@@ -205,7 +205,7 @@ def test_grant_join_and_no_grant_default_from_import_paths(registration, grant_m
         ("no_grant", "ReadWrite", "default"),
     ]:
         _expect(state, module=grant_module, entrypoint=name, source=source, declaration=getattr(module, name))
-        version = state.workspace.tasks.register(f"{grant_module}:{name}", task_id=f"ceiling.{name}")
+        version = state.workspace.tasks.register(f"{grant_module}:{name}", task_id=f"ceiling.{name}").definition
         assert version.may_default == expected
         assert version.metadata["shepherd.ceiling_provenance"] == provenance
         assert "shepherd.derived_from_callable" not in version.metadata
@@ -216,6 +216,6 @@ def test_register_source_records_ceiling_provenance_but_no_callable_origin(regis
     _expect(registration)
     version = registration.workspace.tasks.register_source(
         task_id="src.only", module="registration_tasks", entrypoint="work", source_text=_SOURCE
-    )
+    ).definition
     assert version.metadata["shepherd.ceiling_provenance"] == "derived"
     assert "shepherd.derived_from_callable" not in version.metadata

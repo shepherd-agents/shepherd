@@ -98,6 +98,7 @@ def list_tasks(
                 version=version.version,
                 status=cast("TaskVersionStatus", version.status),
                 import_path=version.import_path,
+                kind=version.kind,
                 task_revision_digest=version.task_revision_digest,
             )
         )

@@ -48,6 +48,10 @@ class BindingPublicationPolicy:
 
     control_root: Path
     commands: tuple[tuple[str, str], ...]
+    # A second exact profile is host policy. When configured, the primary
+    # profile requires independent bootstrap authority and the alternate
+    # never carries it, even after lazy provisioning.
+    without_preparation: tuple[tuple[str, str], ...] | None = None
 
     def __post_init__(self) -> None:
         if type(self.commands) is not tuple or not 1 <= len(self.commands) <= 8:
@@ -61,6 +65,10 @@ class BindingPublicationPolicy:
                 raise ValueError("invalid publication binding command")
         if len({pair[0] for pair in self.commands}) != len(self.commands):
             raise ValueError("publication bindings must be distinct")
+        if self.without_preparation is not None:
+            BindingPublicationPolicy(self.control_root, self.without_preparation)
+            if self.commands == self.without_preparation or not set(self.without_preparation) < set(self.commands):
+                raise ValueError("alternate commands require a distinct, exact host-selected subset")
         object.__setattr__(self, "control_root", Path(self.control_root).absolute())
 
 
@@ -192,6 +200,30 @@ class PreparedBindingsCapability:
         if actual != expected:
             raise ValueError("publication changes an unconfigured binding")
 
+    def _commands_for(self, history: OperationJournalHistory) -> tuple[tuple[str, str], ...]:
+        """Resolve the exact immutable command set captured at admission."""
+        publication = history.tip.payload["causal_links"]["publication"]
+        commands = self._policy.commands
+        alternate = self._policy.without_preparation
+        if alternate is not None and publication["preparation"] is None:
+            commands = alternate
+        if publication["commands"] != self._command_identity(commands):
+            raise PermissionError("publication binding configuration changed")
+        return commands
+
+    def admitted_preparation(self, reference: str) -> dict[str, Any] | None:
+        """Read the exact recorded profile without issuing bootstrap authority."""
+        history = self._history(reference)
+        self._commands_for(history)
+        value = history.tip.payload["causal_links"]["publication"]["preparation"]
+        return None if value is None else dict(value)
+
+    def _require_preparation(self, reference: str) -> None:
+        if self._policy.without_preparation is not None:
+            recorded = self.admitted_preparation(reference)
+            if recorded is not None and configured_bootstrap(self._owner) != recorded:
+                raise PermissionError("recorded bootstrap configuration changed or is unavailable")
+
     def _admit(self, reference: str | None = None) -> int:
         owner = self._owner
         self._check_context()
@@ -215,8 +247,7 @@ class PreparedBindingsCapability:
         items = []
         for owned in allowed:
             history = self._history(owned)
-            if history.tip.payload["causal_links"]["publication"]["commands"] != self._command_identity():
-                raise PermissionError("publication binding configuration changed")
+            self._commands_for(history)
             terminal = _terminal_history(manager, owned)
             if terminal is not None:
                 from vcs_core._world_operation_journal import OperationJournalStore
@@ -261,9 +292,9 @@ class PreparedBindingsCapability:
             raise ValueError(f"publication driver requires {name}")
         return value
 
-    def _command_identity(self) -> list[list[str]]:
+    def _command_identity(self, commands: tuple[tuple[str, str], ...]) -> list[list[str]]:
         values = []
-        for binding, command in self._policy.commands:
+        for binding, command in commands:
             resolved, _ = self._driver(binding)
             identity = self._owner._world_storage().store(self._driver_attribute(resolved, "store_id")).identity
             values.append(
@@ -280,10 +311,18 @@ class PreparedBindingsCapability:
         return values
 
     def begin(
-        self, operation_id: str, *, expected_world_oid: str | None, request_bytes: bytes
+        self,
+        operation_id: str,
+        *,
+        expected_world_oid: str | None,
+        request_bytes: bytes,
+        without_preparation: bool = False,
     ) -> BindingPublicationReceipt:
         """Admit complete input once, before staging; retries only inspect identical input."""
         reference = self._ref(operation_id)
+        commands = self._policy.without_preparation if without_preparation else self._policy.commands
+        if type(without_preparation) is not bool or commands is None:
+            raise PermissionError("publication profile is outside host configuration")
         if expected_world_oid is not None and (
             type(expected_world_oid) is not str or re.fullmatch(r"[0-9a-f]{40}", expected_world_oid) is None
         ):
@@ -299,7 +338,8 @@ class PreparedBindingsCapability:
             ):
                 prior = self._history(reference)
                 if (
-                    prior.tip.request_bytes != request_bytes
+                    self._commands_for(prior) != commands
+                    or prior.tip.request_bytes != request_bytes
                     or prior.tip.payload["input_world_oid"] != expected_world_oid
                 ):
                     raise ValueError("publication operation ID reused for changed input")
@@ -308,9 +348,11 @@ class PreparedBindingsCapability:
                 raise RuntimeError("publication owner is busy")
             if owner.world_oid() != expected_world_oid:
                 raise ValueError("stale publication input world")
-            for binding, _command in self._policy.commands:
-                self._driver(binding)
-            bootstrap = configured_bootstrap(owner)
+            bootstrap = None if without_preparation else configured_bootstrap(owner)
+            if self._policy.without_preparation is not None and not without_preparation and bootstrap is None:
+                raise PermissionError("primary publication profile requires bootstrap authority")
+            if bootstrap is not None and bootstrap["artifact_binding"] in dict(self._policy.without_preparation or ()):
+                raise PermissionError("preparation artifact cannot belong to unprepared profile")
             manager.open_operation_journal(
                 operation_id=reference,
                 operation_kind=_KIND,
@@ -321,7 +363,7 @@ class PreparedBindingsCapability:
                     "publication": {
                         "context_id": self._context,
                         "workspace": str(Path(owner._repo_path).resolve()),
-                        "commands": self._command_identity(),
+                        "commands": self._command_identity(commands),
                         "preparation": bootstrap,
                     }
                 },
@@ -449,7 +491,8 @@ class PreparedBindingsCapability:
 
         if type(image_refs) is not tuple or len(image_refs) > 2 or any(type(i) is not FileImageRef for i in image_refs):
             raise ValueError("binding read requires at most two exact image references")
-        self._history(reference)
+        if binding not in dict(self._commands_for(self._history(reference))):
+            raise PermissionError("binding is outside publication authority")
         item = self._candidate(reference, binding)
         if item is None:
             return None
@@ -515,10 +558,10 @@ class PreparedBindingsCapability:
         may conservatively retain cleanup responsibility without rehashing an
         entire runtime image on every inspection or cancellation.
         """
-        self._history(reference)
+        commands = self._commands_for(self._history(reference))
         manager = self._owner._world_storage()
         present = []
-        for binding, _command in self._policy.commands:
+        for binding, _command in commands:
             resolved, _ = self._driver(binding)
             store = manager.store(self._driver_attribute(resolved, "store_id"))
             if candidate_ref(reference, binding, "primary") in store.repo.references:
@@ -533,6 +576,9 @@ class PreparedBindingsCapability:
         with owner._lock, owner._patch_manager.guard(), owner._world_storage()._publication_ownership.hold():
             self._admit(reference)
             history = self._history(reference)
+            self._require_preparation(reference)
+            if binding not in dict(self._commands_for(history)):
+                raise PermissionError("binding is outside publication authority")
             if history.tip.payload["status"] != "opened":
                 raise ValueError("publication no longer accepts staging")
             if reference not in self._live:
@@ -591,6 +637,8 @@ class PreparedBindingsCapability:
         with owner._lock, owner._patch_manager.guard(), owner._world_storage()._publication_ownership.hold():
             self._admit(reference)
             history = self._history(reference)
+            self._require_preparation(reference)
+            commands = self._commands_for(history)
             if reference not in self._live and history.tip.payload["status"] in {"opened", "prepared"}:
                 raise PermissionError("explicitly resume the operation before publication after owner loss")
             if history.tip.payload["status"] == "opened":
@@ -598,7 +646,7 @@ class PreparedBindingsCapability:
                 manager = owner._world_storage()
                 heads = {} if base is None else manager.read_world(base).snapshot.by_binding()
                 builder = OperationFinalBuilder(reference)
-                for binding, _command in self._policy.commands:
+                for binding, _command in commands:
                     item = self._candidate(reference, binding)
                     if item is None:
                         raise ValueError("publication requires every configured candidate")
@@ -616,7 +664,7 @@ class PreparedBindingsCapability:
                         candidate.store_id, binding=binding, head=candidate.head, role=role
                     )
                 for binding, head in heads.items():
-                    if binding not in dict(self._policy.commands):
+                    if binding not in dict(commands):
                         assert base is not None
                         builder.select_unchanged(
                             plan=manager.plan_unchanged_selection(
@@ -682,6 +730,8 @@ class PreparedBindingsCapability:
         owner = self._owner
         with owner._lock, owner._patch_manager.guard(), owner._world_storage()._publication_ownership.hold():
             self._admit(reference)
+            if self._history(reference).tip.payload["status"] in {"opened", "prepared"}:
+                self._require_preparation(reference)
             if self._history(reference).family == "open":
                 self._live.add(reference)
             return self._complete(reference)

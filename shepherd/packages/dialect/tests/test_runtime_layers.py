@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import tarfile
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -18,7 +19,7 @@ from vcs_core.file_images import capture_file_image
 from shepherd_dialect.workspace_control import _runtime_packages as packages
 from shepherd_dialect.workspace_control import preparation_runtime, runtime_release
 from shepherd_dialect.workspace_control._runtime_packages import (
-    SelectedEntry,
+    GUEST_FILES,
     copy_runtime_packages,
     runtime_modules,
     select_runtime_packages,
@@ -259,27 +260,6 @@ def _record(raw: bytes) -> str:
     return base64.urlsafe_b64encode(hashlib.sha256(raw).digest()).rstrip(b"=").decode()
 
 
-def test_installed_files_are_copied_only_when_they_match_their_record(tmp_path: Path) -> None:
-    site = tmp_path / "site"
-    (site / "pkg").mkdir(parents=True)
-    (site / "pkg/__init__.py").write_bytes(b"value = 1\n")
-    entry = SelectedEntry("pkg-dist", "pkg", site / "pkg", (("pkg/__init__.py", _record(b"value = 1\n"), 10),))
-    copy_runtime_packages((entry,), tmp_path / "out")
-    assert (tmp_path / "out/pkg/__init__.py").read_bytes() == b"value = 1\n"
-    (site / "pkg/__init__.py").write_bytes(b"value = 2\n")
-    with pytest.raises(ValueError, match="differs from its RECORD"):
-        copy_runtime_packages((entry,), tmp_path / "again")
-
-
-def test_editable_sources_are_copied_without_bytecode(tmp_path: Path) -> None:
-    source = tmp_path / "src/pkg"
-    (source / "__pycache__").mkdir(parents=True)
-    (source / "__init__.py").write_text("x = 1\n")
-    (source / "__pycache__/x.pyc").write_bytes(b"compiled")
-    copy_runtime_packages((SelectedEntry("pkg", "pkg", source, None),), tmp_path / "out")
-    assert sorted(path.name for path in (tmp_path / "out/pkg").iterdir()) == ["__init__.py"]
-
-
 def _dist(root: Path, name: str, files: dict[str, bytes]) -> importlib.metadata.Distribution:
     info = root / f"{name}-1.0.dist-info"
     info.mkdir(parents=True)
@@ -295,29 +275,11 @@ def _dist(root: Path, name: str, files: dict[str, bytes]) -> importlib.metadata.
     return importlib.metadata.PathDistribution(info)
 
 
-def test_selection_reads_records_and_refuses_collisions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    site = tmp_path / "site"
-    found = {
-        "alpha": _dist(site, "alpha", {"alpha/__init__.py": b"a\n", "alpha.libs/libx.so": b"lib"}),
-        "beta": _dist(site, "beta", {"beta.py": b"b\n"}),
-        "gamma": _dist(tmp_path / "other", "gamma", {"alpha/__init__.py": b"g\n"}),
-    }
-    monkeypatch.setattr(packages.importlib.metadata, "distribution", found.__getitem__)
-    selection = select_runtime_packages(("alpha", "beta"), ())
-    assert [entry.name for entry in selection] == ["alpha", "alpha.libs", "beta.py"]
-    assert runtime_modules(selection) == ("alpha", "beta")
-    with pytest.raises(ValueError, match="provided by both"):
-        select_runtime_packages(("alpha", "gamma"), ())
-
-
 @pytest.fixture
 def public_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    files = {f"{module}/__init__.py": b"value = 1\n" for module in packages.BUNDLE_MODULES.values()}
+    files = dict.fromkeys(GUEST_FILES.values(), b"value = 1\n")
     files.update(
-        {
-            f"{module}/__init__.py": b"optional\n"
-            for module in ("shepherd_export", "shepherd_providers", "shepherd_contexts", "shepherd_citation_checker")
-        }
+        {"shepherd_export/__init__.py": b"optional\n", "shepherd_dialect/workspace_control/workspace.py": b"client\n"}
     )
     found = {"shepherd-ai": _dist(tmp_path / "site", "shepherd-ai", files)}
 
@@ -330,126 +292,141 @@ def public_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     return found
 
 
-def test_public_bundle_selects_existing_modules_with_real_record_owner(public_bundle, tmp_path: Path) -> None:
-    selection = select_runtime_packages(tuple(name for name in packages.BUNDLE_MODULES if name != "shepherd"))
-    assert runtime_modules(selection) == tuple(sorted(packages.BUNDLE_MODULES.values()))
-    assert {entry.distribution for entry in selection} == {"shepherd-ai"}
-    copy_runtime_packages(selection, tmp_path / "copy")
-    assert sorted(path.name for path in (tmp_path / "copy").iterdir()) == list(runtime_modules(selection))
+def test_public_bundle_selects_exact_inventory_with_real_record_owner(public_bundle, tmp_path: Path) -> None:
+    selection = select_runtime_packages()
+    assert runtime_modules(selection) == ("shepherd", "shepherd_dialect", "shepherd_runtime")
+    assert all(entry.expected == (_record(b"value = 1\n"), 10) for entry in selection)
+    copy_runtime_packages(selection, tmp_path)
+    copied = {
+        p.relative_to(tmp_path).as_posix()
+        for d in ("packages", "worker")
+        for p in (tmp_path / d).rglob("*")
+        if p.is_file()
+    }
+    assert copied == GUEST_FILES.keys()
+    assert all((tmp_path / file).read_bytes() == b"value = 1\n" for file in copied)
 
 
-@pytest.mark.parametrize("individual", tuple(packages.BUNDLE_MODULES))
+@pytest.mark.parametrize("individual", packages._COMPONENTS)
 def test_public_bundle_refuses_mixed_workspace_metadata(public_bundle, tmp_path: Path, individual: str) -> None:
-    public_bundle[individual] = _dist(tmp_path / "individual", individual, {"other/__init__.py": b"mixed\n"})
+    public_bundle[individual] = _dist(tmp_path / "other", individual, {"other/__init__.py": b"mixed"})
     with pytest.raises(ValueError, match="mixes shepherd-ai and individual"):
-        select_runtime_packages(("vcs-core",), ())
+        select_runtime_packages()
 
 
-def test_public_bundle_refuses_incomplete_record(public_bundle) -> None:
-    bundle = public_bundle["shepherd-ai"]
-    record = Path(str(bundle.locate_file("shepherd-ai-1.0.dist-info/RECORD")))
-    record.write_text(
-        "\n".join(line for line in record.read_text().splitlines() if not line.startswith("vcs_core/")) + "\n"
-    )
-    with pytest.raises(ValueError, match="missing package vcs_core"):
-        select_runtime_packages(("vcs-core",), ())
+@pytest.mark.parametrize("mode", ["omit", "duplicate", "unhashed"])
+def test_public_bundle_refuses_incomplete_record(public_bundle, mode):
+    record = Path(str(public_bundle["shepherd-ai"].locate_file("shepherd-ai-1.0.dist-info/RECORD")))
+    first, *rest = record.read_text().splitlines()
+    if mode == "duplicate":
+        rest.extend([first, first])
+    if mode == "unhashed":
+        rest.append(first.split(",")[0] + ",,")
+    record.write_text("\n".join(rest) + "\n")
+    with pytest.raises(ValueError, match="RECORD"):
+        select_runtime_packages()
 
 
-def test_public_bundle_tampered_selected_bytes_refuse_copy(public_bundle, tmp_path: Path) -> None:
-    selection = select_runtime_packages(("vcs-core",), ())
-    Path(str(public_bundle["shepherd-ai"].locate_file("vcs_core/__init__.py"))).write_bytes(b"value = 2\n")
+@pytest.mark.parametrize("target", list(GUEST_FILES))
+def test_public_bundle_tampered_selected_bytes_refuse_copy(public_bundle, tmp_path: Path, target: str):
+    selection = select_runtime_packages()
+    source = Path(str(public_bundle["shepherd-ai"].locate_file(GUEST_FILES[target])))
+    source.write_bytes(b"value = 2\n")
     with pytest.raises(ValueError, match="differs from its RECORD"):
-        copy_runtime_packages(selection, tmp_path / "copy")
+        copy_runtime_packages(selection, tmp_path)
 
 
-def test_public_bundle_missing_recorded_nested_file_refuses_copy(public_bundle, tmp_path: Path) -> None:
-    bundle = public_bundle["shepherd-ai"]
-    record = Path(str(bundle.locate_file("shepherd-ai-1.0.dist-info/RECORD")))
-    raw = b"required = True\n"
-    record.write_text(record.read_text() + f"vcs_core/required.py,sha256={_record(raw)},{len(raw)}\n")
-    selection = select_runtime_packages(("vcs-core",), ())
-    assert any(path == "vcs_core/required.py" for entry in selection for path, _, _ in entry.files)
-    with pytest.raises(ValueError, match="is missing"):
-        copy_runtime_packages(selection, tmp_path / "copy")
+@pytest.mark.parametrize("damage", ["missing", "file-link", "directory-link"])
+def test_worker_sources_require_regular_files(public_bundle, tmp_path: Path, damage):
+    source = Path(str(public_bundle["shepherd-ai"].locate_file("shepherd_runtime/nucleus/handles.py")))
+    if damage == "directory-link":
+        original = source.parent.rename(tmp_path / "real")
+        source.parent.parent.joinpath("nucleus").symlink_to(original, target_is_directory=True)
+    else:
+        source.unlink()
+        if damage == "file-link":
+            target = tmp_path / "target"
+            target.write_bytes(b"value = 1\n")
+            source.symlink_to(target)
+    with pytest.raises(ValueError, match=r"is missing|not a regular file|link"):
+        copy_runtime_packages(select_runtime_packages(), tmp_path)
 
 
-def test_this_environment_selects_the_whole_runtime_closure() -> None:
-    modules = runtime_modules(select_runtime_packages())
-    for name in ("shepherd", "shepherd_dialect", "vcs_core", "pygit2", "pydantic_core", "_cffi_backend", "click"):
-        assert name in modules
-    assert "psutil" not in modules
+def test_component_versions_must_match(tmp_path, monkeypatch):
+    found = {name: _dist(tmp_path / name, name, {"example.py": b""}) for name in packages._INDIVIDUAL}
+    info = tmp_path / "shepherd-runtime/shepherd-runtime-1.0.dist-info/METADATA"
+    info.write_text(info.read_text().replace("Version: 1.0", "Version: 2.0"))
+
+    def distribution(name):
+        if name not in found:
+            raise importlib.metadata.PackageNotFoundError(name)
+        return found[name]
+
+    monkeypatch.setattr(packages.importlib.metadata, "distribution", distribution)
+    with pytest.raises(ValueError, match="mixes Shepherd component versions"):
+        select_runtime_packages()
 
 
-def test_registration_requires_a_matching_cpython_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The interpreter check is under test, not this host's pinned-release lookup.
-    monkeypatch.setattr(preparation_runtime, "current_release", lambda: runtime_release.RELEASES["linux", "aarch64"])
-    monkeypatch.setattr(preparation_runtime.platform, "python_implementation", lambda: "PyPy")
-    with pytest.raises(ValueError, match=r"CPython 3\.12"):
+def test_this_environment_selects_the_exact_worker_files(tmp_path: Path):
+    selection = select_runtime_packages()
+    assert runtime_modules(selection) == ("shepherd", "shepherd_dialect", "shepherd_runtime")
+    copy_runtime_packages(selection, tmp_path)
+    assert {p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*") if p.is_file()} == GUEST_FILES.keys()
+    for entry in selection:
+        assert (tmp_path / entry.target).read_bytes() == (entry.root / entry.relative).read_bytes()
+
+
+@pytest.mark.parametrize("minor", [11, 12, 13, 14])
+def test_controller_does_not_select_the_guest_abi(monkeypatch, minor):
+    release = runtime_release.RELEASES["linux", "aarch64"]
+    monkeypatch.setattr(preparation_runtime, "current_release", lambda: release)
+    monkeypatch.setattr(preparation_runtime.sys, "version_info", (3, minor, 0))
+    assert preparation_runtime.runtime_platform()["abi"] == "cpython-312-aarch64-linux-gnu"
+    monkeypatch.setattr(
+        preparation_runtime, "current_release", lambda: replace(release, abi="cpython-313-aarch64-linux-gnu")
+    )
+    with pytest.raises(ValueError, match="unsupported prepared artifact platform"):
         preparation_runtime.runtime_platform()
 
 
-def test_assembly_combines_layer_packages_and_worker(release, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_registration_requires_a_supported_cpython(monkeypatch):
+    monkeypatch.setattr(preparation_runtime, "current_release", lambda: runtime_release.RELEASES["linux", "aarch64"])
+    monkeypatch.setattr(preparation_runtime.platform, "python_implementation", lambda: "PyPy")
+    with pytest.raises(ValueError, match="CPython"):
+        preparation_runtime.runtime_platform()
+
+
+def test_assembly_combines_layer_packages_and_worker(release, tmp_path: Path, monkeypatch):
     _pinned, archive = release
     install_interpreter_layer(archive)
-    site = tmp_path / "site"
-    (site / "pkg").mkdir(parents=True)
-    (site / "pkg/__init__.py").write_bytes(b"value = 1\n")
-    selection = (SelectedEntry("pkg-dist", "pkg", site / "pkg", (("pkg/__init__.py", _record(b"value = 1\n"), 10),)),)
-    monkeypatch.setattr(preparation_runtime, "select_runtime_packages", lambda: selection)
     facts = {"system_profile": preparation_runtime.PROFILE}
     monkeypatch.setattr(preparation_runtime, "runtime_platform", lambda: facts)
     image = preparation_runtime.assemble_preparation_runtime(tmp_path / "image")
     paths = {entry["path"]: entry for entry in image.manifest.entries()}
     assert paths["runtime/bin/python3.12"]["mode"] == 0o555
     assert paths["runtime/lib/python3.12/os.py"]["mode"] == 0o444
-    assert "packages/pkg/__init__.py" in paths
-    assert "worker/declaration_worker.py" in paths
+    assert {
+        name for name, entry in paths.items() if entry["kind"] == "file" and not name.startswith("runtime/")
+    } == GUEST_FILES.keys()
     with pytest.raises(ValueError, match="fresh destination"):
         preparation_runtime.assemble_preparation_runtime(tmp_path / "image")
 
 
 @pytest.mark.parametrize("escape", ["pkg/../../escaped.py", "/abs/escaped.py", "pkg\\x.py"])
-def test_record_paths_outside_the_installation_root_are_refused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, escape: str
-) -> None:
-    """A RECORD row that leaves the installation root refuses selection.
-
-    ``importlib.metadata`` drops rows whose files do not exist, so each escaping target is
-    created first; the refusal must come from the selection rule, not from an absent file.
-    """
-    site = tmp_path / "site"
-    found = {"pkg": _dist(site, "pkg", {"pkg/__init__.py": b"ok\n"})}
-    target = Path(escape) if escape.startswith("/") else site / escape
-    if escape.startswith("/"):
-        target = tmp_path / "abs" / "escaped.py"
-        escape = str(target)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(b"x")
-    record = site / "pkg-1.0.dist-info/RECORD"
+def test_record_paths_outside_the_installation_root_are_refused(public_bundle, escape):
+    record = Path(str(public_bundle["shepherd-ai"].locate_file("shepherd-ai-1.0.dist-info/RECORD")))
     record.write_text(record.read_text() + f"{escape},sha256={_record(b'x')},1\n")
-    monkeypatch.setattr(packages.importlib.metadata, "distribution", found.__getitem__)
-    assert any(str(file) == escape for file in found["pkg"].files), "the escaping row must reach the selector"
-    with pytest.raises(ValueError, match="outside its installation root"):
-        select_runtime_packages(("pkg",), ())
-
-
-def test_a_missing_installed_file_refuses_rather_than_raising_an_os_error(tmp_path: Path) -> None:
-    site = tmp_path / "site"
-    (site / "pkg").mkdir(parents=True)
-    entry = SelectedEntry("pkg-dist", "pkg", site / "pkg", (("pkg/gone.py", _record(b"x"), 1),))
-    with pytest.raises(ValueError, match="is missing"):
-        copy_runtime_packages((entry,), tmp_path / "out")
-    assert not (tmp_path / "out/pkg/gone.py").exists()
-
-
-def test_a_copied_file_never_lands_outside_the_destination(tmp_path: Path) -> None:
-    site = tmp_path / "site"
-    (site / "pkg").mkdir(parents=True)
-    (site / "escaped.py").write_bytes(b"x")
-    entry = SelectedEntry("pkg-dist", "pkg", site / "pkg", (("pkg/../escaped.py", _record(b"x"), 1),))
     with pytest.raises(ValueError, match="escapes its installation root"):
-        copy_runtime_packages((entry,), tmp_path / "out")
-    assert not (tmp_path / "escaped.py").exists()
+        select_runtime_packages()
+
+
+def test_copied_files_exact_selection(public_bundle, tmp_path):
+    first, *rest = select_runtime_packages()
+    bad = replace(first, target="worker/../../escaped.py")
+    for entries in (tuple(rest), (bad, *rest), (first, first, *rest)):
+        with pytest.raises(ValueError, match="inventory"):
+            copy_runtime_packages(entries, tmp_path)
+    assert not (tmp_path / "worker").exists()
 
 
 def test_an_import_hook_editable_install_is_named_in_its_refusal(tmp_path: Path) -> None:
@@ -509,14 +486,10 @@ def test_the_linux_ca_bundle_copied_is_the_one_verified(tmp_path: Path) -> None:
     assert certificate.read_bytes() == b"updated by the host"
 
 
-def test_a_runtime_package_named_like_the_standard_library_refuses(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Packages follow the standard library on the path, so a stdlib-named package would be unreachable."""
-    found = {"shadow": _dist(tmp_path / "site", "shadow", {"queue/__init__.py": b"x = 1\n"})}
-    monkeypatch.setattr(packages.importlib.metadata, "distribution", found.__getitem__)
+def test_a_runtime_package_named_like_the_target_standard_library_refuses(public_bundle, monkeypatch):
+    monkeypatch.setitem(GUEST_FILES, "packages/queue/__init__.py", GUEST_FILES["packages/shepherd/__init__.py"])
     with pytest.raises(ValueError, match="standard-library name"):
-        select_runtime_packages(("shadow",), ())
+        select_runtime_packages()
 
 
 def test_verify_detects_same_size_layer_drift_and_repair(release) -> None:
@@ -563,7 +536,7 @@ def test_cold_download_uses_pinned_url_and_reuses_cache(release, monkeypatch: py
 
 @pytest.mark.parametrize("failure", ["layer", "distribution", "assembly", "launch", None])
 def test_preflight_reports_first_failed_stage_and_cleans_private_runtime(
-    release, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None
+    release, public_bundle, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None
 ) -> None:
     """Real copy, record and worker verification. Substitute the host and launcher only."""
     from shepherd_dialect.workspace_control import runtime_readiness as readiness
@@ -573,14 +546,9 @@ def test_preflight_reports_first_failed_stage_and_cleans_private_runtime(
         install_interpreter_layer(archive)
     else:
         assert not runtime_release.default_layer_root().exists()
-    site = tmp_path / "site"
-    found = {"sample": _dist(site, "sample", {"sample.py": b"n = 1\n"})}
-    monkeypatch.setattr(packages.importlib.metadata, "distribution", found.__getitem__)
-    monkeypatch.setattr(
-        preparation_runtime, "select_runtime_packages", lambda: select_runtime_packages(("sample",), ())
-    )
+    member = GUEST_FILES["packages/shepherd/__init__.py"]
     if failure == "distribution":
-        (site / "sample.py").write_bytes(b"n = 2\n")
+        (tmp_path / "site" / member).write_bytes(b"value = 2\n")
     facts = {"system_profile": preparation_runtime.PROFILE, "abi": "cpython-312-darwin", "python_version": "3.12.13"}
     monkeypatch.setattr(readiness, "require_prepared_host", lambda: facts)
     if failure == "assembly":
@@ -599,7 +567,7 @@ def test_preflight_reports_first_failed_stage_and_cleans_private_runtime(
         assert root.is_absolute()
         assert root.is_relative_to(scratch.resolve())
         assert root.parent.stat().st_mode & 0o077 == 0
-        assert (root / "packages/sample.py").read_bytes() == b"n = 1\n"
+        assert (root / "packages/shepherd/__init__.py").read_bytes() == b"value = 1\n"
         assert (root / preparation_runtime.BOOTSTRAP).is_file()
         if failure == "launch":
             raise RuntimeError("launch refused")
@@ -626,5 +594,5 @@ def test_preflight_reports_first_failed_stage_and_cleans_private_runtime(
     assert all(checks[name].ok is True for name in ordered[:failed_index])
     assert all(checks[name].ok is None for name in ordered[failed_index + 1 :])
     if failure == "distribution":
-        assert "sample.py" in checks[stage].detail
+        assert member in checks[stage].detail
         assert "RECORD" in checks[stage].detail

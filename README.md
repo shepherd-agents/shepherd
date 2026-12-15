@@ -25,8 +25,8 @@ tasks from the same project, inspect their proposals and combine the edits you w
 Close the workspace and open it again. A third task can work from the combined
 result while your checkout still contains the original files.
 
-[Try the three-task example](#combine-two-edits-and-keep-working) with local Python
-and no provider credentials. For each run you can inspect the trace, read the
+[Try the three-task example](#combine-two-edits-and-keep-working) without a worker
+or provider credentials. For each run you can inspect the trace, read the
 proposed files and see which decision changed the workspace.
 
 **Early alpha, fresh projects only.** Start in a new directory. Keep earlier stores and ordinary
@@ -36,76 +36,161 @@ Git submodules outside the adopted files. Git-ignored untracked files are exclud
 
 ## Installation
 
-Use a virtual environment and CPython 3.11–3.14 for local tasks. Prepared execution requires
-CPython 3.12 on ARM64 macOS with Seatbelt or ARM64 Linux with Landlock ABI 7+
-(introduced in upstream Linux 6.15). On Linux, run as a non-root user with no active
-capabilities. Run the checks below before registering tasks.
+Use Git and CPython 3.11 through 3.14. Install Shepherd into a virtual environment
+outside the project you want to manage.
 
 ```bash
 python -m pip install shepherd-ai
 ```
 
+| What you want to do | Where it runs | Setup |
+| --- | --- | --- |
+| Propose text, register instructions, inspect and combine results | Apple Silicon, Linux ARM64 and x86-64 with glibc | Git and Python |
+| Delegate to the Claude CLI | Apple Silicon | Signed-in CLI and Seatbelt |
+| Run Python task files | Apple Silicon or Linux ARM64 with glibc | Verified worker and native confinement |
+
+Linux Python tasks require Landlock ABI 7 or later, available in upstream Linux
+6.15. Use a non-root user with no active capabilities. The portable workflow
+needs no special mounts, worker or account. Windows and Intel Macs are outside
+this release's support matrix.
+
 ## Quickstart
 
-For a local task without credentials, a managed workspace or a runtime download, run
+Start in an empty directory. Save the demo before initialization so it becomes
+part of your starting snapshot.
 
 ```bash
-shepherd demo write offline-task > local.py
-python local.py
-```
-
-You should see `world channel: retained outputs can be inspected before settlement`.
-This local task runs with your own privileges.
-
-### Prepared workspace
-
-From a fresh project directory, install the verified interpreter, initialize the workspace and
-check the actual runtime assembly and confined imports.
-
-```bash
-shepherd runtime install
+shepherd demo write quickstart > demo.py
 shepherd init
 shepherd doctor
-shepherd demo write quickstart > demo.py
 python demo.py
-shepherd run list
-shepherd run changeset --latest
 shepherd run changeset --latest --read SHEPHERD_QUICKSTART.txt
 ```
 
-For an offline installation, pass `--archive PATH` to `shepherd runtime install` with the
-matching pinned archive. The installer verifies its digest and can repair a damaged installation.
-`shepherd doctor --json` reports which steps failed or remain untested.
+The script prints a run ID, changed paths, the proposed note and commands to keep
+or discard it. You can inspect the note after the process exits. Your ordinary
+files stay unchanged. Here is the same operation in Python.
 
-The quickstart registers explicit source and uses the deterministic static provider with
-advisory placement. It releases the note without changing the checkout. You can still read the
-retained bytes.
+```python
+import shepherd as sp
+
+with sp.open(".") as ws:
+    repo = ws.git_repo()
+    run = ws.propose(repo=repo, path="NOTE.txt", text="Reviewed before checkout.\n")
+    print(run.run_ref, run.output().changed_paths, run.output().read_text("NOTE.txt"))
+```
+
+Use the printed ID in `shepherd run select RUN_ID` to keep a proposal in the managed
+workspace. To decline it, use `shepherd run discard RUN_ID`. After selection,
+review the update before writing it to the local checkout.
+
+```bash
+vcs-core push --dry-run
+vcs-core push
+```
+
+These commands operate locally. If you edit an adopted file such as `demo.py`,
+inspect the physical edit before introducing it to the selected workspace.
+
+```python
+with sp.open(".") as ws:
+    local = ws.propose_local(repo=ws.git_repo(), path="demo.py")
+    print(local.run_ref, local.output().changed_paths)
+```
+
+Review and select this proposal too. Resolve overlapping edits first. Checkout
+protects local changes and refuses to overwrite unexpected files.
 
 ### Combine two edits and keep working
 
-After `shepherd runtime install`, save the
-[continuation example](examples/workspace-handles/continue_after_apply.py)
-as `continue_after_apply.py` and run it with the same virtual environment.
+Save the [continuation example](examples/workspace-handles/continue_after_apply.py)
+and run `python -I continue_after_apply.py`. It creates a temporary project and
+uses no model. Two proposals start at one snapshot. Select A and apply B to merge
+disjoint edits. A conflicting proposal is refused. A fresh process then reads both
+accepted files, proposes C and previews checkout. A final run verifies the
+combined result after checkout.
 
-```bash
-python -I continue_after_apply.py
+Use `ws.read_text` to read the selected snapshot. A retained output continues to
+describe its own proposal even after a merge. If you already use an editor or
+model client, pass it only the selected text you choose to share.
+
+```python
+def propose_readme(edit):
+    with sp.open(".") as ws:
+        repo = ws.git_repo()
+        original = ws.read_text(repo=repo, path="README.md")
+        revised = edit(original)
+        run = ws.propose(repo=repo, path="README.md", text=revised)
+        return run.run_ref
 ```
 
-The script creates a temporary project and runs jailed Python tasks. Follow the
-run IDs and decisions in its output.
+The caller chooses the path and runs the editor. Shepherd records a caller-supplied
+edit. It does not confine the editor or send your files to a service. Use one regular,
+non-executable text file in an existing directory per proposal. Reads and proposals
+accept up to 1 MiB of UTF-8 without NUL bytes. Shepherd retains project snapshots,
+task definitions, arguments and run history locally. Keep secrets out of them.
 
-1. Two tasks start from the same files. Select the proposal that adds `A.txt`
-   and apply a second proposal that adds `B.txt`. A competing edit to `A.txt`
-   is refused. Discard another proposal and check that its file stays out.
-2. A fresh Python process reopens the workspace. It reads both accepted files
-   and selects a third result, `C.txt`, containing `AB`. The checkout is still
-   unchanged.
-3. The script previews the update with `vcs-core push --dry-run`, then writes
-   the three files with `vcs-core push`. A later task sees the same combined
-   state. The script removes the temporary project on exit.
+### Delegate to Claude
 
-In your own project, review the preview before running `vcs-core push`.
-This command updates local files only.
+On a supported host, run `shepherd doctor claude` to check local prerequisites.
+Running the following script makes a live request. Save it before initializing
+a new project containing a README.
+
+```python
+import shepherd as sp
+
+@sp.agent
+def improve_readme(repo: sp.GitRepo, goal: str) -> None:
+    """Improve README.md to meet the goal. Preserve existing factual claims."""
+    ...
+
+with sp.open(".") as ws:
+    edit = ws.tasks.register(improve_readme)
+    run = edit.run(repo=ws.git_repo(), goal="Explain the offline demo", runtime={"provider": "claude"})
+    print(run.run_ref, run.output().changed_paths)
+```
+
+The decorator describes instructions in a trusted application file. Use
+`sp.AgentSpec` to construct the same declaration directly in a notebook or REPL.
+Registration makes no provider calls. The Claude route needs one repository and a
+native jail. Its network and credential restrictions are advisory. Review the
+project and the provider's access before starting a run.
+
+### Run managed Python
+
+Write the implementation in `tasks.py` before initializing the example project.
+
+```python
+import shepherd as sp
+
+def format_docs(repo: sp.TaskRepo) -> None:
+    data = repo.read("README.md")
+    repo.write("README.md", data.rstrip() + b"\n")
+```
+
+Run `shepherd runtime install` once and `shepherd doctor python` to check the worker.
+An offline install accepts `shepherd runtime install --archive PATH` with the pinned
+archive for the target. The worker runs CPython 3.12.13 with its standard library
+and the Shepherd task types. Third-party packages installed on the client are
+unavailable in the worker.
+
+```python
+import shepherd as sp
+
+with sp.open(".") as ws:
+    formatter = ws.tasks.register("tasks:format_docs")
+    run = formatter.run(repo=ws.git_repo())
+    print(run.run_ref, run.output().changed_paths)
+```
+
+Use `ws.tasks.register_file("tasks.py", entrypoint="format_docs")` for an explicit
+file, including under isolated Python. Use `register_source` for generated Python.
+Shepherd captures a single file and prepares it in isolation. A repeated registration
+reuses an identical active version. A changed definition needs an explicit update
+against the active base version. The returned handle continues to run its exact version.
+
+For a separate local example using trusted Python and `@sp.task`, run
+`shepherd demo write offline-task | python -`. No managed workspace is needed.
 
 ### Inspect an interrupted run
 
@@ -116,22 +201,6 @@ If the command identifies the child you want to discard, repeat with `--cancel` 
 that child and cancel its run. This cannot settle a retained proposal or recover arbitrary
 process failures.
 
-### Optional Claude example
-
-Use a fresh prepared project on macOS ARM64, the Claude CLI and an authorized account.
-`shepherd doctor claude` checks local readiness. An explicit `--probe` makes a live request.
-Review generated code and expected costs before running the example.
-
-```bash
-shepherd demo write agent-task > ../agent_task.py
-python ../agent_task.py
-shepherd run changeset --latest
-```
-
-Inspect the output and use its full run ID with `shepherd run select RUN_ID` to advance
-the managed workspace or `shepherd run discard RUN_ID` to decline it. When the managed workspace
-has advanced independently, `shepherd run apply RUN_ID` can merge disjoint paths.
-
 ## Permissions: the signature is the permission surface
 
 For registered declarations, a parameter annotated with `GitRepo` requests read-write
@@ -141,26 +210,26 @@ and the return value. In a prepared workspace, register a read-only task with
 ```python
 import shepherd as sp
 
-source = """from shepherd import GitRepo, May, ReadOnly
-
-def review(repo: May[GitRepo, ReadOnly], topic: str) -> str:
-    '''Summarize what the README says about the requested topic.'''
-"""
-with sp.open(".") as workspace:
-    workspace.tasks.register_source(
-        task_id="docs.review", module="docs_review", source_text=source, entrypoint="review"
-    )
+review = sp.AgentSpec(
+    name="review",
+    instructions="Inspect the README and summarize concerns.",
+    parameters={"repo": sp.May[sp.GitRepo, sp.ReadOnly]},
+)
+with sp.open(".") as ws:
+    task = ws.tasks.register(review)
+    print(task.task_ref)
 ```
 
-Run `shepherd task show docs.review` to inspect the grant. Registration records the
-declaration without calling an agent.
+Run `shepherd task show review` to inspect the grant. A bare repository
+parameter grants write access. An explicit read-only grant limits the worker.
+For Python tasks you can give each repository its own grant.
 
 Assign disjoint roots to named bindings and inspect each change with
 `run.changeset(name="backend")`. The supervisor settles the entire proposal once.
 A jailed run enforces writable roots through Seatbelt or Landlock. Advisory execution
 does not enforce them at the OS boundary. Declare local tasks directly and use only trusted code.
 Loading task classes from source text is disabled for local calls, provider responses and cache
-restoration. Registration accepts explicit source or a unique import path. Producer attribution
+restoration. Producer attribution
 and linked workspace execution are unsupported in this release.
 
 ## Examples

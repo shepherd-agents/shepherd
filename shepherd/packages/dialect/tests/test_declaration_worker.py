@@ -90,7 +90,7 @@ def test_final_annotated_function_binding_supplies_contract(tmp_path):
 @pytest.mark.parametrize("spelling", ["list[int]", "List[int]", "Values[int]"])
 def test_equivalent_runtime_aliases_have_literal_canonical_bytes(tmp_path, spelling):
     source = (
-        "from typing import List, TypeVar\nfrom typing_extensions import TypeAliasType\n"
+        "from typing import List, TypeVar\ntry:\n    from typing import TypeAliasType\nexcept ImportError:\n    from typing_extensions import TypeAliasType\n"
         "T = TypeVar('T')\nValues = TypeAliasType('Values', list[T], type_params=(T,))\n"
         f"def work(x: {spelling}) -> int: return len(x)\n"
     )

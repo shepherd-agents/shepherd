@@ -186,6 +186,7 @@ class ExecutionCapability:
         spec: ConfinementSpec,
         *,
         env: dict[str, str] | None = None,
+        input_text: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         """The only real-execution verb. Fail-closed: no jail, no real run (D-4)."""
         from vcs_core._containment import JailNotEstablished
@@ -198,6 +199,8 @@ class ExecutionCapability:
         writable_roots, allow_network = _resolve_spec(spec)
         profile = self._containment.profile_for(writable_roots, allow_network=allow_network)
         self._containment.probe(profile, self.working_path, writable_roots=writable_roots)  # fail-closed first
+        if input_text is not None:
+            return self._containment.launch(profile, self.working_path, command, env=env, input_text=input_text)
         return self._containment.launch(profile, self.working_path, command, env=env)
 
 

@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from vcs_core import RecordedCommandOutcome
     from vcs_core.keyed_json_tree import KeyedJsonTreeStore
     from vcs_core.runtime_api import VcsCore
+    from vcs_core.spi import RawFilePut
 
     from shepherd_dialect.workspace_control.schemas import RunRecord, RunSummary
 
@@ -196,6 +197,7 @@ class RunLedgerStore:
         *,
         args_payload: Mapping[str, object] | None = None,
         flow_run_payload: Mapping[str, object] | None = None,
+        staged_file: RawFilePut | None = None,
     ) -> str:
         """Append or replace one current run record."""
         return _publish_run_record_impl(
@@ -204,6 +206,7 @@ class RunLedgerStore:
             scope=self._write_scope(),
             args_payload=args_payload,
             flow_run_payload=flow_run_payload,
+            staged_file=staged_file,
         )
 
     def append_resolution(self, run_ref: str, resolution: Any) -> str:
@@ -303,13 +306,59 @@ def publish_run_record(
     scope: Any = None,
     args_payload: Mapping[str, object] | None = None,
     flow_run_payload: Mapping[str, object] | None = None,
+    staged_file: RawFilePut | None = None,
 ) -> str:
     """Append or replace one run record in the selected ``shepherd.runs`` ledger."""
     return RunLedgerStore(mg, scope=scope).put_current(
         record,
         args_payload=args_payload,
         flow_run_payload=flow_run_payload,
+        staged_file=staged_file,
     )
+
+
+def _staging_deletes(record: RunRecord, previous: Mapping[str, object] | None) -> tuple[str, ...]:
+    """Release exactly the previous running writer's binary key with terminal publication."""
+    if not previous or previous.get("status") != "running" or record.status in {"running", "pending"}:
+        return ()
+    evidence = previous.get("execution_evidence")
+    if not isinstance(evidence, dict):
+        return ()
+    executor = evidence.get("execution_descriptor")
+    if not isinstance(executor, dict) or executor.get("provider") != "static":
+        return ()
+    from shepherd_dialect.workspace_control.text_edits import staging_path
+
+    if previous.get("run_ref") != record.run_ref or previous.get("args_digest") != record.args_digest:
+        raise RunLedgerPublishError("cannot release another run's staged input")
+    return (staging_path(record.run_ref),)
+
+
+def _validated_staging(
+    record: RunRecord, args: Mapping[str, object] | None, staged: RawFilePut | None, *, existing: bool
+) -> tuple[RawFilePut, ...]:
+    """A staged put can only accompany its new running row and checked descriptor."""
+    if staged is None:
+        return ()
+    from shepherd_dialect.workspace_control.text_edits import CONTENT_SCHEMA, MAX_TEXT_BYTES, staging_path
+
+    payload = args.get("payload") if args else None
+    content = payload.get("content") if isinstance(payload, dict) else None
+    executor = record.execution_evidence.execution_descriptor
+    if (
+        existing
+        or record.status != "running"
+        or not executor
+        or executor.get("provider") != "static"
+        or staged.path != staging_path(record.run_ref)
+        or len(staged.data) > MAX_TEXT_BYTES
+        or not isinstance(content, dict)
+        or content.get("schema") != CONTENT_SCHEMA
+        or content.get("byte_length") != len(staged.data)
+        or content.get("content_digest") != staged.digest
+    ):
+        raise RunLedgerPublishError("staged input disagrees with the new running writer")
+    return (staged,)
 
 
 def _publish_run_record_impl(
@@ -319,6 +368,7 @@ def _publish_run_record_impl(
     scope: Any,
     args_payload: Mapping[str, object] | None = None,
     flow_run_payload: Mapping[str, object] | None = None,
+    staged_file: RawFilePut | None = None,
 ) -> str:
     target_scope = scope
     manifest, expected_head, legacy_payload = selected_run_ledger_manifest_with_head(mg, scope=target_scope)
@@ -339,7 +389,13 @@ def _publish_run_record_impl(
     if existing is None and not _legacy_has_run(legacy_payload, record.run_ref):
         record_count += 1
     manifest = _run_ledger_manifest(record_count=record_count, latest_run_ref=record.run_ref)
-    content = KeyedJsonTreeDraft(manifest=manifest, base_head=expected_head, puts=tuple(puts))
+    content = KeyedJsonTreeDraft(
+        manifest=manifest,
+        base_head=expected_head,
+        puts=tuple(puts),
+        raw_puts=_validated_staging(record, args_payload, staged_file, existing=existing is not None),
+        deletes=_staging_deletes(record, existing),
+    )
     outcome = _exec_publish(mg, target_scope, payload=manifest, content=content, expected_head=expected_head)
     if not outcome.oids:
         raise RunLedgerPublishError("run-ledger publish produced no revision oid")
@@ -422,7 +478,9 @@ def _update_run_record_impl(
         record_count=_manifest_count(manifest, legacy_payload=legacy_payload),
         latest_run_ref=_manifest_latest(manifest),
     )
-    content = KeyedJsonTreeDraft(manifest=manifest, base_head=expected_head, puts=tuple(puts))
+    content = KeyedJsonTreeDraft(
+        manifest=manifest, base_head=expected_head, puts=tuple(puts), deletes=_staging_deletes(record, raw)
+    )
     outcome = _exec_publish(mg, target_scope, payload=manifest, content=content, expected_head=expected_head)
     if not outcome.oids:
         raise RunLedgerPublishError("run-ledger publish produced no revision oid")

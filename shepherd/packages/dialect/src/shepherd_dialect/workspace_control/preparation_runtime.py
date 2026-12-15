@@ -1,7 +1,6 @@
 """Assemble the prepared runtime from selected layers; no host capture, no byte modification.
 
-The image is the pinned upstream interpreter layer (``runtime/``), the runtime distributions
-selected from this environment (``packages/``), the fixed declaration worker (``worker/``) and, on
+The image is the pinned upstream interpreter layer (``runtime/``), the reviewed first-party worker files (``packages/``), the fixed declaration worker (``worker/``) and, on
 Linux, the host's glibc loader, libraries and CA bundle (``runtime/lib``, ``runtime/certificates``).
 Every file is copied byte for byte from a verified source. Nothing is relocated or re-signed, and
 no submitted task input is imported or inspected.
@@ -10,9 +9,7 @@ no submitted task input is imported or inspected.
 from __future__ import annotations
 
 import platform
-import shutil
 import sys
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from vcs_core.file_images import CapturedFileImage, FileImageManifest, capture_file_image
@@ -20,12 +17,14 @@ from vcs_core.runtime_api import trusted_host_file_io
 
 from shepherd_dialect.workspace_control._linux_runtime import copy_linux_system_files, resolve_linux_system_files
 from shepherd_dialect.workspace_control._runtime_packages import copy_runtime_packages, select_runtime_packages
+from shepherd_dialect.workspace_control._worker_target import WORKER_STDLIB
 from shepherd_dialect.workspace_control.prepared_admin import LINUX_PROFILE, PROFILE
 from shepherd_dialect.workspace_control.prepared_task_records import validate_prepared_platform
 from shepherd_dialect.workspace_control.runtime_release import copy_interpreter_layer, current_release
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
 INTERPRETER = "runtime/bin/python3.12"
 BOOTSTRAP = "worker/declaration_worker.py"
@@ -43,14 +42,15 @@ _RESERVED_NAMES = frozenset({"__main__"})
 
 
 def runtime_platform() -> dict[str, str]:
-    """The pinned release's platform facts; this environment must match its wheel ABI.
-
-    The interpreter comes from the pinned release, but the packages are this environment's
-    installed wheels, so registration requires CPython 3.12 on the release's OS and architecture.
-    """
+    """Identify the pinned target. Clients never contribute native extensions."""
     release = current_release()
-    if platform.python_implementation() != "CPython" or sys.version_info[:2] != (3, 12):
-        raise ValueError("prepared registration selects installed CPython 3.12 wheels; use a CPython 3.12 environment")
+    if platform.python_implementation() != "CPython" or sys.version_info[:2] not in {
+        (3, 11),
+        (3, 12),
+        (3, 13),
+        (3, 14),
+    }:
+        raise ValueError("prepared registration requires a CPython 3.11-3.14 client")
     data = {
         "os": release.os,
         "arch": release.arch,
@@ -72,7 +72,7 @@ def importable_names(manifest: FileImageManifest, root: str) -> frozenset[str]:
     extension suffixes are ``.cpython-312-<platform>.so``, ``.abi3.so`` and bare ``.so``; treating
     every ``.so``/``.pyd`` ending as an extension of ``name`` over-approximates them, which only
     widens a refusal. Nothing is read or imported, so the rule is the same for verified stored
-    manifests and freshly captured ones.
+    manifests and freshly captured ones. The native extension suffix checks cover the 3.12 worker.
     """
     prefix = root + "/"
     names: set[str] = set()
@@ -97,10 +97,9 @@ def validate_task_import_names(runtime: FileImageManifest, task: FileImageManife
     Checked over manifest paths before registration stages anything, and again at every run
     admission, so an artifact recorded before this rule refuses rather than running with a
     shadowed module. No submitted source is imported. Built-in and frozen modules have no file in
-    the runtime, so ``sys.stdlib_module_names`` supplies them; registering and executing hosts are
-    CPython 3.12, like the pinned interpreter.
+    the runtime, so check the pinned target name set even when the client uses a different minor.
     """
-    stdlib = set(sys.stdlib_module_names) | _RESERVED_NAMES
+    stdlib = set(WORKER_STDLIB) | _RESERVED_NAMES
     for root in STDLIB_ROOTS:
         stdlib |= importable_names(runtime, root)
     packages = importable_names(runtime, PACKAGES_ROOT)
@@ -132,7 +131,7 @@ def _assemble(destination: Path, facts: dict[str, str], start: Callable[[str], N
             destination.mkdir(parents=True)
             copy_interpreter_layer(destination / "runtime")
             layer_copied = True
-            copy_runtime_packages(selection, destination / "packages")
+            copy_runtime_packages(selection, destination)
     except Exception:
         if not layer_copied:
             start("interpreter-layer")
@@ -148,9 +147,6 @@ def _assemble(destination: Path, facts: dict[str, str], start: Callable[[str], N
 
 
 def _finish_assembly(destination: Path) -> None:
-    bootstrap = destination / BOOTSTRAP
-    bootstrap.parent.mkdir()
-    shutil.copyfile(Path(__file__).with_name("declaration_worker.py"), bootstrap)
     for path in (destination, *destination.rglob("*")):
         if path.is_symlink():
             raise ValueError("runtime assembly encountered a link")

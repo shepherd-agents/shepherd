@@ -407,7 +407,7 @@ def admit_selected_task(
         lock = PreparedTaskLock.from_json(item["lock"])
         if expected_lock is not None and lock.canonical_bytes != expected_lock.canonical_bytes:
             raise ValueError("selected task differs from the resolved lock")
-        artifact = PreparedTaskArtifact.from_json(lock.to_json()["artifact"])
+        artifact = lock.artifact
         validate_retained_artifact_ref(item["artifact_ref"], artifact)
         artifact_ref = record(item["artifact_ref"])
         stored = tuple(StoredFileImage.from_json(record(artifact_ref[key])) for key in ("runtime_image", "task_image"))

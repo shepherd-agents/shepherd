@@ -42,6 +42,7 @@ def check_workspace_schema(workspace: Path) -> None:
     from vcs_core.runtime_api import read_installed_ground_binding
 
     from shepherd_dialect.workspace_control.ledger_contracts import TASK_LEDGER_BINDING
+    from shepherd_dialect.workspace_control.prepared_retention import validate_retained_ledger
     from shepherd_dialect.workspace_control.prepared_task_records import LEDGER_SCHEMA
 
     try:
@@ -53,6 +54,11 @@ def check_workspace_schema(workspace: Path) -> None:
             f"unsupported task ledger schema: {selected.get('schema')!r}. "
             "Preserve this store and initialize a fresh directory with only your project files."
         )
+    if selected is not None:
+        try:
+            validate_retained_ledger(selected)
+        except (TypeError, ValueError) as exc:
+            raise WorkspaceInitError(f"invalid task ledger: {exc}") from exc
 
 
 def initialize_workspace(

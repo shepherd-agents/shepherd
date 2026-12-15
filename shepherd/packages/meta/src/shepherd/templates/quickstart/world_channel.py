@@ -1,75 +1,40 @@
-"""Deterministic workspace quickstart.
+"""Propose a note and inspect it before deciding whether to keep it.
 
-In a fresh project on a supported CPython 3.12 host, run
+Save this file as demo.py in a fresh project, then run
 
-    shepherd runtime install
     shepherd init
     shepherd doctor
-    python world_channel.py
-    shepherd run show --latest
-    shepherd run trace --latest --events
-"""
+    python demo.py
 
-from __future__ import annotations
+Edit TEXT to try a second proposal. Selection updates the managed workspace.
+Use vcs-core push --dry-run to preview a separate local checkout update.
+"""
 
 import json
 import sys
 
 import shepherd as sp
 
-# Submit source bytes for confined preparation; do not import the declaration in
-# the host. This keeps the generated demo a standalone file. The repo annotation
-# remains the whole writable grant, and the static provider supplies execution.
-TASK_SOURCE = """from shepherd import GitRepo
-
-def write_note(repo: GitRepo, topic: str, output_path: str, output_text: str) -> None:
-    '''Write one quickstart note into a retained workspace output.'''
-"""
+TEXT = "Hello from a Shepherd retained output.\n"
+PATH = "SHEPHERD_QUICKSTART.txt"
 
 
 def main() -> None:
-    """Run a deterministic retained-output workspace demo."""
+    """Leave a reviewable proposal in the workspace."""
     with sp.open(".") as workspace:
-        task = workspace.tasks.register_source(
-            task_id="quickstart.write_note",
-            module="quickstart_task",
-            source_text=TASK_SOURCE,
-            entrypoint="write_note",
-        )
-        run = workspace.run(
-            task.task_id,
-            repo=workspace.git_repo(),
-            topic="quickstart",
-            output_path="SHEPHERD_QUICKSTART.txt",
-            output_text="Hello from a Shepherd retained output.\n",
-            placement="advisory",
-            runtime={"provider": "static"},
-        )
+        run = workspace.propose(repo=workspace.git_repo(), path=PATH, text=TEXT)
         output = run.output()
-        changeset = output.changeset()
-        # This smoke lane proves retained custody without advancing the selected workspace.
-        settlement = output.release()
-        sys.stdout.write(
-            json.dumps(
-                {
-                    "run_ref": run.run_ref,
-                    "status": run.status,
-                    "output_state": output.refresh().state,
-                    "changed_paths": list(changeset.changed_paths),
-                    "preview": output.read_text("SHEPHERD_QUICKSTART.txt"),
-                    "settlement": settlement.settlement.action,
-                    "inspect": [
-                        "shepherd run list",
-                        "shepherd run show --latest",
-                        "shepherd run trace --latest --events",
-                        "shepherd run changeset --latest",
-                    ],
-                },
-                indent=2,
-                sort_keys=True,
-            )
-            + "\n"
-        )
+        summary = {
+            "run_ref": run.run_ref,
+            "status": run.status,
+            "output_state": output.state,
+            "changed_paths": list(output.changed_paths),
+            "preview": output.read_text(PATH),
+            "inspect": f"shepherd run changeset {run.run_ref} --read {PATH}",
+            "keep": f"shepherd run select {run.run_ref}",
+            "discard": f"shepherd run discard {run.run_ref}",
+        }
+        sys.stdout.write(json.dumps(summary, indent=2) + "\n")
 
 
 if __name__ == "__main__":

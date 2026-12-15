@@ -78,14 +78,14 @@ def test_explicit_supported_override_wins_and_is_recorded(workspace, grant_modul
         "ceiling_grant_tasks:ro_only",
         may_default="ReadWrite",
         task_id="ceiling.ro_override",
-    )
+    ).definition
     assert version.may_default == "ReadWrite"
     assert _provenance(version) == "explicit"
 
 
 @pytest.mark.prepared_native
 def test_import_path_and_explicit_source_share_ceiling_derivation(workspace, grant_module) -> None:
-    via_import = workspace.tasks.register("ceiling_grant_tasks:ro_only", task_id="uniform.import")
+    via_import = workspace.tasks.register("ceiling_grant_tasks:ro_only", task_id="uniform.import").definition
     via_source = workspace.tasks.register_source(
         task_id="uniform.source",
         module="uniform_source_tasks",
@@ -98,8 +98,8 @@ def test_import_path_and_explicit_source_share_ceiling_derivation(workspace, gra
             """
         ),
         entrypoint="ro_only",
-    )
-    bare_import = workspace.tasks.register("ceiling_grant_tasks:bare_rw", task_id="bare.import")
+    ).definition
+    bare_import = workspace.tasks.register("ceiling_grant_tasks:bare_rw", task_id="bare.import").definition
     bare_source = workspace.tasks.register_source(
         task_id="bare.source",
         module="bare_source_tasks",
@@ -112,7 +112,7 @@ def test_import_path_and_explicit_source_share_ceiling_derivation(workspace, gra
             """
         ),
         entrypoint="bare_rw",
-    )
+    ).definition
     assert {(version.may_default, _provenance(version)) for version in (via_import, via_source)} == {
         ("ReadOnly", "derived")
     }

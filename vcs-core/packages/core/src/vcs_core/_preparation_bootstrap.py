@@ -192,16 +192,37 @@ def configured_bootstrap(owner: VcsCore) -> dict[str, Any] | None:
 def configure_registration_preparation(
     owner: VcsCore,
     publication: BindingPublicationPolicy,
-    bootstrap: PreparationBootstrapPolicy,
+    bootstrap: PreparationBootstrapPolicy | None,
 ) -> None:
-    """Install one exact host configuration before any capability issuance."""
+    """Add bootstrap authority once, preserving an issued portable profile."""
     from vcs_core._binding_publication import BindingPublicationPolicy
 
-    if type(publication) is not BindingPublicationPolicy or type(bootstrap) is not PreparationBootstrapPolicy:
+    if type(publication) is not BindingPublicationPolicy:
+        raise ValueError("registration configuration requires an exact publication policy")
+    if bootstrap is None:
+        if publication.without_preparation is None:
+            raise PermissionError("bootstrap-free registration requires an explicit alternate profile")
+        with owner._lock:
+            if owner._publication_policy is not None and publication is not owner._publication_policy:
+                raise PermissionError("binding publication is already configured")
+            owner._publication_policy = publication
+        return
+    if type(bootstrap) is not PreparationBootstrapPolicy:
         raise ValueError("registration configuration requires exact policy values")
     if publication.control_root != bootstrap.control_root:
         raise ValueError("publication and preparation must share one control root")
     with owner._lock:
+        if (
+            publication is owner._publication_policy
+            and publication.without_preparation is not None
+            and owner._preparation_bootstrap_policy is None
+        ):
+            if bootstrap.artifact_binding in dict(
+                publication.without_preparation
+            ) or bootstrap.artifact_binding not in dict(publication.commands):
+                raise PermissionError("bootstrap must target the primary profile only")
+            owner._preparation_bootstrap_policy = bootstrap
+            return
         if owner._publication_policy is not None or owner._preparation_bootstrap_policy is not None:
             if publication is owner._publication_policy and bootstrap is owner._preparation_bootstrap_policy:
                 return

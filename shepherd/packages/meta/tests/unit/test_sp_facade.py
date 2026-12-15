@@ -61,6 +61,9 @@ EXPECTED_MANIFEST = [
     "ReadOnly",
     "ReadWrite",
     "GitRepoGrant",
+    "agent",
+    "AgentSpec",
+    "TaskRepo",
     "Flow",
     "FlowControlClient",
 ]
@@ -77,6 +80,9 @@ LAZY_NAMES = [
     "ReadOnly",
     "ReadWrite",
     "GitRepoGrant",
+    "agent",
+    "AgentSpec",
+    "TaskRepo",
     "Flow",
     "FlowControlClient",
 ]

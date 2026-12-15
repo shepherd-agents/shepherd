@@ -165,6 +165,23 @@ class BindingSnapshot:
                 return None
             return self._manager.store(selected.store_id).read_revision_json_entry(selected.head, path)
 
+    def read_raw_entry(self, binding: str, path: str, *, maximum: int) -> bytes:
+        """Read a bounded regular Git blob from the selected structured revision."""
+        from vcs_core._raw_file_content import MAX_RAW_FILE_BYTES, file_path
+        from vcs_core._stored_file_image import _bounded_blob
+
+        file_path(path)
+        if not path.startswith("data/") or type(maximum) is not int or not 0 <= maximum <= MAX_RAW_FILE_BYTES:
+            raise ValueError("raw entry requires a bounded data path")
+        with self._lock:
+            selected = self._require_open(binding)
+            if selected is None:
+                raise ValueError("raw entry has no selected binding")
+            store = self._manager.store(selected.store_id)
+            if store.read_revision_metadata(selected.head).byte_authority != "structured-tree":
+                raise ValueError("raw entry requires a structured revision")
+            return _bounded_blob(store, selected.head, path, maximum)
+
     def read_revision(self, binding: str, head: str, store_id: str, resource_id: str) -> dict[str, object]:
         """Read an exact historical revision under the captured binding identity."""
         with self._lock:

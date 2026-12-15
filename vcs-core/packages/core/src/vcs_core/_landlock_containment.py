@@ -146,7 +146,13 @@ class LandlockContainmentBackend:
         return json.dumps([os.path.realpath(str(root)) for root in writable_roots])
 
     def launch(
-        self, profile: str, working_root: Any, command: list[str], *, env: dict[str, str] | None = None
+        self,
+        profile: str,
+        working_root: Any,
+        command: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        input_text: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         """Run command under a Landlock confine-then-exec runner (this module's ``__main__``)."""
         from vcs_core._confined_process import run_confined_process
@@ -155,6 +161,7 @@ class LandlockContainmentBackend:
             [sys.executable, "-m", "vcs_core._landlock_containment", _RUNNER_SENTINEL, profile, *command],
             cwd=os.path.realpath(str(working_root)),
             env=env if env is not None else dict(os.environ),
+            input_text=input_text,
         )
 
     def _write_result(self, profile: str, working_root: Any, target: Path) -> int:

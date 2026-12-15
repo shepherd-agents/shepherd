@@ -425,7 +425,8 @@ def task_register(source: str, task_id: str | None, may_default: str | None, met
     workspace = _open_workspace(activate=True)
     metadata = _json_object(metadata_json, label="--metadata")
     try:
-        _emit_json(workspace.tasks.register(source, task_id=task_id, may_default=may_default, metadata=metadata))
+        task_handle = workspace.tasks.register(source, task_id=task_id, may_default=may_default, metadata=metadata)
+        _emit_json(task_handle.definition)
     finally:
         _close_workspace(workspace)
 
@@ -650,13 +651,13 @@ def _emit_task_list(value: Any) -> None:
     if not rows:
         click.echo("No tasks.")
         return
-    click.echo(f"{'TASK':40s} {'VERSION':10s} {'STATUS':10s} IMPORT")
+    click.echo(f"{'TASK':40s} {'VERSION':10s} {'STATUS':10s} IMPLEMENTATION")
     for row in rows:
         click.echo(
             f"{str(row.get('task_id', ''))[:40]:40s} "
             f"{str(row.get('version', ''))[:10]:10s} "
             f"{str(row.get('status', ''))[:10]:10s} "
-            f"{row.get('import_path')}"
+            f"{row.get('import_path') or row.get('kind')}"
         )
 
 
@@ -725,7 +726,10 @@ def _emit_task_show(value: Any) -> None:
     policy = contract.get("intrinsic_policy") or {} if isinstance(contract, dict) else {}
     click.echo(f"Task {task['task_id']}@{task['version']}")
     click.echo(f"  status:  {task.get('status')}")
-    click.echo(f"  import:  {task['import_path']}")
+    if task.get("import_path"):
+        click.echo(f"  import:  {task['import_path']}")
+    else:
+        click.echo("  implementation: agent declaration")
     click.echo(f"  may:     {policy.get('may_default') if isinstance(policy, dict) else None}")
     if description.get("artifact"):
         click.echo("  artifact: present")

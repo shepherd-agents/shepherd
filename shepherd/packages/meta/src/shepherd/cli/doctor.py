@@ -13,7 +13,7 @@ import click
 if TYPE_CHECKING:
     from shepherd.cli.init import WorkspaceBackendOption
 
-DoctorMode = Literal["core", "claude"]
+DoctorMode = Literal["core", "claude", "python"]
 
 
 @click.group(invoke_without_command=True)
@@ -27,14 +27,22 @@ DoctorMode = Literal["core", "claude"]
 )
 @click.pass_context
 def doctor(ctx: click.Context, json_output: bool, backend: WorkspaceBackendOption) -> None:
-    """Check workspace access, assemble a scratch runtime and test confined imports.
+    """Check the portable workspace, declarations and proposals.
 
-    Checks the prepared quickstart. No downloads or provider calls are made.
-    Local offline tasks do not require a prepared runtime.
+    Use doctor python for the optional worker or doctor claude for the CLI.
+    No automatic downloads or provider calls.
     """
     if ctx.invoked_subcommand is not None:
         return
     _run_doctor(mode="core", json_output=json_output, backend=backend)
+
+
+@doctor.command("python")
+@click.option("--json", "json_output", is_flag=True, help="Emit machine-readable readiness JSON.")
+@click.option("--backend", type=click.Choice(["auto", "clonefile", "fuse", "kernel", "copy"]), default="auto")
+def doctor_python(json_output: bool, backend: WorkspaceBackendOption) -> None:
+    """Check worker assembly, the workspace image and confined imports."""
+    _run_doctor(mode="python", json_output=json_output, backend=backend)
 
 
 @doctor.command("claude")
@@ -61,10 +69,20 @@ def _run_doctor(*, mode: DoctorMode, json_output: bool, backend: WorkspaceBacken
     checks = _core_checks(backend=backend)
     if mode == "claude":
         checks.extend(_claude_checks(probe=probe))
+    else:
+        checks.append(_check("claude", None, "run shepherd doctor claude", required=False))
+    if mode == "python":
+        from shepherd_dialect.workspace_control.runtime_readiness import prepared_runtime_checks
+
+        checks.extend(_check(item.name, item.ok, item.detail) for item in prepared_runtime_checks())
+        if (Path.cwd() / ".vcscore").exists():
+            checks.append(_workspace_image_check(Path.cwd()))
+    else:
+        checks.append(_check("prepared-python", None, "run shepherd doctor python", required=False))
 
     payload = {
         "mode": mode,
-        "workflow": "prepared-quickstart" if mode == "core" else "prepared-claude",
+        "workflow": {"core": "portable-quickstart", "claude": "claude", "python": "prepared-python"}[mode],
         "checks": checks,
         "ok": all(check["ok"] or not check["required"] for check in checks),
     }
@@ -77,8 +95,6 @@ def _run_doctor(*, mode: DoctorMode, json_output: bool, backend: WorkspaceBacken
 
 
 def _core_checks(*, backend: WorkspaceBackendOption) -> list[dict[str, object]]:
-    from shepherd_dialect.workspace_control.runtime_readiness import prepared_runtime_checks
-
     cwd = Path.cwd()
     git_root = _git_root(cwd)
     checks: list[dict[str, object]] = [
@@ -97,7 +113,21 @@ def _core_checks(*, backend: WorkspaceBackendOption) -> list[dict[str, object]]:
         checks.append(_workspace_activation_check(cwd, backend=backend))
     else:
         checks.append(_check("workspace", None, "run `shepherd init` first"))
-    checks.extend(_check(item.name, item.ok, item.detail) for item in prepared_runtime_checks())
+    if checks[-1]["ok"]:
+        try:
+            from shepherd_dialect.workspace_control.agent_spec import writer_spec
+            from shepherd_dialect.workspace_control.text_edits import prepare_text
+
+            writer_spec()
+            assert callable(prepare_text)
+        except Exception as exc:  # noqa: BLE001 - report broken installations.
+            checks.append(_check("declarations", False, f"check the Shepherd installation: {exc}"))
+            checks.append(_check("proposals", None, "blocked by declarations"))
+        else:
+            checks.append(_check("declarations", True, "validated the built-in writer contract"))
+            checks.append(_check("proposals", True, "workspace ready for text proposals"))
+    else:
+        checks.extend(_check(name, None, "blocked by workspace") for name in ("declarations", "proposals"))
     return checks
 
 
@@ -161,6 +191,10 @@ def _workspace_activation_check(cwd: Path, *, backend: WorkspaceBackendOption) -
                 )
     except Exception as exc:  # noqa: BLE001
         return _check("workspace", False, f"workspace access failed: {exc}")
+    return _check("workspace", True, f"opened and closed with backend={backend}")
+
+
+def _workspace_image_check(cwd: Path) -> dict[str, object]:
     # Existing workspaces may use a captured image even when today's scratch image is healthy.
     from shepherd_dialect.workspace_control.registration_host import load_registration_host
 
@@ -170,12 +204,14 @@ def _workspace_activation_check(cwd: Path, *, backend: WorkspaceBackendOption) -
             host.captured_runtime()
     except Exception as exc:  # noqa: BLE001
         return _check(
-            "workspace",
+            "workspace-image",
             False,
             f"registration image check failed: {exc}. Preserve this store and "
             "initialize a fresh directory with only your project files.",
         )
-    return _check("workspace", True, f"opened and closed with backend={backend}")
+    return _check(
+        "workspace-image", True, "verified stored Python image" if host is not None else "no existing Python image"
+    )
 
 
 def _git_root(cwd: Path) -> str | None:

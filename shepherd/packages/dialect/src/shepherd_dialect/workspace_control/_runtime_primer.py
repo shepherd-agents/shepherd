@@ -9,7 +9,15 @@ from vcs_core.runtime_api import run_confined_runtime_probe
 if TYPE_CHECKING:
     from pathlib import Path
 
-_PRIMED_IMPORTS = ("ssl", "curses", "readline", "pygit2", "pydantic_core", "shepherd_dialect")
+_PRIMED_IMPORTS = (
+    "ssl",
+    "curses",
+    "readline",
+    "shepherd",
+    "shepherd_dialect.workspace_control._declaration_types",
+    "shepherd_dialect.workspace_control.prepared_contracts",
+    "shepherd_dialect.workspace_control._prepared_task_runner",
+)
 
 
 def prime_prepared_runtime(root: Path, profile: str) -> None:

@@ -301,7 +301,7 @@ def fix_bug(repo: GitRepo, issue: str) -> None:
     )
     workspace = _make_workspace(tmp_path / "ws")
     try:
-        v1 = workspace.tasks.register(source, may_default="ReadWrite")
+        v1 = workspace.tasks.register(source, may_default="ReadWrite").definition
         _write_task_module(
             tmp_path,
             monkeypatch,
@@ -614,7 +614,7 @@ def fix_bug(repo: GitRepo) -> str:
             parent_source,
             may_default="ReadWrite",
             declared_dependencies={"repair": {"task_id": "nested_child_tasks.repair", "selector": "active"}},
-        )
+        ).definition
 
         task_payload, _ = workspace_module._selected_task_ledger_payload_with_head(workspace.mg)
         graph = resolve_task_graph(task_payload, parent)
@@ -696,14 +696,14 @@ def test_dependency_revision_can_change_without_rewriting_artifact_identity(tmp_
             entrypoint="repair",
             source_text='from shepherd_runtime.nucleus import GitRepo\n\ndef repair(repo: GitRepo) -> str:\n return "child"\n',
             may_default="ReadWrite",
-        )
+        ).definition
         parent = workspace.tasks.register_source(
             task_id="drift_parent.run",
             module="drift_parent",
             entrypoint="run",
             source_text=parent_source,
             may_default="ReadWrite",
-        )
+        ).definition
         revised_parent = workspace.tasks.update_source(
             parent.task_id,
             base_version=parent.version,
@@ -712,7 +712,7 @@ def test_dependency_revision_can_change_without_rewriting_artifact_identity(tmp_
             source_text=parent_source,
             may_default="ReadWrite",
             declared_dependencies={"repair": {"task_id": child.task_id, "selector": "active"}},
-        )
+        ).definition
 
         task_payload = workspace.mg.read_selected_binding_revision(TASK_LEDGER_BINDING)
         assert task_payload is not None
@@ -734,7 +734,7 @@ def test_run_start_rejects_cyclic_task_dependency_graph(tmp_path: Path) -> None:
             entrypoint="run",
             source_text="from shepherd_runtime.nucleus import GitRepo\n\ndef run(repo: GitRepo) -> None:\n pass\n",
             may_default="ReadWrite",
-        )
+        ).definition
         task_b = workspace.tasks.register_source(
             task_id="cycle.b",
             module="cycle_b",
@@ -742,7 +742,7 @@ def test_run_start_rejects_cyclic_task_dependency_graph(tmp_path: Path) -> None:
             source_text="from shepherd_runtime.nucleus import GitRepo\n\ndef run(repo: GitRepo) -> None:\n pass\n",
             may_default="ReadWrite",
             declared_dependencies={"a": {"task_id": "cycle.a", "selector": "active"}},
-        )
+        ).definition
         workspace.tasks.update_source(
             task_a.task_id,
             base_version=task_a.version,
@@ -773,7 +773,7 @@ def fix_bug(repo: GitRepo, issue: str) -> None:
     )
     workspace = _make_workspace(tmp_path / "ws")
     try:
-        v1 = workspace.tasks.register(source, may_default="ReadWrite")
+        v1 = workspace.tasks.register(source, may_default="ReadWrite").definition
         record = _start_fenced_run(workspace, "sample_tasks.fix_bug", args={"issue": "parser"})
         assert record.status == "retained"
         assert record.terminalization.output_publication_status == "published"
@@ -825,7 +825,7 @@ def fix_bug(repo: GitRepo, issue: str) -> None:
             source,
             base_version=v1.version,
             derived_from=(f"{v1.task_id}@{v1.version}",),
-        )
+        ).definition
         assert v2.version == "v2"
         assert v2.produced_by_run is None
         assert v2.source_identity is None
@@ -847,7 +847,7 @@ def fix_bug(repo: GitRepo, issue: str) -> None:
     )
     workspace = _make_workspace(tmp_path / "ws")
     try:
-        v1 = workspace.tasks.register(source, may_default="ReadWrite")
+        v1 = workspace.tasks.register(source, may_default="ReadWrite").definition
         output_world_oid = workspace.mg.world_oid(workspace.mg.ground)
         assert output_world_oid is not None
         merged_without_output = RunRecord(
@@ -1618,7 +1618,7 @@ def fix_bug(repo: May[GitRepo, ReadOnly]) -> None:
     )
     workspace = _make_workspace(tmp_path / "ws")
     try:
-        task = workspace.tasks.register(source, may_default="ReadWrite")
+        task = workspace.tasks.register(source, may_default="ReadWrite").definition
         (repo_param,) = [
             parameter for parameter in task.contract.to_json()["parameters"] if parameter["name"] == "repo"
         ]
@@ -1664,7 +1664,7 @@ def fix_bug(repo: May[GitRepo, ReadOnly]) -> None:
     )
     workspace = _make_workspace(tmp_path / "ws")
     try:
-        task = workspace.tasks.register(source, may_default="ReadWrite")
+        task = workspace.tasks.register(source, may_default="ReadWrite").definition
         (repo_param,) = [
             parameter for parameter in task.contract.to_json()["parameters"] if parameter["name"] == "repo"
         ]

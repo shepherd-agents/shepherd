@@ -1,0 +1,162 @@
+"""Read one selected workspace file and validate a single isolated replacement."""
+
+from __future__ import annotations
+
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import pygit2
+
+from vcs_core import _regular_file
+from vcs_core._errors import InvalidRepositoryStateError
+from vcs_core._pygit2_helpers import require_blob, require_tree
+from vcs_core._selected_workspace_input import selected_workspace_tree
+from vcs_core._workspace_materialization import read_checkpoint
+
+if TYPE_CHECKING:
+    from vcs_core.types import WorkspaceChange
+    from vcs_core.vcscore import VcsCore
+
+_MAXIMUM = 1024 * 1024
+
+
+def _tree_file(
+    repo: pygit2.Repository,
+    tree_oid: str,
+    path: str,
+    maximum: int,
+    *,
+    writable: bool,
+    allow_missing_parent: bool = False,
+) -> bytes | None:
+    tree = require_tree(repo, pygit2.Oid(hex=tree_oid), context="workspace input")
+    *ancestors, leaf = path.split("/")
+    for part in ancestors:
+        _regular_file.reject_alias(part, (e.name for e in tree if e.name is not None))
+        if part not in tree:
+            if allow_missing_parent:
+                return None
+            raise FileNotFoundError(f"directory {part!r} absent from selected workspace")
+        entry = tree[part]
+        if entry.filemode != pygit2.GIT_FILEMODE_TREE:
+            raise NotADirectoryError(f"file blocks directory {part!r}")
+        tree = require_tree(repo, entry.id, context=path)
+    _regular_file.reject_alias(leaf, (e.name for e in tree if e.name is not None))
+    if leaf not in tree:
+        return None
+    entry = tree[leaf]
+    if entry.filemode == pygit2.GIT_FILEMODE_TREE:
+        raise IsADirectoryError(path)
+    if entry.filemode != pygit2.GIT_FILEMODE_BLOB and (
+        writable or entry.filemode != pygit2.GIT_FILEMODE_BLOB_EXECUTABLE
+    ):
+        raise ValueError(f"unsupported workspace mode for {path!r}, expected a regular non-executable target")
+    blob = require_blob(repo, entry.id, context=path)
+    if blob.size > maximum:
+        raise ValueError(f"file exceeds {maximum} bytes")
+    return bytes(blob.data)
+
+
+@dataclass(frozen=True)
+class WorkspaceFileInput:
+    """Exact file bytes under one selected head. No access to the checkout by default."""
+
+    path: str
+    maximum: int
+    selected: bytes | None = field(repr=False)
+    local: bytes | None = field(repr=False)
+    basis: tuple[str, str, str, str]
+    writable: bool
+
+    def _check(self, owner: VcsCore, root: Path, expected: list[WorkspaceChange]) -> None:
+        if not self.writable:
+            raise PermissionError("a writable workspace input is required")
+        if self != read_workspace_file(
+            owner, self.path, self.maximum, self.basis, writable=True, local=self.local is not None
+        ):
+            raise ValueError("workspace input changed before retention")
+        if root == Path(owner._workspace).resolve() or root.is_symlink():
+            raise ValueError("writer requires an isolated workspace")
+        scopes = [
+            scope
+            for scope in owner._active_scopes.values()
+            if scope.name != owner.ground.name and owner.overlay_mount_path_for_scope(scope) == root
+        ]
+        if len(scopes) != 1 or owner.overlay_changes_for_scope(scopes[0]) != expected:
+            raise ValueError("isolated candidate has an unexpected file delta")
+
+    def write(self, owner: VcsCore, root: Path, data: bytes) -> None:
+        """Write only into an isolated live carrier with a clean starting delta."""
+        with owner._lock, owner._patch_manager.guard():
+            self._check(owner, root, [])
+            _regular_file.replace_regular(
+                root, self.path, self.maximum, _regular_file.digest(self.selected), _regular_file.digest(data), data
+            )
+            self.verify(owner, root, data)
+
+    def command(self, owner: VcsCore, root: Path, expected_digest: str) -> list[str]:
+        """Prepare a confined invocation of the same writer, with data sent on stdin."""
+        with owner._lock, owner._patch_manager.guard():
+            self._check(owner, root, [])
+        return [
+            sys.executable,
+            "-I",
+            "-B",
+            "-S",
+            _regular_file.__file__,
+            self.path,
+            str(self.maximum),
+            _regular_file.digest(self.selected),
+            expected_digest,
+        ]
+
+    def verify(self, owner: VcsCore, root: Path, data: bytes) -> None:
+        """Prove a no-op or the exact requested delta, including bytes and Git mode."""
+        with owner._lock, owner._patch_manager.guard():
+            self._check(owner, root, [] if self.selected == data else [(self.path, data)])
+            if _regular_file.read_regular(root, self.path, self.maximum) != data:
+                raise ValueError("written bytes differ from the admitted proposal")
+
+
+def read_workspace_file(
+    owner: VcsCore, path: str, maximum: int, basis: tuple[str, str, str, str], *, writable: bool, local: bool
+) -> WorkspaceFileInput:
+    """Resolve one immutable Git tree under publication ownership, never stale physical bytes."""
+    _regular_file.validate_path(path)
+    if type(maximum) is not int or not 0 <= maximum <= _MAXIMUM:
+        raise ValueError("invalid workspace file byte limit")
+    with owner._lock, owner._patch_manager.guard(), owner._world_storage()._publication_ownership.hold():
+        current = owner.read_selected_binding_revision_with_head("workspace")
+        if current is None or (current.binding, current.store_id, current.resource_id, current.head) != basis:
+            raise ValueError("workspace file requires the current selected workspace binding state")
+        source = selected_workspace_tree(owner)
+        scalar = owner.store
+        if source is None:
+            # Only the initial or explicitly digest-only binding can reach this fallback.
+            oid = scalar._get_workspace_tree_oid(scalar.GROUND_REF)
+            if oid is None:
+                raise InvalidRepositoryStateError("selected workspace has no readable scalar tree")
+            repo, tree_oid = scalar._repo, str(oid)
+        else:
+            repo, tree_oid = source.repo, source.tree_oid
+        selected = _tree_file(repo, tree_oid, path, maximum, writable=writable)
+        physical = None
+        if local:
+            _, baseline = read_checkpoint(scalar._repo)
+            identity = baseline["identity"]
+            assert isinstance(identity, dict)
+            if identity["binding"] != current.binding or identity["resource_id"] != current.resource_id:
+                raise InvalidRepositoryStateError("workspace checkpoint belongs to a different resource")
+            original = _tree_file(
+                scalar._repo, identity["tree_oid"], path, maximum, writable=True, allow_missing_parent=True
+            )
+            physical = _regular_file.read_regular(owner._workspace, path, maximum)
+            if physical is None:
+                raise FileNotFoundError(f"no local file at {path!r}")
+            if selected not in (original, physical):
+                raise ValueError(
+                    f"local file conflicts with selected changes at {path!r}. Resolve the difference first."
+                )
+        return WorkspaceFileInput(path, maximum, selected, physical, basis, writable)

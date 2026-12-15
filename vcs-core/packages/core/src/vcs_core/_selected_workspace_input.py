@@ -86,3 +86,41 @@ def ground_workspace_head_and_metadata(
     except (KeyError, ValueError, InvalidRepositoryStateError):
         return None
     return manager, head, metadata
+
+
+def materialization_file(owner: VcsCore, path: str) -> tuple[bytes, int] | None:
+    """Return ``(content, filemode)`` from the ground v2 workspace tree when tree-backed.
+
+    Tranche 3 byte-source for filesystem materialization. Returns ``None``
+    (and the caller falls back to scalar ``Store.read_workspace_file``)
+    when:
+
+    - the default world storage installation does not exist yet;
+    - the ground authority ref is unset (no v2 ground world published);
+    - the world has no workspace binding;
+    - the selected substrate revision is digest-only;
+    - the path does not resolve in the substrate's workspace tree.
+    """
+    from vcs_core._substrate_tree_read import read_substrate_workspace_file
+
+    resolved = owner._ground_workspace_head_and_metadata()
+    if resolved is None:
+        return None
+    manager, head, metadata = resolved
+    if metadata.byte_authority != "tree-backed":
+        return None
+    substrate = manager.store("store_workspace")
+    return read_substrate_workspace_file(substrate.repo, head, path)
+
+
+def materialization_uses_tree(owner: VcsCore) -> bool:
+    """Return ``True`` when the ground world's workspace head is tree-backed.
+
+    Companion query to ``_read_v2_workspace_file_for_materialization``: the
+    filesystem substrate calls this once per materialization to decide
+    whether a byte-source miss on a diff path should emit a diagnostic
+    warning. Returns ``False`` for digest-only revisions and for any
+    situation in which the byte source would also return ``None``.
+    """
+    resolved = owner._ground_workspace_head_and_metadata()
+    return resolved is not None and resolved[2].byte_authority == "tree-backed"

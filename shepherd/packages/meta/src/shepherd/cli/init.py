@@ -79,16 +79,14 @@ def init(
     else:
         click.echo(f"  adoption: {adopt} ({adopted_count} filesystem change(s))")
     click.echo()
-    click.echo("For the prepared quickstart (CPython 3.12 on a supported ARM64 host):")
-    click.echo("  shepherd runtime install")
+    click.echo("For a portable proposal, run a demo you saved before initialization:")
     click.echo("  shepherd doctor")
-    click.echo("  sp demo write quickstart > quickstart_demo.py")
-    click.echo("  python quickstart_demo.py")
-    click.echo("  sp run list")
-    click.echo("  sp run changeset --latest")
-    click.echo("For a local task without a prepared runtime:")
-    click.echo("  sp demo write offline-task > local.py")
-    click.echo("  python local.py")
+    click.echo("  python demo.py")
+    click.echo("Or run the demo directly without adding files:")
+    click.echo("  shepherd demo write quickstart | python -")
+    click.echo("  shepherd run changeset --latest")
+    click.echo("For managed Python tasks, use shepherd runtime install and shepherd doctor python.")
+    click.echo("For the Claude CLI, use shepherd doctor claude.")
 
 
 def _ensure_git_workspace(workspace: Path, *, init_git: bool) -> str:

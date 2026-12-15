@@ -1,9 +1,8 @@
-"""Offline checks for the prepared quickstart. Only an explicit install can fetch."""
+"""Offline checks for managed Python. Only an explicit install can fetch."""
 
 from __future__ import annotations
 
 import os
-import sysconfig
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,12 +30,12 @@ def workspace_run_ready(workspace: ShepherdWorkspace) -> bool:
     )
 
 
-HOST_HINT = "Use CPython 3.12 on macOS ARM64 or an eligible Linux ARM64 host."
+HOST_HINT = "Use CPython 3.11-3.14 on macOS ARM64 or an eligible Linux ARM64 host for the CPython 3.12 worker."
 _REMEDIES = {
     "prepared-host": HOST_HINT,
     "interpreter-layer": INSTALL_HINT,
     "runtime-scratch": "Check the permissions and free space in your temporary directory.",
-    "runtime-packages": "Reinstall shepherd-ai and its dependencies in a clean CPython 3.12 environment.",
+    "runtime-packages": "Reinstall shepherd-ai in a clean CPython 3.11-3.14 environment.",
     "runtime-assembly": "Check disk space and the host runtime libraries and CA bundle.",
     "confined-imports": "Check native confinement and execution permissions in this environment.",
 }
@@ -54,9 +53,6 @@ class RuntimeCheck:
 def require_prepared_host() -> dict[str, str]:
     """Check eligibility before downloading an archive. Only the primer tests a real launch."""
     facts = runtime_platform()
-    abi = sysconfig.get_config_var("SOABI")
-    if abi != facts["abi"]:
-        raise RuntimeError(f"host ABI {abi!r} differs from the required {facts['abi']!r}")
     profile = facts["system_profile"]
     if not preparation_profile_available(profile):
         if profile == LINUX_PROFILE:
@@ -80,7 +76,7 @@ def prepared_runtime_checks() -> tuple[RuntimeCheck, ...]:
     def start(stage: str) -> None:
         nonlocal current
         if stage == "runtime-assembly":
-            details["runtime-packages"] = "copied selected packages and verified installed RECORD entries"
+            details["runtime-packages"] = "verified first-party worker files and installed RECORD entries"
         current = stage
 
     try:

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from shepherd_dialect.workspace_control._prepared_json import array, canonical_bytes, fields, record
 from shepherd_dialect.workspace_control.identity_json import require_digest_citation
@@ -32,9 +32,9 @@ from shepherd_dialect.workspace_control.task_records import ResolvedTaskNode, Ta
 ARTIFACT_SCHEMA = "shepherd.task_artifact.v4"
 ATTESTATION_SCHEMA = "shepherd.task_attestation.v3"
 ARTIFACT_ENVELOPE_SCHEMA = "shepherd.workspace_control.task_artifact.v3"
-LEDGER_SCHEMA = "shepherd.workspace_control.tasks.v4"
+LEDGER_SCHEMA = "shepherd.workspace_control.tasks.v5"
 ARTIFACT_REF_SCHEMA = "shepherd.workspace_control.task_artifact_ref.v2"
-LOCK_SCHEMA = "shepherd.prepared_task_lock.v1"
+LOCK_SCHEMA = "shepherd.prepared_task_lock.v2"
 IMAGE_SCHEMA = "vcs_core.file_image.v1"
 RECORD_BYTES = 262_144
 
@@ -231,11 +231,71 @@ class PreparedTaskAttestation:
         return digest(self.canonical_bytes)
 
 
+WRITER_NAME = "_shepherd_propose"
+
+
+def declaration_record(
+    *,
+    name: str,
+    version: str,
+    contract: PreparedTaskContract,
+    declared_dependencies: dict[str, Any],
+    derived_from: list[str],
+) -> dict[str, Any]:
+    """Construct the only valid non-executable composition from immutable inputs."""
+    from shepherd_dialect.workspace_control.agent_contract import AGENT_SCHEMA, validate_agent_contract
+
+    validate_agent_contract(name, contract)
+    dependencies(declared_dependencies)
+    provenance({"produced_by_run": None, "derived_from": derived_from, "source_identity": None})
+    implementation = digest(canonical_bytes({"schema": AGENT_SCHEMA, "name": name, "contract": contract.to_json()}))
+    revision = TaskRevisionSpec(
+        contract.digest,
+        implementation,
+        {alias: TaskDependencySpec(**value) for alias, value in declared_dependencies.items()},
+    )
+    validation = {
+        "schema": "shepherd.agent_validation.v1",
+        "task_revision_digest": revision.digest,
+        "observation": "validated_contract",
+        "derived_from": derived_from,
+    }
+    node = ResolvedTaskNode(
+        name, version, revision.digest, contract.digest, implementation, digest(bounded_bytes(validation))
+    )
+    return {
+        "schema": LOCK_SCHEMA,
+        "kind": "agent",
+        "contract": contract.to_json(),
+        "revision": revision.to_json(),
+        "validation": validation,
+        "node": node.to_json(),
+    }
+
+
+def _validate_declaration(data: dict[str, Any]) -> None:
+    fields(data, {"schema", "kind", "contract", "revision", "validation", "node"})
+    node = record(data["node"])
+    validation = record(data["validation"])
+    expected = declaration_record(
+        name=task_id(node.get("task_id")),
+        version=text(node.get("version")),
+        contract=PreparedTaskContract.from_json(data["contract"]),
+        declared_dependencies=record(record(data["revision"]).get("declared_dependencies")),
+        derived_from=[text(parent) for parent in array(validation.get("derived_from"))],
+    )
+    if bounded_bytes(expected) != bounded_bytes(data):
+        raise ValueError("agent lock disagrees with its declaration or validation evidence")
+
+
 def validate_lock(value: object) -> None:
     """Validate every prepared identity family and cross-record citation together."""
     data = record(value)
-    fields(data, {"schema", "contract", "artifact", "revision", "attestation", "node"})
-    if data["schema"] != LOCK_SCHEMA:
+    if data.get("kind") == "agent":
+        _validate_declaration(data)
+        return
+    fields(data, {"schema", "kind", "contract", "artifact", "revision", "attestation", "node"})
+    if data["schema"] != LOCK_SCHEMA or data["kind"] != "python":
         raise ValueError("unsupported prepared task lock epoch")
     contract = PreparedTaskContract.from_json(data["contract"])
     artifact = PreparedTaskArtifact.from_json(data["artifact"])
@@ -249,7 +309,8 @@ def validate_lock(value: object) -> None:
         node_data,
         {"task_id", "version", "task_revision_digest", "contract_digest", "artifact_digest", "task_attestation_digest"},
     )
-    task_id(node_data["task_id"])
+    if task_id(node_data["task_id"]) == WRITER_NAME:
+        raise ValueError("the workspace writer name is reserved")
     text(node_data["version"])
     node = ResolvedTaskNode.from_json(node_data)
     facts = attestation.to_json()
@@ -290,6 +351,10 @@ class PreparedTaskLock:
         return read_record(self.canonical_bytes, RECORD_BYTES)
 
     @property
+    def kind(self) -> Literal["python", "agent"]:
+        return "agent" if self.to_json()["kind"] == "agent" else "python"
+
+    @property
     def node(self) -> ResolvedTaskNode:
         return ResolvedTaskNode.from_json(record(self.to_json()["node"]))
 
@@ -299,6 +364,8 @@ class PreparedTaskLock:
 
     @property
     def artifact(self) -> PreparedTaskArtifact:
+        if self.kind != "python":
+            raise ValueError("agent declarations do not carry Python images")
         return PreparedTaskArtifact.from_json(self.to_json()["artifact"])
 
     @property
@@ -307,6 +374,8 @@ class PreparedTaskLock:
 
     @property
     def attestation(self) -> PreparedTaskAttestation:
+        if self.kind != "python":
+            raise ValueError("agent declarations have no preparation attestation")
         return PreparedTaskAttestation.from_json(self.to_json()["attestation"])
 
     @property
@@ -330,7 +399,9 @@ class PreparedTaskLock:
         return self.node.task_attestation_digest
 
     @property
-    def import_path(self) -> str:
+    def import_path(self) -> str | None:
+        if self.kind == "agent":
+            return None
         entrypoint_value = record(self.artifact.to_json()["entrypoint"])
         return f"{text(entrypoint_value['module'])}:{text(entrypoint_value['qualname'])}"
 
@@ -340,17 +411,22 @@ class PreparedTaskLock:
 
     @property
     def source_identity(self) -> str | None:
+        if self.kind == "agent":
+            return None
         value = self.attestation.to_json()["source_identity"]
         return None if value is None else text(value)
 
     @property
     def produced_by_run(self) -> str | None:
+        if self.kind == "agent":
+            return None
         value = self.attestation.to_json()["produced_by_run"]
         return None if value is None else text(value)
 
     @property
     def derived_from(self) -> tuple[str, ...]:
-        return tuple(text(value) for value in array(self.attestation.to_json()["derived_from"]))
+        evidence = self.to_json()["validation"] if self.kind == "agent" else self.attestation.to_json()
+        return tuple(text(value) for value in array(evidence["derived_from"]))
 
     @property
     def declared_dependencies(self) -> dict[str, TaskDependencySpec]:
@@ -372,6 +448,10 @@ class PreparedTaskVersion:
 
     def to_json(self) -> dict[str, Any]:
         return read_record(self.canonical_bytes, RECORD_BYTES)
+
+    @property
+    def kind(self) -> Literal["python", "agent"]:
+        return self.lock.kind
 
     @property
     def lock(self) -> PreparedTaskLock:
@@ -417,7 +497,7 @@ class PreparedTaskVersion:
         return self.lock.attestation
 
     @property
-    def import_path(self) -> str:
+    def import_path(self) -> str | None:
         return self.lock.import_path
 
     @property
@@ -455,9 +535,12 @@ class PreparedTaskVersion:
 
 def _validate_version(value: object, *, identity: str | None = None) -> None:
     item = record(value)
-    fields(item, {"lock", "artifact_ref", "base_version", "status", "metadata"})
-    validate_lock(item["lock"])
-    lock = record(item["lock"])
+    lock = record(item.get("lock"))
+    expected = {"lock", "base_version", "status", "metadata"}
+    if lock.get("kind") == "python":
+        expected.add("artifact_ref")
+    fields(item, expected)
+    validate_lock(lock)
     node = record(lock["node"])
     if identity is not None and node["task_id"] != identity:
         raise ValueError("task ledger node identity/version mismatch")
@@ -466,7 +549,8 @@ def _validate_version(value: object, *, identity: str | None = None) -> None:
     if item["status"] not in {"draft", "active", "superseded"}:
         raise ValueError("invalid task version status")
     record(item["metadata"])
-    validate_artifact_ref(item["artifact_ref"], PreparedTaskArtifact.from_json(lock["artifact"]))
+    if lock["kind"] == "python":
+        validate_artifact_ref(item["artifact_ref"], PreparedTaskArtifact.from_json(lock["artifact"]))
 
 
 def prepared_task_lock(
@@ -481,6 +565,7 @@ def prepared_task_lock(
     return PreparedTaskLock.from_json(
         {
             "schema": LOCK_SCHEMA,
+            "kind": "python",
             "contract": contract.to_json(),
             "artifact": artifact.to_json(),
             "revision": revision.to_json(),
@@ -528,11 +613,15 @@ def validate_ledger(value: object) -> dict[str, Any]:
         task_id(identity)
         seen: set[str] = set()
         active = 0
+        kinds: set[str] = set()
         for raw in array(versions):
             _validate_version(raw, identity=identity)
             item = record(raw)
             lock = record(item["lock"])
             node = record(lock["node"])
+            kinds.add(text(lock["kind"]))
+            if len(kinds) > 1:
+                raise ValueError("task versions cannot change implementation kind")
             version = text(node["version"])
             if (
                 not version.startswith("v")
@@ -558,11 +647,13 @@ __all__ = [
     "IMAGE_SCHEMA",
     "LEDGER_SCHEMA",
     "LOCK_SCHEMA",
+    "WRITER_NAME",
     "PreparedTaskArtifact",
     "PreparedTaskAttestation",
     "PreparedTaskLock",
     "PreparedTaskVersion",
     "declaration_inputs",
+    "declaration_record",
     "prepared_task_lock",
     "procedure_digest",
     "validate_artifact_envelope",

@@ -8,7 +8,8 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
-from pathlib import Path, PurePosixPath
+from pathlib import Path
+from threading import RLock
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NoReturn, Protocol, Self
 
 from shepherd2.schemas.execution import execution_id_for
@@ -58,9 +59,7 @@ from shepherd_dialect.workspace_control.identities import (
     coerce_task_ref,
 )
 from shepherd_dialect.workspace_control.input_refs import (
-    RunArtifactInputRef,
     build_run_args_payload,
-    iter_run_artifact_input_refs,
     validate_run_artifact_input_refs,
 )
 from shepherd_dialect.workspace_control.may import (
@@ -104,13 +103,8 @@ from shepherd_dialect.workspace_control.run_ledger import (
 )
 from shepherd_dialect.workspace_control.run_outputs import RunOutput
 from shepherd_dialect.workspace_control.runtime_provider import (
-    CLAUDE_WORKSPACE_INPUT_DIR,
-    ClaudeWorkspaceRuntimeProvider,
     RuntimeProviderTaskExecutorDescriptor,
-    StaticWorkspaceRuntimeProvider,
-    WorkspaceProviderTaskIdentity,
     WorkspaceRunRuntimePlan,
-    WorkspaceRuntimeInputArtifact,
     WorkspaceRuntimePlanError,
     resolve_workspace_run_runtime_plan,
 )
@@ -157,11 +151,12 @@ if TYPE_CHECKING:
     from types import TracebackType
 
     from shepherd_runtime.nucleus import GitRepo
-    from vcs_core.file_images import CapturedFileImage
     from vcs_core.runtime_api import AuthorityDecision
+    from vcs_core.spi import RawFilePut
     from vcs_core.types import RetainedOutputSelectionResult, RetainedOutputSettlementResult
 
     from shepherd_dialect.runtime_options import RuntimeOptions
+    from shepherd_dialect.workspace_control.agent_spec import AgentSpec
     from shepherd_dialect.workspace_control.changesets import Changeset
     from shepherd_dialect.workspace_control.flow_context import FlowRunContext
     from shepherd_dialect.workspace_control.prepared_task_records import PreparedTaskLock, PreparedTaskVersion
@@ -171,6 +166,7 @@ if TYPE_CHECKING:
     from shepherd_dialect.workspace_control.run_handles import WorkspaceRun
     from shepherd_dialect.workspace_control.task_contracts import CompiledTaskContract
     from shepherd_dialect.workspace_control.task_handles import WorkspaceTask
+    from shepherd_dialect.workspace_control.text_edits import TextEdit
 
 JsonObject = dict[str, object]
 LaunchSurfaceValue = Literal["python", "cli", "model_tool", "sdk", "operator"]
@@ -487,6 +483,27 @@ class ShepherdWorkspace:
         self._ensure_open("acquire workspace GitRepo")
         return selected_workspace_git_repo(self.mg)
 
+    def read_text(self, *, repo: GitRepo, path: str) -> str:
+        """Read up to 1 MiB of selected UTF-8 text, preserving all line endings."""
+        from shepherd_dialect.workspace_control.text_edits import read_text
+
+        self._ensure_open("read a selected file")
+        return read_text(self.mg, repo=repo, path=path)
+
+    def propose(self, *, repo: GitRepo, path: str, text: str) -> WorkspaceRun:
+        """Retain a caller-supplied UTF-8 edit without writing to the checkout."""
+        from shepherd_dialect.workspace_control.text_edits import propose
+
+        self._ensure_open("propose a file")
+        return propose(self, repo=repo, path=path, text=text)
+
+    def propose_local(self, *, repo: GitRepo, path: str) -> WorkspaceRun:
+        """Propose one disjoint local text edit after comparing it with the last checkout."""
+        from shepherd_dialect.workspace_control.text_edits import propose
+
+        self._ensure_open("propose a local file")
+        return propose(self, repo=repo, path=path, local=True)
+
     def bind(self, *, root: str | Path, name: str) -> GitRepo:
         """Bind a named, disjoint sub-root ``GitRepo`` handle (Lane C, LC-1).
 
@@ -738,6 +755,7 @@ class ShepherdWorkspace:
             launch_surface="python",
             flow_context=flow_context,
             value_only=repo is None,
+            repo=repo,
         )
         return WorkspaceRun(self, record)
 
@@ -882,55 +900,81 @@ class TaskLibraryClient:
         self._workspace = workspace
         # The sole prepared-registration owner, acquired lazily with host authority.
         self._registration_preparation: object | None = None
+        self._registration_writes = RLock()
+        self._owner_lock = RLock()
 
     @property
     def mg(self) -> VcsCore:
         return self._workspace.mg
 
-    def _prepared_owner(self, *, require_runtime: bool = True) -> RegistrationPreparationOwner:
-        """Acquire one owner; provisioning bytes are needed only for new preparation."""
+    def _prepared_owner(
+        self, *, require_runtime: bool = True, new_declaration: bool = False
+    ) -> RegistrationPreparationOwner:
+        """Issue the durable publication owner once and add worker authority only as needed."""
         from shepherd_dialect.workspace_control.registration import RegistrationPreparationOwner
         from shepherd_dialect.workspace_control.registration_host import (
-            configure_registration_core,
             provision_registration_host,
+            registration_publication,
         )
 
-        runtime: CapturedFileImage | None
-        host = self._workspace._registration_host
-        if host is not None:
-            host.check_configuration()
-        if isinstance(self._registration_preparation, RegistrationPreparationOwner):
-            if require_runtime and self._registration_preparation.runtime is None:
-                if host is None:
-                    raise TaskRegistrationError("new preparation requires registration host configuration")
-                self._registration_preparation.runtime = host.captured_runtime()
-            return self._registration_preparation
-        if self._workspace.workspace_path is None:
-            raise TaskRegistrationError("prepared registration requires a workspace path")
-        if host is None:
-            if not require_runtime:
-                raise TaskRegistrationError("registration recovery requires existing host configuration")
-            host, runtime = provision_registration_host(self._workspace.workspace_path)
-            configure_registration_core(self.mg, host)
-            self._workspace._registration_host = host
-        else:
-            runtime = host.captured_runtime() if require_runtime else None
-        return RegistrationPreparationOwner(
-            self,
-            publication=host.publication,
-            bootstrap=host.bootstrap,
-            runtime=runtime,
-            ledger_authority=mint_ledger_write_authority(),
-        )
+        with self._owner_lock:
+            workspace = self._workspace.workspace_path
+            owner = self._registration_preparation
+            host = self._workspace._registration_host
+            if not isinstance(owner, RegistrationPreparationOwner):
+                if workspace is None:
+                    raise TaskRegistrationError("registration requires a workspace path")
+                policy = registration_publication(workspace, existing=not require_runtime and not new_declaration)
+                if host is not None:
+                    policy = host.publication
+                self.mg.configure_registration_preparation(policy)
+                owner = RegistrationPreparationOwner(
+                    self,
+                    publication=policy,
+                    bootstrap=None if host is None else host.bootstrap,
+                    runtime=None,
+                    ledger_authority=mint_ledger_write_authority(),
+                )
+            if require_runtime:
+                if host is not None:
+                    host.check_configuration()
+                if owner.runtime is None:
+                    if workspace is None:
+                        raise TaskRegistrationError("registration requires a workspace path")
+                    if host is None:
+                        host, runtime = provision_registration_host(workspace)
+                        host = replace(host, publication=owner.policy)
+                        self._workspace._registration_host = host
+                    else:
+                        runtime = host.captured_runtime()
+                    owner.provision(host.bootstrap, runtime)
+            return owner
 
     def inspect_registration(self, operation_ref: str) -> RegistrationReceipt:
-        """Observe an exact registration outcome without resubmitting source."""
+        """Read the exact durable outcome without acquiring a worker."""
+        self._workspace._ensure_open("inspect registration")
         return self._prepared_owner(require_runtime=False).inspect(operation_ref)
 
+    def cancel_registration(self, operation_ref: str) -> RegistrationReceipt:
+        """Cancel an owned registration before finalization and report any cleanup debt."""
+        self._workspace._ensure_open("cancel registration")
+        return self._prepared_owner(require_runtime=False).cancel(operation_ref)
+
     def resume_registration(self, operation_ref: str) -> RegistrationReceipt:
-        """Retry the existing owner's recovery protocol for an interrupted registration."""
+        """Resume one interrupted registration, never replaying a consumed preparation attempt."""
         self._workspace._ensure_open("resume registration")
-        return self._prepared_owner(require_runtime=False).resume(operation_ref)
+        with self._registration_writes:
+            owner = self._prepared_owner(require_runtime=False)
+            receipt = owner.resume(operation_ref)
+            if receipt.to_json()["outcome"] != "pending":
+                return receipt
+            if owner.publication.read_staged_binding(operation_ref, TASK_LEDGER_BINDING) is None:
+                if not owner._admitted(operation_ref).request.is_agent:
+                    self._prepared_owner()
+                receipt = owner.prepare_candidate(operation_ref)
+                if receipt.to_json()["outcome"] != "pending":
+                    return receipt
+            return owner.publish_candidate(operation_ref)
 
     def list(self, *, status: str | None = None, prefix: str | None = None) -> tuple[TaskSummary, ...]:
         return list_tasks(self.mg, status=status, prefix=prefix)
@@ -950,12 +994,17 @@ class TaskLibraryClient:
                 "base_version": task.base_version,
                 "status": task.status,
                 "import_path": task.import_path,
+                "kind": task.kind,
                 "contract": task.contract.to_json(),
                 "revision": task.revision.to_json(),
-                "attestation": task.attestation.to_json(),
+                **(
+                    {"attestation": task.attestation.to_json()}
+                    if task.kind == "python"
+                    else {"validation": task.lock.to_json()["validation"]}
+                ),
                 "metadata": task.metadata,
             },
-            "artifact": task.artifact.to_json(),
+            "artifact": task.artifact.to_json() if task.kind == "python" else None,
             "artifact_error": None,
         }
 
@@ -970,7 +1019,7 @@ class TaskLibraryClient:
 
     def register(
         self,
-        source: str,
+        source: str | AgentSpec,
         *,
         task_id: str | None = None,
         may_default: str | None = None,
@@ -979,28 +1028,12 @@ class TaskLibraryClient:
         produced_by_run: str | None = None,
         derived_from: tuple[str, ...] = (),
         source_identity: str | None = None,
-    ) -> PreparedTaskVersion:
-        """Register a task source as a new task version.
-
-        Declared dependencies must resolve at registration. Linked execution and run-produced
-        source attribution are unsupported. Use the returned task ID for subsequent runs.
-
-        The task module's top-level name must not be a Python standard-library module name or a
-        package of the prepared runtime (for example ``queue``, ``json``, ``shepherd`` or
-        ``pydantic``); registration refuses such a name before anything is prepared.
-        """
+    ) -> WorkspaceTask:
+        """Return the exact registered task, reusing an identical active definition."""
         self._workspace._ensure_open("register a task")
-        if not isinstance(source, str):
-            raise TaskRegistrationError(
-                "callable registration is unsupported; pass a canonical 'module:qualname' import path"
-            )
-        _refuse_producer(produced_by_run, source_identity)
-        from shepherd_dialect.workspace_control.prepared_ingress import capture_import_path
-
-        captured = capture_import_path(source)
-        return self._register_captured(
-            captured,
-            task_id=task_id or _default_task_id(source),
+        return self._register_definition(
+            source,
+            task_id=task_id,
             base_version=None,
             may_default=may_default,
             declared_dependencies=declared_dependencies,
@@ -1008,6 +1041,128 @@ class TaskLibraryClient:
             produced_by_run=produced_by_run,
             derived_from=derived_from,
             source_identity=source_identity,
+        )
+
+    def _register_definition(
+        self,
+        source: str | AgentSpec,
+        *,
+        task_id: str | None,
+        base_version: str | None,
+        may_default: str | None,
+        declared_dependencies: Mapping[str, DeclaredDependencyInput] | None,
+        metadata: Mapping[str, object] | None,
+        produced_by_run: str | None,
+        derived_from: tuple[str, ...],
+        source_identity: str | None,
+    ) -> WorkspaceTask:
+        from shepherd_dialect.workspace_control.agent_spec import AgentSpec
+        from shepherd_dialect.workspace_control.prepared_ingress import capture_import_path
+
+        if type(source) not in (str, AgentSpec):
+            raise TaskRegistrationError(
+                "callable registration is unsupported; choose @sp.agent for instructions or a canonical "
+                "'module:qualname' import path or register_file for managed Python"
+            )
+        _refuse_producer(produced_by_run, source_identity)
+        if isinstance(source, str):
+            captured: object = capture_import_path(source)
+            name = _default_task_id(source)
+        else:
+            captured = source
+            name = source.name
+        return self._register_captured(
+            captured,
+            task_id=name if task_id is None else task_id,
+            base_version=base_version,
+            may_default=may_default,
+            declared_dependencies=declared_dependencies,
+            metadata=metadata,
+            produced_by_run=produced_by_run,
+            derived_from=derived_from,
+            source_identity=source_identity,
+        )
+
+    def register_file(
+        self,
+        path: str | Path,
+        *,
+        entrypoint: str,
+        task_id: str | None = None,
+        may_default: str | None = None,
+        declared_dependencies: Mapping[str, DeclaredDependencyInput] | None = None,
+        metadata: Mapping[str, object] | None = None,
+        derived_from: tuple[str, ...] = (),
+        produced_by_run: str | None = None,
+        source_identity: str | None = None,
+    ) -> WorkspaceTask:
+        """Capture one explicit Python file, independent of the client's import path."""
+        self._workspace._ensure_open("register a task file")
+        _refuse_producer(produced_by_run, source_identity)
+        from shepherd_dialect.workspace_control.prepared_ingress import capture_source_file
+
+        captured = capture_source_file(path, qualname=entrypoint)
+        identity = _default_task_id(f"{captured.module}:{entrypoint}") if task_id is None else task_id
+        return self._register_captured(
+            captured,
+            task_id=identity,
+            base_version=None,
+            may_default=may_default,
+            declared_dependencies=declared_dependencies,
+            metadata=metadata,
+            produced_by_run=None,
+            derived_from=derived_from,
+            source_identity=None,
+        )
+
+    def update_file(
+        self,
+        task_id: str,
+        path: str | Path,
+        *,
+        entrypoint: str,
+        base_version: str,
+        may_default: str | None = None,
+        declared_dependencies: Mapping[str, DeclaredDependencyInput] | None = None,
+        metadata: Mapping[str, object] | None = None,
+        derived_from: tuple[str, ...] = (),
+        produced_by_run: str | None = None,
+        source_identity: str | None = None,
+    ) -> WorkspaceTask:
+        """Replace an exact active definition using one file, without importing it."""
+        self._workspace._ensure_open("update a task file")
+        _refuse_producer(produced_by_run, source_identity)
+        from shepherd_dialect.workspace_control.prepared_ingress import capture_source_file
+
+        return self._register_captured(
+            capture_source_file(path, qualname=entrypoint),
+            task_id=task_id,
+            base_version=base_version,
+            may_default=may_default,
+            declared_dependencies=declared_dependencies,
+            metadata=metadata,
+            produced_by_run=None,
+            derived_from=derived_from,
+            source_identity=None,
+        )
+
+    def _register_writer(self, spec: AgentSpec) -> WorkspaceTask:
+        from shepherd_dialect.workspace_control.agent_spec import AgentSpec, writer_spec
+
+        self._workspace._ensure_open("register the text writer")
+        if type(spec) is not AgentSpec or spec.canonical_bytes != writer_spec().canonical_bytes:
+            raise TaskRegistrationError("invalid built-in text writer")
+        return self._register_captured(
+            spec,
+            task_id=spec.name,
+            base_version=None,
+            may_default=None,
+            declared_dependencies=None,
+            metadata=None,
+            produced_by_run=None,
+            derived_from=(),
+            source_identity=None,
+            writer=True,
         )
 
     def update_source(
@@ -1023,7 +1178,7 @@ class TaskLibraryClient:
         metadata: Mapping[str, object] | None = None,
         produced_by_run: str | None = None,
         derived_from: tuple[str, ...] = (),
-    ) -> PreparedTaskVersion:
+    ) -> WorkspaceTask:
         """Commit a generated source update derived from an existing task version."""
         self._workspace._ensure_open("update task source")
         _refuse_producer(produced_by_run)
@@ -1053,7 +1208,7 @@ class TaskLibraryClient:
         metadata: Mapping[str, object] | None = None,
         produced_by_run: str | None = None,
         derived_from: tuple[str, ...] = (),
-    ) -> PreparedTaskVersion:
+    ) -> WorkspaceTask:
         """Register generated task source directly into the task artifact store.
 
         The task module's top-level name must not be a Python standard-library module name or a
@@ -1079,7 +1234,7 @@ class TaskLibraryClient:
     def update(
         self,
         task_id: str,
-        source: str,
+        source: str | AgentSpec,
         *,
         base_version: str,
         produced_by_run: str | None = None,
@@ -1088,20 +1243,11 @@ class TaskLibraryClient:
         may_default: str | None = None,
         declared_dependencies: Mapping[str, DeclaredDependencyInput] | None = None,
         metadata: Mapping[str, object] | None = None,
-    ) -> PreparedTaskVersion:
+    ) -> WorkspaceTask:
         """Commit an updated task definition version."""
         self._workspace._ensure_open("update a task")
-        # Refuse an unsupported source kind before run-produced citation validation, so a callable
-        # cannot surface an unrelated source-identity diagnostic instead of the real reason.
-        if not isinstance(source, str):
-            raise TaskRegistrationError(
-                "callable registration is unsupported; pass a canonical 'module:qualname' import path"
-            )
-        _refuse_producer(produced_by_run, source_identity)
-        from shepherd_dialect.workspace_control.prepared_ingress import capture_import_path
-
-        return self._register_captured(
-            capture_import_path(source),
+        return self._register_definition(
+            source,
             task_id=task_id,
             base_version=base_version,
             may_default=may_default,
@@ -1124,13 +1270,18 @@ class TaskLibraryClient:
         produced_by_run: str | None,
         derived_from: tuple[str, ...],
         source_identity: str | None,
-    ) -> PreparedTaskVersion:
+        writer: bool = False,
+    ) -> WorkspaceTask:
+        from shepherd_dialect.workspace_control.agent_spec import AgentSpec
         from shepherd_dialect.workspace_control.prepared_ingress import register_captured_source
+        from shepherd_dialect.workspace_control.prepared_task_records import WRITER_NAME
         from shepherd_dialect.workspace_control.registration_records import (
             CEILING_PROVENANCE_METADATA_KEY,
             DERIVED_FROM_CALLABLE_METADATA_KEY,
         )
 
+        if (task_id == WRITER_NAME) != writer:
+            raise TaskRegistrationError("the workspace writer name is reserved")
         resolved_metadata = dict(metadata or {})
         for reserved in (CEILING_PROVENANCE_METADATA_KEY, DERIVED_FROM_CALLABLE_METADATA_KEY):
             if reserved in resolved_metadata:
@@ -1146,18 +1297,25 @@ class TaskLibraryClient:
             if policy not in {"ReadOnly", "ReadWrite"}:
                 raise TaskRegistrationError("prepared registration supports ReadOnly or ReadWrite task authority")
         dependencies = _coerce_declared_dependencies(declared_dependencies)
-        return register_captured_source(
-            self._prepared_owner(),
-            captured,
-            task_id=task_id,
-            base_version=base_version,
-            may_default=policy,
-            declared_dependencies={alias: value.to_json() for alias, value in dependencies.items()},
-            metadata=resolved_metadata,
-            produced_by_run=produced_by_run,
-            derived_from=derived_from,
-            source_identity=source_identity,
-        )
+        with self._registration_writes:
+            agent = type(captured) is AgentSpec
+            active = self.get(task_id)
+            if active is not None and (active.kind == "agent") != agent:
+                raise TaskRegistrationError("changing task implementation kind requires a new task name")
+            owner = self._prepared_owner(require_runtime=not agent, new_declaration=agent)
+            version = register_captured_source(
+                owner,
+                captured,
+                task_id=task_id,
+                base_version=base_version,
+                may_default=policy,
+                declared_dependencies={alias: value.to_json() for alias, value in dependencies.items()},
+                metadata=resolved_metadata,
+                produced_by_run=produced_by_run,
+                derived_from=derived_from,
+                source_identity=source_identity,
+            )
+            return self.task(f"{version.task_id}@{version.version}")
 
     def activate(self, task_ref: TaskRefInput) -> PreparedTaskVersion:
         """Return an already-active prepared version; preparation admits dependencies first."""
@@ -1749,6 +1907,7 @@ class RunControlClient:
         flow_context: FlowRunContext | None = None,
         binding_roots: Mapping[str, str] | None = None,
         value_only: bool = False,
+        repo: GitRepo | None = None,
     ) -> RunRecord:
         """Start a retained workspace run with optional internal flow metadata.
 
@@ -1761,6 +1920,11 @@ class RunControlClient:
         task = select_task(task_payload, task_ref_id)
         if task is None:
             raise TaskNotFoundError(_task_not_found_message(task_ref_id, from_callable=_task_ref_is_callable(task_ref)))
+        from shepherd_dialect.workspace_control.agent_dispatch import bind_agent, check_dispatch
+
+        runtime_plan = _workspace_run_runtime_plan(runtime)
+        if not task.declared_dependencies:
+            check_dispatch(task, runtime_plan, named=binding_roots is not None)
         if value_only:
             if any("grant" in p for p in task.contract.to_json()["parameters"]):
                 raise RunStartError("value-only invocation cannot acquire task handle grants")
@@ -1825,15 +1989,25 @@ class RunControlClient:
                 authority_decision=authority_decision,
             )
         may_profile = authority_context.effective_may
-        runtime_plan = _workspace_run_runtime_plan(runtime)
         _validate_workspace_runtime_plan_for_placement(runtime_plan, placement_decision)
         if multi_binding is not None and runtime_plan.uses_execution_provider:
             raise RunStartError("multi-binding runs do not support runtime execution providers")
 
+        edit = None
+        if task.kind == "agent":
+            run_args, edit = bind_agent(
+                self.mg,
+                task,
+                runtime_plan,
+                args or {},
+                repo=repo,
+                writable=authority_decision.repo_authority == "readwrite",
+            )
+        else:
+            run_args = dict(args or {})
         self._workspace.trace_store_path.parent.mkdir(parents=True, exist_ok=True)
         run_ref = f"run-{uuid.uuid4().hex[:12]}"
         started_at = _utc_now()
-        run_args = dict(args or {})
         args_payload = build_run_args_payload(
             run_ref=run_ref,
             args=run_args,
@@ -1926,9 +2100,12 @@ class RunControlClient:
             _run_execution_evidence_for_task_executions,
             _failed_task_execution_record,
         )
+        publish = partial(self._publish_record, args_payload=args_payload, flow_run_payload=flow_run_payload)
+        if edit is not None:
+            publish = partial(publish, staged_file=edit.stage(run_ref))
         running = interruption_records.publish_running(
             running,
-            publish=partial(self._publish_record, args_payload=args_payload, flow_run_payload=flow_run_payload),
+            publish=publish,
         )
         return interruption_records.run(
             running,
@@ -1936,6 +2113,7 @@ class RunControlClient:
                 self._execute_nucleus_retained_run,
                 run_ref=run_ref,
                 args=run_args,
+                edit=edit,
                 authority_decision=authority_decision,
                 execution_plan=retained_execution,
                 parent_scope=parent_scope,
@@ -2103,6 +2281,7 @@ class RunControlClient:
         progress: _RetainedRunProgress,
         placement_decision: _WorkspaceRunPlacementDecision,
         runtime_plan: WorkspaceRunRuntimePlan,
+        edit: TextEdit | None = None,
         multi_binding: _MultiBindingRunStaging | None = None,
         single_binding_authority: ConfinedBindingAuthority | None = None,
     ) -> tuple[Any, tuple[TaskResolutionRecord, ...], tuple[TaskExecutionRecord, ...]]:
@@ -2122,6 +2301,7 @@ class RunControlClient:
             placement_decision=placement_decision,
             task_execution_metadata=task_execution_metadata,
             runtime_plan=runtime_plan,
+            edit=edit,
             multi_binding=multi_binding,
             single_binding_authority=single_binding_authority,
             progress=progress,
@@ -2164,56 +2344,27 @@ class RunControlClient:
         placement_decision: _WorkspaceRunPlacementDecision,
         task_execution_metadata: dict[str, object],
         runtime_plan: WorkspaceRunRuntimePlan,
+        edit: TextEdit | None = None,
         progress: _RetainedRunProgress,
         multi_binding: _MultiBindingRunStaging | None = None,
         single_binding_authority: ConfinedBindingAuthority | None = None,
     ) -> Any | None:
         """Return the execution-bound provider for retained runs that require syscall enforcement."""
-        if runtime_plan.provider_kind == "static":
-            if resolved_graph.dependencies:
-                raise RunStartError("static runtime workspace runs do not yet support linked task dependencies")
-            task_execution_metadata["launch_confined_attempted"] = False
-            task_execution_metadata["runtime_provider"] = "static"
-            if runtime_plan.model_name is not None:
-                task_execution_metadata["runtime_model"] = runtime_plan.model_name
-            return StaticWorkspaceRuntimeProvider(
-                task_identity=WorkspaceProviderTaskIdentity(
-                    task_id=root_resolution.task_lock.task_id,
-                    version=root_resolution.task_lock.version,
-                ),
-                kwargs=dict(args),
-                model_name=runtime_plan.model_name,
-                enforce_with_launch_confined=placement_decision.resolved == "jail",
-                launch_metadata=task_execution_metadata,
-            )
-        if runtime_plan.provider_kind == "claude":
-            if resolved_graph.dependencies:
-                raise RunStartError("Claude runtime workspace runs do not yet support linked task dependencies")
-            if placement_decision.resolved != "jail":
-                raise RunStartError("Claude runtime workspace runs require native jail placement")
-            admission = enter_retained_admission(self.mg, admission_stack, root_resolution.task_lock, progress)
-            source_files = admission.source_files()
-            entrypoint = admission.artifact.to_json()["entrypoint"]
-            task_execution_metadata["launch_confined_attempted"] = False
-            task_execution_metadata["runtime_provider"] = "claude"
-            task_execution_metadata["runtime_provider_transport"] = "claude-headless"
-            task_execution_metadata["network_credential_posture"] = "advisory"
-            if runtime_plan.model_name is not None:
-                task_execution_metadata["runtime_model"] = runtime_plan.model_name
-            return ClaudeWorkspaceRuntimeProvider(
-                task_identity=WorkspaceProviderTaskIdentity(
-                    task_id=admission.lock.task_id,
-                    version=admission.lock.version,
-                ),
-                entrypoint=entrypoint,
-                source_files=source_files,
-                kwargs=dict(args),
-                model_name=runtime_plan.model_name,
-                input_artifacts=_workspace_runtime_input_artifacts(self._workspace, args),
-                launch_metadata=task_execution_metadata,
-            )
         if resolved_graph.dependencies:
-            raise RunStartError("prepared retained workspace runs do not yet support linked task dependencies")
+            raise RunStartError("workspace runs do not yet support linked task dependencies")
+        if runtime_plan.uses_execution_provider:
+            from shepherd_dialect.workspace_control.agent_dispatch import agent_provider
+
+            return agent_provider(
+                self._workspace,
+                root_resolution.task_lock,
+                runtime_plan,
+                args,
+                authority=authority_decision.repo_authority,
+                jailed=placement_decision.resolved == "jail",
+                metadata=task_execution_metadata,
+                edit=edit,
+            )
         task_execution_metadata["launch_confined_attempted"] = False
         from shepherd_dialect.workspace_control.prepared_execution import (
             PreparedRootTaskProvider,
@@ -2400,12 +2551,14 @@ class RunControlClient:
         *,
         args_payload: Mapping[str, object] | None = None,
         flow_run_payload: Mapping[str, object] | None = None,
+        staged_file: RawFilePut | None = None,
     ) -> str:
         return publish_run_record(
             self.mg,
             record,
             args_payload=args_payload,
             flow_run_payload=flow_run_payload,
+            **({"staged_file": staged_file} if staged_file is not None else {}),
         )
 
     def _publish_resolution_record(self, run_ref: str, resolution: TaskResolutionRecord) -> str:
@@ -2719,54 +2872,6 @@ def _validate_workspace_runtime_plan_for_placement(
         raise RunStartError(f"{owner} requires native jail support")
     if placement_decision.resolved != "jail":
         raise RunStartError(f"{owner} requires native jail placement")
-
-
-def _workspace_runtime_input_artifacts(
-    workspace: ShepherdWorkspace,
-    args: Mapping[str, object],
-) -> tuple[WorkspaceRuntimeInputArtifact, ...]:
-    return tuple(
-        _workspace_runtime_input_artifact(workspace, ref, index=index)
-        for index, ref in enumerate(iter_run_artifact_input_refs(args), start=1)
-    )
-
-
-def _workspace_runtime_input_artifact(
-    workspace: ShepherdWorkspace,
-    ref: RunArtifactInputRef,
-    *,
-    index: int,
-) -> WorkspaceRuntimeInputArtifact:
-    matches = [
-        output
-        for output in workspace.runs.outputs(run_ref=ref.run_ref, binding=ref.binding)
-        if output.output_id == ref.output_id
-    ]
-    if not matches:
-        raise WorkspaceControlError(f"run artifact input ref cannot resolve output {ref.output_id!r}")
-    output = matches[0]
-    data = output.read_file(ref.path)
-    if data is None:
-        raise WorkspaceControlError(f"run artifact input ref path is not present: {ref.path!r}")
-    label = _runtime_input_label(ref)
-    materialized_path = f"{CLAUDE_WORKSPACE_INPUT_DIR}/{index:02d}-{label}/{PurePosixPath(ref.path).as_posix()}"
-    return WorkspaceRuntimeInputArtifact(
-        source_run_ref=ref.run_ref,
-        source_output_id=ref.output_id,
-        source_output_name=ref.output_name,
-        source_binding=ref.binding,
-        source_path=ref.path,
-        materialized_path=materialized_path,
-        content=data[0],
-        label=ref.label,
-        content_digest=ref.content_digest,
-    )
-
-
-def _runtime_input_label(ref: RunArtifactInputRef) -> str:
-    raw = ref.label or ref.output_id
-    label = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "-" for ch in raw.lower()).strip("-")
-    return label[:48] or "artifact"
 
 
 def _terminal_launch_context_with_execution_evidence(

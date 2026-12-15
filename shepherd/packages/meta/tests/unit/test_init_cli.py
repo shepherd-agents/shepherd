@@ -151,7 +151,7 @@ def test_workspace_init_creates_git_and_vcscore_workspace(tmp_path: Path) -> Non
     assert (root / ".git").exists()
     assert (root / ".vcscore").exists()
     assert "Initialized Shepherd workspace" in result.output
-    assert "sp demo write quickstart" in result.output
+    assert "shepherd demo write quickstart" in result.output
 
 
 def test_pyproject_exposes_sp_and_shepherd_scripts() -> None:

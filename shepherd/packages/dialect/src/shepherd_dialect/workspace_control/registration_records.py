@@ -29,6 +29,7 @@ from shepherd_dialect.workspace_control.prepared_admin import (
 )
 
 REQUEST_SCHEMA = "shepherd.registration_request.v3"
+AGENT_REQUEST_SCHEMA = "shepherd.agent_registration_request.v1"
 ADMITTED_SCHEMA = "shepherd.admitted_registration.v2"
 RECEIPT_SCHEMA = "shepherd.registration_receipt.v1"
 CEILING_PROVENANCE_METADATA_KEY = "shepherd.ceiling_provenance"
@@ -53,28 +54,25 @@ class RegistrationRequest:
 
     def __post_init__(self) -> None:
         data = read_record(self.canonical_bytes)
-        if data.get("schema") != REQUEST_SCHEMA:
+        common = {
+            "schema",
+            "operation_id",
+            "context_id",
+            "expected_world_oid",
+            "task_id",
+            "base_version",
+            "declared_dependencies",
+            "provenance",
+            "metadata",
+            "intrinsic_policy",
+            "ceiling_intent",
+        }
+        if data.get("schema") == AGENT_REQUEST_SCHEMA:
+            fields(data, common | {"contract"})
+        elif data.get("schema") == REQUEST_SCHEMA:
+            fields(data, common | {"task_image", "content", "entrypoint", "environment"})
+        else:
             raise ValueError("unsupported registration request epoch")
-        fields(
-            data,
-            {
-                "schema",
-                "operation_id",
-                "context_id",
-                "expected_world_oid",
-                "task_id",
-                "base_version",
-                "task_image",
-                "content",
-                "entrypoint",
-                "environment",
-                "intrinsic_policy",
-                "ceiling_intent",
-                "declared_dependencies",
-                "provenance",
-                "metadata",
-            },
-        )
         text(data["operation_id"], limit=128)
         context(data["context_id"])
         if data["expected_world_oid"] is not None:
@@ -82,8 +80,7 @@ class RegistrationRequest:
         task_id(data["task_id"])
         if data["base_version"] is not None:
             TaskRef(f"{data['task_id']}@{text(data['base_version'])}")
-        entrypoint(data["entrypoint"])
-        validate_preparation_environment(data["environment"])
+
         policy(data["intrinsic_policy"])
         intent = data["ceiling_intent"]
         if intent == CEILING_INTENT_EXPLICIT:
@@ -101,7 +98,21 @@ class RegistrationRequest:
         metadata = record(data["metadata"])
         if CEILING_PROVENANCE_METADATA_KEY in metadata or DERIVED_FROM_CALLABLE_METADATA_KEY in metadata:
             raise ValueError("registration metadata contains a reserved provenance key")
-        self._image(data)
+        if data["schema"] == AGENT_REQUEST_SCHEMA:
+            from shepherd_dialect.workspace_control.agent_contract import validate_agent_contract
+            from shepherd_dialect.workspace_control.prepared_contracts import PreparedTaskContract
+
+            if intent != CEILING_INTENT_DERIVE:
+                raise ValueError("agent declarations require an annotation-derived ceiling")
+            validate_agent_contract(data["task_id"], PreparedTaskContract.from_json(data["contract"]))
+        else:
+            entrypoint(data["entrypoint"])
+            validate_preparation_environment(data["environment"])
+            self._image(data)
+
+    @property
+    def is_agent(self) -> bool:
+        return bool(self.to_json()["schema"] == AGENT_REQUEST_SCHEMA)
 
     @staticmethod
     def _image(data: dict[str, Any]) -> CapturedFileImage:
@@ -200,6 +211,10 @@ class AdmittedRegistration:
         if data["schema"] != ADMITTED_SCHEMA:
             raise ValueError("unsupported admitted registration epoch")
         request = RegistrationRequest.from_json(data["input"])
+        if request.is_agent:
+            if data["bootstrap"] is not None:
+                raise ValueError("agent declarations cannot carry bootstrap authority")
+            return
         validate_bootstrap(data["bootstrap"])
         if request.to_json()["context_id"] != data["bootstrap"]["context_id"]:
             raise ValueError("admitted request context differs from bootstrap")

@@ -1,7 +1,7 @@
 """Run two sibling proposals and continue from their merged bytes before checkout.
 
-Use a prepared virtual environment. This example owns a temporary project and
-never runs a provider. Its second and third phases use new Python interpreters.
+Run with ordinary Python and Git. Add --prepared to repeat the story with
+confined Python tasks. This example owns a temporary project and never calls a model. Its second and third phases use new Python interpreters.
 """
 
 # ruff: noqa: INP001, PT017
@@ -49,17 +49,29 @@ def checkout() -> dict[str, str]:
     }
 
 
-def propose(ws: sp.ShepherdWorkspace, label: str) -> sp.RunOutput:
+def propose(ws: sp.ShepherdWorkspace, label: str, *, prepared: bool) -> sp.RunOutput:
     """Inspect exactly one retained proposal."""
     name = "A" if label == "other" else label
     expected = {"C": "AB", "Z": "ABAB"}.get(label, label)
     path = f"src/data/{name}.txt"
     repo = ws.git_repo()
-    if name in {"C", "Z"}:
-        run = ws.run("review", repo=repo, name=name, placement="jail")
+    if prepared:
+        if name in {"C", "Z"}:
+            run = ws.run("review", repo=repo, name=name, placement="jail")
+        else:
+            run = ws.run("write", repo=repo, name=f"{name}.txt", text=label, placement="jail")
+        assert run.record.enforcement == "jail"
     else:
-        run = ws.run("write", repo=repo, name=f"{name}.txt", text=label, placement="jail")
-    assert run.record.enforcement == "jail"
+        # An external editor can take exactly these selected inputs and return text.
+        # Keep the edit deterministic so the example works without an account.
+        text = label
+        if name in {"C", "Z"}:
+            text = ws.read_text(repo=repo, path="src/data/A.txt") + ws.read_text(repo=repo, path="src/data/B.txt")
+            if label == "Z":
+                text = ws.read_text(repo=repo, path="src/data/C.txt") + text
+        run = ws.propose(repo=repo, path=f"src/data/{name}.txt", text=text)
+        assert run.record.enforcement == "advisory"
+        assert not Path(".vcscore/prepared-runtime").exists()
     assert ws.runs.trace(run.run_ref) is not None
     assert run.changeset().changed_paths == (path,)
     out = run.output()
@@ -84,16 +96,18 @@ def propose(ws: sp.ShepherdWorkspace, label: str) -> sp.RunOutput:
     return out
 
 
-def siblings(ws: sp.ShepherdWorkspace) -> dict[str, str]:
+def siblings(ws: sp.ShepherdWorkspace, *, prepared: bool) -> dict[str, str]:
     """Propose all siblings before making the first decision."""
-    for task, source in (("write", SOURCE), ("review", REVIEW)):
-        ws.tasks.register_source(task_id=task, module=f"example_{task}", source_text=source, entrypoint=task)
+    if prepared:
+        for task, source in (("write", SOURCE), ("review", REVIEW)):
+            ws.tasks.register_source(task_id=task, module=f"example_{task}", source_text=source, entrypoint=task)
     before = checkout()
-    basis = ws.git_repo().basis.head
+    original = ws.git_repo()
+    basis = original.basis.head
     outputs = {}
     for label in ("A", "B", "other", "D"):
         assert ws.git_repo().basis.head == basis
-        outputs[label] = propose(ws, label)
+        outputs[label] = propose(ws, label, prepared=prepared)
     assert checkout() == before
     outputs["A"].select()
     result = outputs["B"].apply()
@@ -112,12 +126,20 @@ def siblings(ws: sp.ShepherdWorkspace) -> dict[str, str]:
     outputs["other"].release()
     outputs["D"].discard()
     assert ws.git_repo().basis.head == merged
-    propose(ws, "C").discard()
+    assert outputs["B"].refresh().read_file("src/data/A.txt") is None
+    if not prepared:
+        try:
+            ws.propose(repo=original, path="src/data/stale.txt", text="refuse")
+        except (ValueError, WorkspaceControlError):
+            pass
+        else:
+            raise AssertionError("Stale proposal was accepted")
+    propose(ws, "C", prepared=prepared).discard()
     assert checkout() == before
     return {key: out.owner.run_id for key, out in outputs.items()} | {"merged": merged}
 
 
-def reopen(ws: sp.ShepherdWorkspace, records: dict[str, str]) -> None:
+def reopen(ws: sp.ShepherdWorkspace, records: dict[str, str], *, prepared: bool) -> None:
     """Check all four decisions after restart before accepting C."""
     assert ws.git_repo().basis.head == records["merged"]
     for name, action in (("A", "selected"), ("B", "applied"), ("other", "released"), ("D", "discarded")):
@@ -132,7 +154,7 @@ def reopen(ws: sp.ShepherdWorkspace, records: dict[str, str]) -> None:
             assert "unconsumed" in str(exc)
         else:
             raise AssertionError("Settled output was reusable")
-    propose(ws, "C").select()
+    propose(ws, "C", prepared=prepared).select()
 
 
 def main() -> None:
@@ -140,6 +162,7 @@ def main() -> None:
     if not __debug__:
         raise SystemExit("Run with assertions enabled.")
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--prepared", action="store_true", help="Use the optional Python worker")
     parser.add_argument("--backend", choices=("copy", "clonefile", "kernel", "fuse"))
     args = parser.parse_args()
     script = Path(__file__).resolve()
@@ -154,21 +177,22 @@ def main() -> None:
         try:
             before = checkout()
             with sp.open(".", backend=args.backend) as ws:
-                records = siblings(ws)
+                records = siblings(ws, prepared=args.prepared)
             for phase in ("reopen", "verify"):
                 call = (
                     "import json,runpy,sys,shepherd as sp\n"
-                    "records, backend = json.loads(sys.argv[2])\n"
+                    "records, backend, prepared = json.loads(sys.argv[2])\n"
                     "with sp.open('.',backend=backend) as ws:\n"
                     "    fn = runpy.run_path(sys.argv[1])\n"
                     + (
-                        "    fn['reopen'](ws,records)"
+                        "    fn['reopen'](ws,records,prepared=prepared)"
                         if phase == "reopen"
-                        else "    fn['propose'](ws, 'Z').discard()"
+                        else "    fn['propose'](ws, 'Z',prepared=prepared).discard()"
                     )
                 )
                 subprocess.run(
-                    [sys.executable, "-I", "-c", call, script, json.dumps([records, args.backend])], check=True
+                    [sys.executable, "-I", "-c", call, script, json.dumps([records, args.backend, args.prepared])],
+                    check=True,
                 )
                 if phase == "reopen":
                     assert checkout() == before

@@ -151,6 +151,19 @@ def read_preparation_attempt(root: Path, attempt_id: str) -> PreparationAttempt 
     return attempt
 
 
+def _refusal_hint(stderr: bytes) -> str:
+    """Show a static hint only. Worker diagnostics are untrusted, never authorization."""
+    last = stderr.rstrip().split(b"\n")[-1]
+    if last.startswith((b"SyntaxError:", b"IndentationError:", b"TabError:")):
+        return "Worker reported a syntax error. Check the submitted module against CPython 3.12."
+    if last.startswith((b"ImportError:", b"ModuleNotFoundError:")):
+        return (
+            "Worker reported an import error. Use the CPython 3.12 standard library and Shepherd task types. "
+            "Client packages are unavailable inside managed Python."
+        )
+    return "preparation did not complete with an uncancelled clean zero exit"
+
+
 class PreparationAttemptError(ValueError):
     """An owned preparation failed; its durable record retains cleanup responsibility."""
 
@@ -321,7 +334,7 @@ class PreparedDeclarationAttempts:
                     attempt,
                     state="refused",
                     residue_ref=None,
-                    diagnostic="preparation did not complete with an uncancelled clean zero exit",
+                    diagnostic=_refusal_hint(result.stderr),
                 )
             else:
                 try:

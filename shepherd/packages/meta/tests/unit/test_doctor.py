@@ -114,23 +114,23 @@ def test_unavailable_host_never_reaches_the_installer(tmp_path, monkeypatch):
     result = runner.invoke(main, ["runtime", "install"])
     assert result.exit_code == 1
     assert "CPython 3.12" in result.output
-    result = runner.invoke(main, ["doctor", "--json"])
+    result = runner.invoke(main, ["doctor", "python", "--json"])
     assert result.exit_code == 1
     report = json.loads(result.output)
-    assert report["workflow"] == "prepared-quickstart"
+    assert report["workflow"] == "prepared-python"
     assert not report["ok"]
     checks = report["checks"]
     assert _find(checks, "prepared-host")["status"] == "failed"
     for name in ("interpreter-layer", "runtime-packages", "runtime-assembly", "confined-imports"):
         assert _find(checks, name)["status"] == "untested"
         assert _find(checks, name)["ok"] is None
-    human = runner.invoke(main, ["doctor"])
+    human = runner.invoke(main, ["doctor", "python"])
     assert "untested" in human.output
     assert "no pinned interpreter release" in human.output
     assert not called
 
 
-def test_wrong_abi_and_privileged_linux_cannot_download(monkeypatch):
+def test_privileged_linux_cannot_download(monkeypatch):
     from click.testing import CliRunner
     from shepherd.cli import main
     from shepherd_dialect.workspace_control import runtime_readiness as readiness
@@ -140,18 +140,13 @@ def test_wrong_abi_and_privileged_linux_cannot_download(monkeypatch):
     monkeypatch.setattr(runtime_release, "install_interpreter_layer", lambda *_args: calls.append("install"))
     facts = {"system_profile": readiness.LINUX_PROFILE, "abi": "cpython-312-aarch64-linux-gnu"}
     monkeypatch.setattr(readiness, "runtime_platform", lambda: facts)
-    monkeypatch.setattr(readiness.sysconfig, "get_config_var", lambda _var: "cpython-313-aarch64-linux-gnu")
     monkeypatch.setattr(readiness, "preparation_profile_available", lambda _profile: False)
     runner = CliRunner()
-    wrong = runner.invoke(main, ["runtime", "install"])
-    assert wrong.exit_code == 1
-    assert "host ABI" in wrong.output
-    monkeypatch.setattr(readiness.sysconfig, "get_config_var", lambda _var: facts["abi"])
     denied = runner.invoke(main, ["runtime", "install"])
     assert denied.exit_code == 1
     assert "Landlock ABI 7+" in denied.output
     assert "non-root" in denied.output
-    doctor = runner.invoke(main, ["doctor"])
+    doctor = runner.invoke(main, ["doctor", "python"])
     assert doctor.exit_code == 1
     assert "Landlock ABI 7+" in doctor.output
     assert "Linux 6.15" in doctor.output
@@ -168,7 +163,8 @@ def test_existing_workspace_requires_its_own_healthy_image(monkeypatch, tmp_path
 
     monkeypatch.setattr(ShepherdWorkspace, "discover", lambda *_args, **_kwargs: nullcontext(_workspace()))
     monkeypatch.setattr(registration_host, "load_registration_host", lambda _root: ChangedImage())
-    check = doctor_module._workspace_activation_check(tmp_path, backend="auto")
+    assert doctor_module._workspace_activation_check(tmp_path, backend="auto")["ok"]
+    check = doctor_module._workspace_image_check(tmp_path)
     assert check["status"] == "failed"
     assert "persisted registration runtime bytes changed" in check["detail"]
     assert "fresh directory" in check["detail"]

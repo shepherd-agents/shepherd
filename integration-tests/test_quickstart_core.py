@@ -32,16 +32,13 @@ def test_quickstart_templates_match_checked_in_examples() -> None:
 
 
 @pytest.mark.parametrize("demo", ["quickstart", "agent-task", "claude-readme"])
-def test_prepared_demos_include_setup_instructions(demo: str) -> None:
-    """Each generated prepared demo explains installation and readiness in order."""
+def test_worker_free_demos_include_setup_instructions(demo: str) -> None:
+    """The first workflow and agent examples need no interpreter layer."""
     result = CliRunner().invoke(shepherd_cli, ["demo", "write", demo])
     assert result.exit_code == 0, result.output
     doctor = "shepherd doctor" if demo == "quickstart" else "shepherd doctor claude"
-    assert (
-        result.output.index("shepherd runtime install")
-        < result.output.index("shepherd init")
-        < result.output.index(doctor)
-    )
+    assert "shepherd runtime install" not in result.output
+    assert result.output.index("shepherd init") < result.output.index(doctor)
 
 
 def test_quickstart_generator_emits_compilable_demo() -> None:
@@ -54,13 +51,14 @@ def test_quickstart_generator_emits_compilable_demo() -> None:
 
 
 def test_agent_task_generator_emits_compilable_demo() -> None:
-    """`sp demo write agent-task` emits a compilable explicit-source script."""
+    """`sp demo write agent-task` emits a compilable typed script."""
     result = CliRunner().invoke(shepherd_cli, ["demo", "write", "agent-task"])
 
     assert result.exit_code == 0, result.output
     assert "import shepherd as sp" in result.output
     assert "def write_program(" in result.output
-    assert "workspace.tasks.register_source(" in result.output
+    assert "@sp.agent" in result.output
+    assert "workspace.tasks.register(write_program)" in result.output
     compile(result.output, "<sp demo write agent-task>", "exec")
 
 
@@ -81,9 +79,8 @@ def test_generated_agent_task_import_is_provider_side_effect_free(tmp_path: Path
     assert callable(namespace["main"])
 
 
-@pytest.mark.prepared_native
 def test_generated_agent_task_registers_its_exact_source(tmp_path: Path) -> None:
-    """The generated public helper performs real prepared registration without provider execution."""
+    """The generated public helper performs real declaration registration without provider execution."""
     result = CliRunner().invoke(shepherd_cli, ["demo", "write", "agent-task"])
     assert result.exit_code == 0, result.output
     generated = tmp_path / "agent_task.py"
@@ -95,12 +92,15 @@ def test_generated_agent_task_registers_its_exact_source(tmp_path: Path) -> None
     init_result = CliRunner().invoke(shepherd_cli, ["init", str(root)])
     assert init_result.exit_code == 0, init_result.output
     with sp.open(root) as workspace:
-        version = namespace["register_task"](workspace)
+        task = namespace["register_task"](workspace)
+        version = task.definition
+        assert task.task_ref == "write_program@v1"
+        assert version.contract == namespace["write_program"].contract
+        assert not (root / ".vcscore/prepared-runtime").exists()
 
-    assert version.task_id == "quickstart.write_program"
-    assert version.import_path == "quickstart_agent_task:write_program"
+    assert version.task_id == "write_program"
+    assert version.kind == "agent"
     assert version.may_default == "ReadWrite"
-    assert version.metadata["shepherd.ceiling_provenance"] == "derived"
     assert "shepherd.derived_from_callable" not in version.metadata
     contract = version.contract.to_json()
     assert [parameter["name"] for parameter in contract["parameters"]] == ["repo", "prompt", "output_path"]
@@ -138,7 +138,6 @@ def test_offline_quickstart_example_runs() -> None:
     assert "retained outputs can be inspected" in proc.stdout
 
 
-@pytest.mark.prepared_native
 def test_world_channel_quickstart_runs_from_initialized_workspace(
     tmp_path: Path,
     monkeypatch,
@@ -162,15 +161,9 @@ def test_world_channel_quickstart_runs_from_initialized_workspace(
     readiness = CliRunner().invoke(shepherd_cli, ["doctor", "--json"])
     assert readiness.exit_code == 0, readiness.output
     checks = {item["name"]: item["status"] for item in json.loads(readiness.output)["checks"]}
-    for check in (
-        "workspace",
-        "prepared-host",
-        "interpreter-layer",
-        "runtime-packages",
-        "runtime-assembly",
-        "confined-imports",
-    ):
+    for check in ("workspace", "declarations", "proposals"):
         assert checks[check] == "passed"
+    assert checks["prepared-python"] == checks["claude"] == "untested"
     assert inventory() == before
 
     proc = subprocess.run(
@@ -184,10 +177,11 @@ def test_world_channel_quickstart_runs_from_initialized_workspace(
     assert proc.returncode == 0, proc.stderr + proc.stdout
     summary = json.loads(proc.stdout)
     assert summary["status"] == "retained"
-    assert summary["output_state"] == "released"
+    assert summary["output_state"] == "unconsumed"
     assert summary["changed_paths"] == ["SHEPHERD_QUICKSTART.txt"]
     assert summary["preview"] == "Hello from a Shepherd retained output.\n"
-    assert summary["settlement"] == "released"
+    assert summary["run_ref"] in summary["inspect"]
+    assert not (root / ".vcscore/prepared-runtime").exists()
 
     show = CliRunner().invoke(shepherd_cli, ["run", "show", "--latest", "--json"])
     assert show.exit_code == 0, show.output

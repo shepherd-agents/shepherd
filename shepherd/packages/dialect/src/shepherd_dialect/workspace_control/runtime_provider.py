@@ -5,12 +5,11 @@ from __future__ import annotations
 import base64
 import json
 import shutil
-import sys
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from shepherd_dialect.provider_runtime import (
     PROVIDER_INVOCATION_COMPLETED,
@@ -24,6 +23,10 @@ from shepherd_dialect.provider_runtime import (
 )
 from shepherd_dialect.providers import ClaudeHeadlessProvider
 from shepherd_dialect.runtime_options import RuntimeOptions, RuntimeOptionsError, parse_runtime_options
+
+if TYPE_CHECKING:
+    from shepherd_dialect.workspace_control.prepared_contracts import PreparedTaskContract
+    from shepherd_dialect.workspace_control.text_edits import TextEdit
 
 JsonObject = dict[str, object]
 WorkspaceRuntimeProviderKind = Literal["static", "claude"]
@@ -175,6 +178,7 @@ class StaticWorkspaceRuntimeProvider:
     task_identity: WorkspaceProviderTaskIdentity
     kwargs: Mapping[str, Any]
     model_name: str | None
+    edit: TextEdit
     enforce_with_launch_confined: bool
     launch_metadata: dict[str, object] | None = None
     provider_id: str = "static"
@@ -194,7 +198,8 @@ class StaticWorkspaceRuntimeProvider:
             from vcs_core.spi import ExecutionAuthorityRequired
 
             raise ExecutionAuthorityRequired("static workspace runtime provider requires execution authority")
-        path, content = _static_runtime_artifact(self.task_identity, self.kwargs)
+        path = self.edit.path
+        root = Path(execution.working_path)
         invocation_id = _static_runtime_invocation_id(self.provider_id, execution)
         started = ProviderEvent(
             kind=PROVIDER_INVOCATION_STARTED,
@@ -219,8 +224,9 @@ class StaticWorkspaceRuntimeProvider:
                 if self.launch_metadata is not None:
                     self.launch_metadata["launch_confined_attempted"] = True
                 proc = execution.launch_confined(
-                    _static_runtime_write_command(path, content),
+                    self.edit.command(root),
                     confinement,
+                    input_text=self.edit.input_text(),
                 )
                 if proc.returncode != 0:
                     message = (
@@ -244,8 +250,9 @@ class StaticWorkspaceRuntimeProvider:
                     )
                     _record_provider_events(self.launch_metadata, (started, failed))
                     raise ProviderInvocationError(message, provider_events=(started, failed))
+                changed = self.edit.verify(root)
             else:
-                _write_static_runtime_artifact(Path(execution.working_path), path, content)
+                changed = self.edit.write(root)
         except ProviderInvocationError:
             raise
         except Exception as exc:
@@ -273,8 +280,9 @@ class StaticWorkspaceRuntimeProvider:
             model=self.model_name,
             payload={
                 "artifact_path": path,
-                "content_digest": digest_jsonable({"path": path, "content": content.decode("utf-8", "replace")}),
+                "content_digest": self.edit.content_digest,
                 "launched_confined": self.enforce_with_launch_confined,
+                "changed": changed,
             },
         )
         _record_provider_events(self.launch_metadata, (started, completed))
@@ -285,7 +293,8 @@ class StaticWorkspaceRuntimeProvider:
                 "provider_id": self.provider_id,
                 "model": self.model_name,
                 "artifact_path": path,
-                "artifact_bytes": len(content),
+                "artifact_bytes": self.edit.byte_length,
+                "changed": changed,
             },
             provider_events=(started, completed),
         )
@@ -302,8 +311,8 @@ class ClaudeWorkspaceRuntimeProvider:
     """
 
     task_identity: WorkspaceProviderTaskIdentity
-    entrypoint: Mapping[str, str]
-    source_files: tuple[tuple[str, str], ...]
+    contract: PreparedTaskContract
+    authority: str
     kwargs: Mapping[str, Any]
     model_name: str | None
     input_artifacts: tuple[WorkspaceRuntimeInputArtifact, ...] = ()
@@ -328,11 +337,14 @@ class ClaudeWorkspaceRuntimeProvider:
         root = Path(execution.working_path)
         prompt = _claude_runtime_prompt(
             task_identity=self.task_identity,
-            entrypoint=self.entrypoint,
-            source_files=self.source_files,
+            contract=self.contract,
+            authority=self.authority,
             kwargs=self.kwargs,
             input_artifacts=self.input_artifacts,
         )
+        for name in _CLAUDE_PRIVATE_RUNTIME_DIRS:
+            if (root / name).exists() or (root / name).is_symlink():
+                raise ValueError(f"Claude private directory conflicts with selected project path {name!r}")
         _stage_claude_input_artifacts(root, self.input_artifacts)
         invocation = _WorkspaceClaudeInvocation(
             provider_id=self.provider_id,
@@ -418,74 +430,11 @@ def resolve_workspace_run_runtime_plan(value: Mapping[str, object] | RuntimeOpti
     raise WorkspaceRuntimePlanError(f"unsupported runtime provider: {provider_id!r}")
 
 
-def _static_runtime_artifact(
-    task_identity: WorkspaceProviderTaskIdentity,
-    kwargs: Mapping[str, Any],
-) -> tuple[str, bytes]:
-    raw_path = kwargs.get("output_path", kwargs.get("artifact_path", "index.html"))
-    if not isinstance(raw_path, str):
-        raise TypeError("static runtime output_path must be a string")
-    path = _validate_static_runtime_artifact_path(raw_path)
-    if "output_text" in kwargs:
-        raw_content = kwargs["output_text"]
-    elif "artifact_text" in kwargs:
-        raw_content = kwargs["artifact_text"]
-    elif "output_content" in kwargs:
-        raw_content = kwargs["output_content"]
-    else:
-        raw_content = _default_static_runtime_artifact_text(task_identity, kwargs)
-    return path, _static_runtime_content_bytes(raw_content)
-
-
-def _validate_static_runtime_artifact_path(path: str) -> str:
+def _validate_input_path(path: str) -> str:
     parsed = PurePosixPath(path)
     if path in {"", ".", ".."} or parsed.is_absolute() or any(part in {"", ".", ".."} for part in parsed.parts):
-        raise ValueError("static runtime artifact path must be a relative POSIX path")
+        raise ValueError("retained input path must be a relative POSIX path")
     return parsed.as_posix()
-
-
-def _static_runtime_content_bytes(value: object) -> bytes:
-    if isinstance(value, bytes):
-        return value
-    if isinstance(value, str):
-        return value.encode("utf-8")
-    return json.dumps(value, indent=2, sort_keys=True, default=str).encode("utf-8")
-
-
-def _default_static_runtime_artifact_text(
-    task_identity: WorkspaceProviderTaskIdentity, kwargs: Mapping[str, Any]
-) -> str:
-    payload = {
-        "task_id": task_identity.task_id,
-        "task_version": task_identity.version,
-        "args": dict(kwargs),
-    }
-    body = json.dumps(payload, indent=2, sort_keys=True, default=str)
-    return (
-        "<!doctype html>\n"
-        '<meta charset="utf-8">\n'
-        "<title>Static Runtime Output</title>\n"
-        "<pre>" + body.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") + "</pre>\n"
-    )
-
-
-def _write_static_runtime_artifact(root: Path, path: str, content: bytes) -> None:
-    _validate_static_runtime_artifact_path(path)
-    target = root / PurePosixPath(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(content)
-
-
-def _static_runtime_write_command(path: str, content: bytes) -> list[str]:
-    _validate_static_runtime_artifact_path(path)
-    encoded = base64.b64encode(content).decode("ascii")
-    script = (
-        "import base64, pathlib\n"
-        f"path = pathlib.Path({path!r})\n"
-        "path.parent.mkdir(parents=True, exist_ok=True)\n"
-        f"path.write_bytes(base64.b64decode({encoded!r}))\n"
-    )
-    return [sys.executable, "-B", "-c", script]
 
 
 def _static_runtime_invocation_id(provider_id: str, execution: Any) -> str:
@@ -534,17 +483,16 @@ class _LaunchMetadataExecutionProxy:
 def _claude_runtime_prompt(
     *,
     task_identity: WorkspaceProviderTaskIdentity,
-    entrypoint: Mapping[str, str],
-    source_files: tuple[tuple[str, str], ...],
+    contract: PreparedTaskContract,
+    authority: str,
     kwargs: Mapping[str, Any],
     input_artifacts: tuple[WorkspaceRuntimeInputArtifact, ...],
 ) -> str:
-    if not source_files:
-        raise ValueError("Claude runtime requires admitted task source")
+    if authority not in {"readonly", "readwrite"}:
+        raise ValueError("Claude requires a single effective repository authority")
     args_json = json.dumps(_prompt_jsonable(dict(kwargs)), indent=2, sort_keys=True, default=str)
     manifest = [artifact.manifest_entry() for artifact in input_artifacts]
     manifest_json = json.dumps(manifest, indent=2, sort_keys=True)
-    source_block = "\n\n".join(f"### {path}\n```python\n{content}\n```" for path, content in source_files)
     return (
         "You are executing one Shepherd workspace-control task as a local Claude agent.\n"
         "Work only in the current working directory. Create or update only the artifacts requested by the task.\n"
@@ -552,9 +500,9 @@ def _claude_runtime_prompt(
         "The framework will retain files you write in the working directory after you exit.\n\n"
         f"Task id: {task_identity.task_id}\n"
         f"Task version: {task_identity.version}\n"
-        f"Entrypoint: {json.dumps(entrypoint, sort_keys=True, default=str)}\n\n"
-        "Task contract source:\n"
-        f"{source_block}\n\n"
+        f"Effective repository authority: {authority}\n"
+        f"Admitted task contract ({contract.digest}):\n"
+        f"{contract.canonical_bytes.decode('utf-8')}\n\n"
         "Durable task arguments:\n"
         f"```json\n{args_json}\n```\n\n"
         "Explicit retained-output input artifacts are materialized before launch under "
@@ -595,7 +543,7 @@ def _prompt_jsonable(value: object) -> object:
 
 def _stage_claude_input_artifacts(root: Path, artifacts: tuple[WorkspaceRuntimeInputArtifact, ...]) -> None:
     for artifact in artifacts:
-        _validate_static_runtime_artifact_path(artifact.materialized_path)
+        _validate_input_path(artifact.materialized_path)
         if not artifact.materialized_path.startswith(f"{CLAUDE_WORKSPACE_INPUT_DIR}/"):
             raise ValueError("Claude input artifact materialized path must live under the private input directory")
         target = root / PurePosixPath(artifact.materialized_path)

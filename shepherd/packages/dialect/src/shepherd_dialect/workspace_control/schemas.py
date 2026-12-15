@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -617,17 +617,12 @@ class TaskSummary:
     task_id: str
     version: str
     status: TaskVersionStatus
-    import_path: str
+    import_path: str | None
     task_revision_digest: str
+    kind: str = "python"
 
     def to_json(self) -> JsonObject:
-        return {
-            "task_id": self.task_id,
-            "version": self.version,
-            "status": self.status,
-            "import_path": self.import_path,
-            "task_revision_digest": self.task_revision_digest,
-        }
+        return asdict(self)
 
 
 @dataclass(frozen=True)

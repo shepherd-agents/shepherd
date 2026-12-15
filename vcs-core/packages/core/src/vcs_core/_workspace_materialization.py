@@ -365,9 +365,11 @@ def classify_physical(workspace: Path, frozen: FrozenWorkspaceInput) -> dict[str
                     f"Refusing to materialize {path!r}: physical file exists but materialized baseline is absent. "
                     "Preserve that file outside the project before retrying."
                 )
+            kind = "a local edit" if old == new else "conflicting local and selected changes"
             raise InvalidRepositoryStateError(
-                f"Refusing to materialize {path!r}: physical file differs from materialized baseline and target. "
-                "Preserve your edits outside the project, then restore the original file and mode before retrying."
+                f"Refusing to materialize {path!r}: physical file differs from materialized baseline and target "
+                f"({kind}). Review the local change before retrying. Preserve your edits outside the project "
+                "before restoring any original file and mode."
             )
     return states
 
