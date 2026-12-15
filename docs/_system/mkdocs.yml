@@ -4,7 +4,7 @@
 # below. Generators READ the real repo sources (shepherd/) read-only.
 
 site_name: Shepherd
-site_description: Program meta-agents in Python.
+site_description: Review and combine proposed edits in a Python workspace before updating your checkout.
 docs_dir: ../shepherd
 site_dir: site/shepherd
 use_directory_urls: true

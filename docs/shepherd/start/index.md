@@ -6,121 +6,155 @@
 > Owner: Shepherd maintainers
 > Validation: docs/_src/shepherd/quickstart/test_world_hero.py
 
-*Quickstart. Run a local task, then inspect a retained proposal in a prepared workspace.*
+*Quickstart. Propose a note, review it and let a second editor continue before checkout.*
 
-**Early alpha.** Start with a fresh directory. Keep older stores and ordinary
-files intact. There is no migration path between these versions. Check the
-[host requirements](../roadmap.md) before preparing a workspace.
+You need Git and CPython 3.11–3.14 on Apple Silicon or glibc Linux
+(x86-64 or ARM64). Once installed, the examples here run offline. You
+can try them without a model account, a Python worker or a privileged
+container. Other kinds of work have [additional requirements](../roadmap.md).
 
-## Run a local task
-
-Activate a virtual environment with CPython 3.11–3.14. Choose CPython 3.12
-if you plan to continue to prepared tasks.
-
-```bash
-python -m pip install shepherd-ai
-shepherd demo write offline-task > local.py
-python local.py
-```
-
-```text
-world channel: retained outputs can be inspected before settlement
-```
-
-This is trusted Python running with your own privileges. It needs no provider
-credentials, initialized project or prepared runtime.
+**Early alpha.** Start in a new project. Keep earlier stores intact.
+Workspace formats can change and there is no migration.
 
 ## Prepare a workspace
 
-Use CPython 3.12 on ARM64 macOS with Seatbelt or ARM64 Linux with Landlock
-ABI 7 or later (introduced in upstream Linux 6.15). Run Linux tasks
-unprivileged with no active capabilities. Choose a fresh directory.
-Shepherd adopts regular files, including executables. Keep symbolic links
-and Git submodules outside the files you adopt. Git-ignored untracked files
-are excluded.
+In a virtual environment outside the project, run the following commands.
 
 ```bash
+python -m pip install shepherd-ai
 mkdir shepherd-demo && cd shepherd-demo
-shepherd runtime install
-shepherd init
-shepherd doctor
 ```
 
-The installer downloads and verifies a pinned interpreter. For offline setup
-use `shepherd runtime install --archive PATH` with the matching archive.
-The readiness check assembles a scratch runtime and tests confined imports.
-Check `shepherd doctor --json` for failing or untested steps before continuing.
+Save this script as `demo.py`. You choose the destination and supply the new text.
 
-## Inspect a proposed edit
-
-Save this script as `hero.py` in the initialized directory and run `python hero.py`.
-
-```python
+```python title="demo.py"
 --8<-- "quickstart/world_hero.py:hero"
 ```
 
-```text
-['NOTE.txt']
-Hello from a Shepherd retained output.
-```
-
-`register_source` submits the declaration for preparation. `workspace.run`
-uses the registered task ID. The static provider writes the supplied text in
-a retained output without a live request. This example uses advisory
-[placement](../concepts/placements.md). It does not test OS write restrictions.
-
-The script releases the output after reading it. No `NOTE.txt` appears in
-the checkout. You can still inspect the retained bytes from another process.
+Initialize the workspace **after saving the script**. Shepherd records
+the project's initial files so it can detect later edits. It adopts regular
+files, including executables, and excludes Git-ignored untracked files.
+Keep symlinks and Git submodules outside the adopted files.
 
 ```bash
-shepherd run list
-shepherd run changeset --latest
-shepherd run changeset --latest --read NOTE.txt
+shepherd init
+shepherd doctor
+python demo.py
 ```
 
-The packaged variant uses a different filename. Run
-`shepherd demo write quickstart > demo.py` and `python demo.py` in a fresh
-prepared project, then read `SHEPHERD_QUICKSTART.txt` with the same CLI.
+For a packaged starter in another fresh directory, run
+`shepherd demo write quickstart > demo.py` before `shepherd init`.
+That version proposes `SHEPHERD_QUICKSTART.txt` and prints commands
+containing the full run ID.
+
+## Inspect a proposed edit
+
+Your script prints a unique run ID, then the changed paths and the proposed contents.
+
+```text
+('NOTE.txt',)
+Ready for review.
+```
+
+There is still no `NOTE.txt` in your directory. The proposal lives in a
+retained output that you can read after the script exits. Replace `RUN_ID`
+with the full ID printed by the script.
+
+```bash
+shepherd run changeset RUN_ID --read NOTE.txt
+shepherd run show RUN_ID
+```
+
+To continue the example, accept the proposal into the managed workspace.
+
+```bash
+shepherd run select RUN_ID
+```
+
+You can also [decline the proposal](../concepts/runs.md#make-one-decision).
+Choose once per output. Selecting advances the files available to the next run.
+It leaves your checkout untouched.
+
+## Bring your own editor
+
+Open a Python prompt in the same directory and paste the following block.
+The function takes the selected text and returns a replacement. You can
+substitute your own tool or model client for `edit`. Your application controls
+any external request and its costs. Shepherd receives only the text you submit
+and your chosen destination.
+
+```python
+--8<-- "quickstart/edit.py:edit"
+```
+
+The second run reads the accepted note and proposes `Reviewed by the team.`
+Exit the prompt. Use its new ID in place of `SECOND_ID`.
+
+```bash
+shepherd run changeset SECOND_ID --read NOTE.txt
+shepherd run select SECOND_ID
+vcs-core push --dry-run
+```
+
+Preview reports the pending local change. When ready, run `vcs-core push`.
+Now `NOTE.txt` contains the second version. Running the same checkout command
+again reports zero operations.
+
+## Edit your script and run again
+
+In `demo.py`, change `Ready for review.` to `Draft ready.` and run
+`python demo.py` again. Keep this third run ID. You have two separate
+changes to review, the new note and your physical edit to `demo.py`.
+In a Python prompt, propose that local edit explicitly.
+
+```python
+--8<-- "quickstart/local_edit.py:local"
+```
+
+Exit the prompt. Inspect the proposed script before accepting it. Replace
+`DRIVER_ID` with the ID from the prompt and `THIRD_ID` with the ID for
+the note.
+
+```bash
+shepherd run changeset DRIVER_ID --read demo.py
+shepherd run select DRIVER_ID
+shepherd run apply THIRD_ID
+vcs-core push --dry-run
+```
+
+The changes touch different files, so you can combine them. After
+review, run `vcs-core push` again. The edited script stays intact.
+If you changed the same file differently in both places, [review the
+conflict](../concepts/runs.md#update-the-checkout) before retrying.
 
 ## Combine two edits
 
-What if a second task has already finished by the time you accept the first
-proposal? When they touch different files, you can combine their work and
-give the result to a third task.
-
-After [preparing the runtime](#prepare-a-workspace), save the
-[continuation script](https://github.com/shepherd-agents/shepherd/blob/main/examples/workspace-handles/continue_after_apply.py)
-as `continue_after_apply.py`. Use the same Python environment. The script
-creates and removes its own temporary project. It uses jailed Python tasks
-and needs no provider credentials.
+To explore the same decisions in a disposable project, download
+[continue_after_apply.py](https://github.com/shepherd-agents/shepherd/blob/main/examples/workspace-handles/continue_after_apply.py)
+outside your managed workspace. Run it in the same Python environment.
 
 ```bash
 python -I continue_after_apply.py
 ```
 
-Follow the decisions and run IDs printed by the script. The table tracks
-the new files only. The project's original `keep.txt` stays intact.
+The example starts two proposals from the same files, attempts an
+overlapping change and continues in a new process. Follow the run IDs
+it prints. The project's original `keep.txt` stays unchanged.
 
-| Decision | What the next task sees | New files in the checkout |
+| Decision | What the next run sees | New files in the checkout |
 | --- | --- | --- |
-| Run two tasks on the original files | Neither proposal yet | None |
+| Propose two edits on the original files | Neither proposal yet | None |
 | Select the first result | `A.txt` | None |
 | Apply the second result | `A.txt` and `B.txt` | None |
-| Reopen the workspace, then select the third result | Both inputs and `C.txt` containing `AB` | None |
+| Reopen, read both files and select the third result | Both inputs and `C.txt` containing `AB` | None |
 | Preview with `vcs-core push --dry-run` | The same three files | None |
 | Write with `vcs-core push` | The same three files | `A.txt`, `B.txt`, `C.txt` |
 
-The script also tries an overlapping change to `A.txt`. Shepherd refuses
-that merge and leaves the proposal available for review. The script releases
-it and discards another edit. After updating the checkout, it runs one more
-task in a fresh process to verify that the combined work is still readable.
-
-In your own workspace, use [the run commands](../concepts/runs.md) to read
-each proposal and decide what to keep. Review the preview before writing
-to your checkout.
+Add `--prepared` after [setting up the worker](../guides/grant-repo-access.md)
+to repeat the example with jailed Python tasks.
 
 ## Continue
 
-- [Grant a task repository access](../guides/grant-repo-access.md) to try a jailed Python body.
-- [Review and settle runs](../concepts/runs.md) to see how later tasks use accepted edits.
-- [Check the platform limits](../roadmap.md) before trying a live provider.
+- [Declare a task](../concepts/tasks.md) to delegate an edit to Claude.
+- [Grant repository access](../guides/grant-repo-access.md) to run Python on two directories.
+- [Review and settle runs](../concepts/runs.md) to inspect the files, handle conflicts and recover interrupted work.

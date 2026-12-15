@@ -8,22 +8,37 @@
 
 *Concept. Inspect managed changes before accepting them.*
 
-A task may edit files in its own workspace during a run. Shepherd records
-the managed changes so you can inspect paths and file contents in a retained
-output. In the [quickstart](../start/index.md), the static provider writes
-`NOTE.txt`. You can read it with `output.read_text("NOTE.txt")` even though
-the file is absent from your checkout.
+The [quickstart](../start/index.md) proposes a file named `NOTE.txt`.
+You can inspect the text immediately even though the file is absent
+from your checkout. Which version you read depends on which result
+you want to see.
 
 ## Three views of the same edit
 
-1. **Retained output.** The proposal contains the task's changes against its
-   starting state. Read paths with `output.changeset().changed_paths`.
-2. **Managed workspace.** Selecting a proposal or applying disjoint changes
-   updates the state later tasks see.
+1. **Retained output.** Inspect one run with `run.output().changed_paths`
+   and `run.output().read_text("NOTE.txt")`. This snapshot stays tied to the
+   files the task started with.
+2. **Managed workspace.** Select a proposal or apply disjoint changes.
+   Acquire a fresh handle with `repo = ws.git_repo()` and read the combined
+   result with `ws.read_text(repo=repo, path="NOTE.txt")`.
 3. **Checkout.** Preview the pending file changes with `vcs-core push --dry-run`.
    Running `vcs-core push` writes them to your working directory.
 
-A [run record](runs.md) helps explain how the output arose. Its scope is
-the managed execution. External activity such as a live model request can
-incur costs even if you discard the output. Discarding cannot undo external
-side effects. Review [placements](placements.md) before running code.
+A file edited in your checkout stays local until you explicitly bring it
+into the managed workspace. See [Runs](runs.md#update-the-checkout) for
+the steps to review it.
+
+## Supply a text edit
+
+Use `ws.propose` for a single new or existing regular, non-executable file.
+Choose a relative path under an existing directory. Links, protected paths
+and directory traversal are refused. Selected text reads and proposals accept
+up to 1 MiB (1,048,576 bytes) of UTF-8 without NUL bytes. Line endings and
+trailing newlines are preserved. If the selected state has advanced, get a
+fresh handle and check the file again before proposing an edit.
+
+A [run record](runs.md) documents managed work. The application that supplies
+text chooses whether to send anything to a model. A live request can incur
+costs even if you discard the output. Discarding cannot undo external side
+effects. Keep secrets out of snapshots, task definitions and arguments.
+Review [placements](placements.md) before running code.

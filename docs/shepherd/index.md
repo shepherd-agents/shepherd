@@ -30,24 +30,28 @@ change a single file in your checkout.
     APIs and persisted formats may change. See the [release scope](roadmap.md)
     for supported hosts and current limitations.
 
-The example below runs in a [prepared workspace](start/index.md#prepare-a-workspace).
-A deterministic provider writes a note. You read the note and release the output
-without changing the managed workspace or your checkout.
+Try a proposal with Git and CPython 3.11–3.14 on Apple Silicon or
+glibc Linux (x86-64 or ARM64). The [quickstart](start/index.md) uses your own text.
+It runs offline after installation and needs no worker or model account.
 
-```python title="hero.py"
+```python title="demo.py"
 --8<-- "quickstart/world_hero.py:hero"
 ```
+
+Review the proposed bytes, then choose whether to keep them. You can also
+[delegate an edit to Claude](concepts/tasks.md#delegate-to-claude) or
+[run Python in a worker](guides/grant-repo-access.md) on supported hosts.
 
 ## Find your path
 
 <div class="grid cards" markdown>
 
--   :material-rocket-launch:{ .lg .middle } **Try a local task**
+-   :material-rocket-launch:{ .lg .middle } **Bring your own edit**
 
     ---
 
-    Print a release note without credentials, a managed workspace or a
-    runtime download.
+    Read the selected files, propose an edit and inspect the result before
+    making a decision.
 
     [:octicons-arrow-right-24: Getting started](start/index.md)
 

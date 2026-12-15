@@ -13,7 +13,7 @@ then let a second task check it before either task changes your files.
 
 | Question | Where to look |
 | --- | --- |
-| How do I declare the work? | [Tasks](tasks.md) explains local calls and prepared registration. |
+| How do I declare the work? | [Tasks](tasks.md) covers instructions, Python workers and local calls. |
 | Can it write in this directory? | [Permissions](permissions.md) covers signature grants and named bindings. |
 | What enforces the grant? | [Placements](placements.md) separates advisory execution from OS confinement. |
 | What changed? | [Effects](effects.md) explains what survives as a proposed edit. |

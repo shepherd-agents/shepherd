@@ -48,13 +48,12 @@ def render(info: dict, see_also: dict | None) -> str:
         # alias, which griffe cannot resolve at all) — emit static facts instead
         # of a `:::` directive that breaks the strict internal build.
         lines += [
-            f"`{FACADE_IMPORT}.{name}` is part of the workspace-handle surface: it is",
-            "resolved lazily at runtime because its implementation imports the",
-            "substrate engine, which the offline docs build does not load.",
+            f"The public facade resolves `{FACADE_IMPORT}.{name}` on demand.",
+            "The offline build records its source without loading the workspace runtime.",
             "",
             f"- Runtime source: `{target}`",
-            "- Usage and semantics: [Permissions](../../concepts/permissions.md)",
-            "  and the run/output/settlement examples in the guides.",
+            "- See [Tasks](../../concepts/tasks.md), [Permissions](../../concepts/permissions.md)",
+            "  and [Runs](../../concepts/runs.md) for examples.",
             "",
         ]
     else:

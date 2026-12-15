@@ -20,7 +20,7 @@ authored:
   - {page: docs/shepherd/index.md, title: Home, code: docs/_src/shepherd/quickstart/world_hero.py, test: docs/_src/shepherd/quickstart/test_world_hero.py}
   - {page: docs/shepherd/start/index.md, title: Getting started, code: docs/_src/shepherd/quickstart/world_hero.py, test: docs/_src/shepherd/quickstart/test_world_hero.py}
   - {page: docs/shepherd/concepts/index.md, title: Concepts (landing)}
-  - {page: docs/shepherd/concepts/tasks.md, title: Tasks}
+  - {page: docs/shepherd/concepts/tasks.md, title: Tasks, code: docs/_src/shepherd/quickstart/instructions.py, test: docs/_src/shepherd/quickstart/test_world_hero.py}
   - {page: docs/shepherd/concepts/effects.md, title: Effects}
   - {page: docs/shepherd/concepts/runs.md, title: Runs}
   - {page: docs/shepherd/concepts/placements.md, title: Placements}

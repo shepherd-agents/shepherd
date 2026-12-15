@@ -2,7 +2,7 @@
   "commands": [
     {
       "name": "shepherd",
-      "help": "Usage: shepherd [OPTIONS] COMMAND [ARGS]...\n\n  Shepherd — effect-based AI agent framework.\n\nOptions:\n  --version  Show the version and exit.\n  --help     Show this message and exit.\n\nCommands:\n  demo     Emit checked-in quickstart demo scripts.\n  doctor   Check workspace access, assemble a scratch runtime and test...\n  init     Initialize PATH as a Shepherd workspace.\n  package  Create and manage Shepherd extension packages.\n  run      Inspect runs and settle retained outputs; start is a fenced...\n  runtime  Manage the interpreter used by prepared tasks.\n  task     Manage and inspect task-library entries."
+      "help": "Usage: shepherd [OPTIONS] COMMAND [ARGS]...\n\n  Shepherd — effect-based AI agent framework.\n\nOptions:\n  --version  Show the version and exit.\n  --help     Show this message and exit.\n\nCommands:\n  demo     Emit checked-in quickstart demo scripts.\n  doctor   Check the portable workspace, declarations and proposals.\n  init     Initialize PATH as a Shepherd workspace.\n  package  Create and manage Shepherd extension packages.\n  run      Inspect runs and settle retained outputs; start is a fenced...\n  runtime  Manage the interpreter used by prepared tasks.\n  task     Manage and inspect task-library entries."
     },
     {
       "name": "shepherd demo",
@@ -18,7 +18,7 @@
     },
     {
       "name": "shepherd runtime install",
-      "help": "Usage: shepherd runtime install [OPTIONS]\n\n  Install or repair the verified interpreter layer for this host.\n\n  Requires CPython 3.12 on a supported ARM64 host. Downloads the pinned\n  release if needed. Local offline tasks do not need this step.\n\nOptions:\n  --archive FILE  Verify a local copy of the pinned archive instead of\n                  downloading it.\n  --help          Show this message and exit."
+      "help": "Usage: shepherd runtime install [OPTIONS]\n\n  Install or repair the verified interpreter layer for this host.\n\n  Use CPython 3.11 through 3.14 on a supported ARM64 host. Downloads the\n  pinned CPython 3.12.13 worker interpreter if needed. Proposals, agent\n  declarations and local tasks do not need this step.\n\nOptions:\n  --archive FILE  Verify a local copy of the pinned archive instead of\n                  downloading it.\n  --help          Show this message and exit."
     },
     {
       "name": "shepherd init",
@@ -26,7 +26,11 @@
     },
     {
       "name": "shepherd doctor",
-      "help": "Usage: shepherd doctor [OPTIONS] [COMMAND] [ARGS]...\n\n  Check workspace access, assemble a scratch runtime and test confined\n  imports.\n\n  Checks the prepared quickstart. No downloads or provider calls are made.\n  Local offline tasks do not require a prepared runtime.\n\nOptions:\n  --json                          Emit machine-readable readiness JSON.\n  --backend [auto|clonefile|fuse|kernel|copy]\n                                  Workspace backend to validate.  [default:\n                                  auto]\n  --help                          Show this message and exit.\n\nCommands:\n  claude  Check whether the live Claude runtime lane is available."
+      "help": "Usage: shepherd doctor [OPTIONS] COMMAND [ARGS]...\n\n  Check the portable workspace, declarations and proposals.\n\n  Use doctor python for the optional worker or doctor claude for the CLI. No\n  automatic downloads or provider calls.\n\nOptions:\n  --json                          Emit machine-readable readiness JSON.\n  --backend [auto|clonefile|fuse|kernel|copy]\n                                  Workspace backend to validate.  [default:\n                                  auto]\n  --help                          Show this message and exit.\n\nCommands:\n  claude  Check whether the live Claude runtime lane is available.\n  python  Check worker assembly, the workspace image and confined imports."
+    },
+    {
+      "name": "shepherd doctor python",
+      "help": "Usage: shepherd doctor python [OPTIONS]\n\n  Check worker assembly, the workspace image and confined imports.\n\nOptions:\n  --json                          Emit machine-readable readiness JSON.\n  --backend [auto|clonefile|fuse|kernel|copy]\n  --help                          Show this message and exit."
     },
     {
       "name": "shepherd doctor claude",
@@ -35,6 +39,10 @@
     {
       "name": "shepherd task",
       "help": "Usage: shepherd task [OPTIONS] COMMAND [ARGS]...\n\n  Manage and inspect task-library entries.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  list      List task summaries from the selected task ledger.\n  register  Register a task import path as an active task version.\n  resolve   Resolve a task ref to an exact artifact lock.\n  show      Show one task definition and its signature/permission surface."
+    },
+    {
+      "name": "shepherd task list",
+      "help": "Usage: shepherd task list [OPTIONS]\n\n  List task summaries from the selected task ledger.\n\nOptions:\n  --status TEXT  Only include task versions with this status.\n  --prefix TEXT  Only include task ids with this prefix.\n  --json         Emit the raw JSON payload.\n  --help         Show this message and exit."
     },
     {
       "name": "shepherd task register",
@@ -51,6 +59,14 @@
     {
       "name": "shepherd run list",
       "help": "Usage: shepherd run list [OPTIONS]\n\n  List run summaries from the selected run ledger.\n\nOptions:\n  --status TEXT        Only include runs with this status.\n  --task-id TEXT       Only include runs for this task id.\n  --max-count INTEGER  Return at most this many latest runs.\n  --json               Emit the raw JSON payload.\n  --help               Show this message and exit."
+    },
+    {
+      "name": "shepherd run show",
+      "help": "Usage: shepherd run show [OPTIONS] [RUN_REF]\n\n  Show one run record from the selected run ledger.\n\nOptions:\n  --latest  Show the latest run.\n  --json    Emit the raw JSON payload.\n  --help    Show this message and exit."
+    },
+    {
+      "name": "shepherd run trace",
+      "help": "Usage: shepherd run trace [OPTIONS] [RUN_REF]\n\n  Print the materialized trace associated with one run ref.\n\nOptions:\n  --latest  Show the latest run trace.\n  --events  Print the full event list too.\n  --json    Emit the raw JSON payload.\n  --help    Show this message and exit."
     },
     {
       "name": "shepherd run changeset",

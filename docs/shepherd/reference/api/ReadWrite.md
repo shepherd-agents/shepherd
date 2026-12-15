@@ -10,10 +10,9 @@
 
 <span class="api-kind">handle-surface (runtime-resolved)</span>
 
-`shepherd.ReadWrite` is part of the workspace-handle surface: it is
-resolved lazily at runtime because its implementation imports the
-substrate engine, which the offline docs build does not load.
+The public facade resolves `shepherd.ReadWrite` on demand.
+The offline build records its source without loading the workspace runtime.
 
 - Runtime source: `shepherd_dialect.workspace_control.ReadWrite`
-- Usage and semantics: [Permissions](../../concepts/permissions.md)
-  and the run/output/settlement examples in the guides.
+- See [Tasks](../../concepts/tasks.md), [Permissions](../../concepts/permissions.md)
+  and [Runs](../../concepts/runs.md) for examples.

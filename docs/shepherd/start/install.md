@@ -16,7 +16,7 @@ shepherd demo write offline-task > local.py
 python local.py
 ```
 
-Use CPython 3.11–3.14 for local tasks. For prepared work, use CPython 3.12
-on a supported [ARM64 host](../roadmap.md). Follow the
-[prepared workspace steps](index.md#prepare-a-workspace) in a fresh project
-before registering a task.
+Use a CPython 3.11–3.14 client and Git on a [supported host](../roadmap.md).
+The local example runs trusted code with your own privileges. Follow the
+[workspace steps](index.md#prepare-a-workspace) to retain and review a proposal.
+Only managed Python tasks require a separate worker.

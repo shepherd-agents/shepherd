@@ -15,7 +15,7 @@ its own directory and sets the required env vars in-process, so it behaves the
 same whatever the caller's cwd or shell.
 
 Subcommands:
-  check [--regen] drift -> gates -> example tests -> strict builds -> assert
+  check [--regen] [--portable-only] drift -> gates -> example tests -> strict builds -> assert
   regen alias for `check --regen`
   preview live PUBLIC site (default-deny) http://127.0.0.1:8000
   preview-internal live REVIEWER site (full tree) http://127.0.0.1:8001
@@ -73,7 +73,7 @@ def regen() -> None:
     py("gen_cli_reference.py")
 
 
-def check(do_regen: bool) -> None:
+def check(do_regen: bool, *, portable_only: bool = False) -> None:
     if do_regen:
         regen()
 
@@ -92,7 +92,10 @@ def check(do_regen: bool) -> None:
     py("check_shepherd_docs_workflows.py")
 
     say("== example tests (set SHEPHERD_DOCS_PYTHON for installed examples) ==")
-    uv("pytest", "../_src/shepherd", "-q")
+    selection = ("-m", "not prepared_native") if portable_only else ()
+    if portable_only:
+        say("== portable examples only, excluding native worker checks ==")
+    uv("pytest", "../_src/shepherd", "-q", *selection)
 
     say("== strict builds: public (default-deny) + internal (full) ==")
     uv("mkdocs", "build", "--strict", "-f", "mkdocs.yml")
@@ -163,6 +166,9 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--regen", action="store_true",
                    help="regenerate API/CLI artifacts first (after facade/fixture/_map changes)")
 
+    c.add_argument("--portable-only", action="store_true",
+                   help="exclude examples requiring a native Python worker")
+
     sub.add_parser("regen", help="alias for `check --regen`")
     sub.add_parser("preview", help="live PUBLIC site at:8000 (blocks)")
     sub.add_parser("preview-internal", help="live REVIEWER site at:8001 (blocks)")
@@ -182,7 +188,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.cmd == "check":
-        check(args.regen)
+        check(args.regen, portable_only=args.portable_only)
     elif args.cmd == "regen":
         check(do_regen=True)
     elif args.cmd == "preview":

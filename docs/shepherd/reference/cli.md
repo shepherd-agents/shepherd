@@ -28,7 +28,7 @@ Options:
 
 Commands:
   demo     Emit checked-in quickstart demo scripts.
-  doctor   Check workspace access, assemble a scratch runtime and test...
+  doctor   Check the portable workspace, declarations and proposals.
   init     Initialize PATH as a Shepherd workspace.
   package  Create and manage Shepherd extension packages.
   run      Inspect runs and settle retained outputs; start is a fenced...
@@ -83,8 +83,9 @@ Usage: shepherd runtime install [OPTIONS]
 
   Install or repair the verified interpreter layer for this host.
 
-  Requires CPython 3.12 on a supported ARM64 host. Downloads the pinned
-  release if needed. Local offline tasks do not need this step.
+  Use CPython 3.11 through 3.14 on a supported ARM64 host. Downloads the
+  pinned CPython 3.12.13 worker interpreter if needed. Proposals, agent
+  declarations and local tasks do not need this step.
 
 Options:
   --archive FILE  Verify a local copy of the pinned archive instead of
@@ -118,13 +119,12 @@ Options:
 ## `shepherd doctor`
 
 ```text
-Usage: shepherd doctor [OPTIONS] [COMMAND] [ARGS]...
+Usage: shepherd doctor [OPTIONS] COMMAND [ARGS]...
 
-  Check workspace access, assemble a scratch runtime and test confined
-  imports.
+  Check the portable workspace, declarations and proposals.
 
-  Checks the prepared quickstart. No downloads or provider calls are made.
-  Local offline tasks do not require a prepared runtime.
+  Use doctor python for the optional worker or doctor claude for the CLI. No
+  automatic downloads or provider calls.
 
 Options:
   --json                          Emit machine-readable readiness JSON.
@@ -135,6 +135,20 @@ Options:
 
 Commands:
   claude  Check whether the live Claude runtime lane is available.
+  python  Check worker assembly, the workspace image and confined imports.
+```
+
+## `shepherd doctor python`
+
+```text
+Usage: shepherd doctor python [OPTIONS]
+
+  Check worker assembly, the workspace image and confined imports.
+
+Options:
+  --json                          Emit machine-readable readiness JSON.
+  --backend [auto|clonefile|fuse|kernel|copy]
+  --help                          Show this message and exit.
 ```
 
 ## `shepherd doctor claude`
@@ -171,6 +185,20 @@ Commands:
   register  Register a task import path as an active task version.
   resolve   Resolve a task ref to an exact artifact lock.
   show      Show one task definition and its signature/permission surface.
+```
+
+## `shepherd task list`
+
+```text
+Usage: shepherd task list [OPTIONS]
+
+  List task summaries from the selected task ledger.
+
+Options:
+  --status TEXT  Only include task versions with this status.
+  --prefix TEXT  Only include task ids with this prefix.
+  --json         Emit the raw JSON payload.
+  --help         Show this message and exit.
 ```
 
 ## `shepherd task register`
@@ -243,6 +271,33 @@ Options:
   --max-count INTEGER  Return at most this many latest runs.
   --json               Emit the raw JSON payload.
   --help               Show this message and exit.
+```
+
+## `shepherd run show`
+
+```text
+Usage: shepherd run show [OPTIONS] [RUN_REF]
+
+  Show one run record from the selected run ledger.
+
+Options:
+  --latest  Show the latest run.
+  --json    Emit the raw JSON payload.
+  --help    Show this message and exit.
+```
+
+## `shepherd run trace`
+
+```text
+Usage: shepherd run trace [OPTIONS] [RUN_REF]
+
+  Print the materialized trace associated with one run ref.
+
+Options:
+  --latest  Show the latest run trace.
+  --events  Print the full event list too.
+  --json    Emit the raw JSON payload.
+  --help    Show this message and exit.
 ```
 
 ## `shepherd run changeset`

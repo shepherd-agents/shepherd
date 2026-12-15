@@ -21,6 +21,7 @@ def test_docs_symbols_exist_in_the_real_wheel(wheel_python: Path) -> None:
 
         for name in (
             "task", "workspace", "open", "May", "GitRepo", "ReadOnly", "ReadWrite",
+            "agent", "AgentSpec", "TaskRepo", "WorkspaceTask",
             "ShepherdWorkspace", "WorkspaceRun", "RunOutput", "Changeset",
         ):
             assert hasattr(sp, name), name

@@ -26,6 +26,6 @@ def wheel_python() -> Path:
         text=True,
     )
     if check.returncode and not override:
-        pytest.skip("Set SHEPHERD_DOCS_PYTHON to a prepared installation to run the public examples.")
+        pytest.skip("Set SHEPHERD_DOCS_PYTHON to the installed interpreter to run the public examples.")
     assert check.returncode == 0, f"No shepherd package in {python}: {check.stderr}"
     return python

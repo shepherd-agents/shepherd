@@ -7,32 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.4.0]
 
-Two tasks can propose changes to the same project. Choose one result,
-merge a disjoint edit and reopen the workspace. A third task can use both
-changes before you update the checkout. The
-[continuation example](../../../examples/workspace-handles/continue_after_apply.py)
-walks through the decisions in a temporary project.
+Propose an edit, review it and keep working from the accepted result
+before changing your local files. Two proposals can start from the same
+snapshot. Select one, apply a disjoint edit and read both in a fresh
+process. Try the [continuation example](../../../examples/workspace-handles/continue_after_apply.py)
+in a temporary project.
 
 ### Added
 
-- Install the verified interpreter with `shepherd runtime install`. Run
-  `shepherd doctor` to check runtime assembly and confined imports on this host.
-- Preview local checkout updates with `vcs-core push --dry-run`. The
-  `shepherd-ai` distribution now includes the `vcs-core` command.
+- Run `shepherd demo write quickstart > demo.py`, `shepherd init`,
+  `shepherd doctor` and `python demo.py` in a fresh directory. The offline
+  demo needs Git and CPython 3.11–3.14 on Apple Silicon or glibc Linux
+  (x86-64 or ARM64). No model account or worker is required.
+- Read selected text with `ws.read_text`. Propose text from your own editor
+  or model with `ws.propose`. Use `ws.propose_local` to review a disjoint
+  change made in your checkout. Each proposal covers one regular,
+  non-executable file of up to 1 MiB of UTF-8.
+- Declare instructions with `@sp.agent` in a trusted Python file or
+  `sp.AgentSpec` in a notebook. Registration needs no provider. Run a
+  single-repository agent with the signed-in Claude CLI on Apple Silicon
+  using CPython 3.12 and Seatbelt. Check readiness with `shepherd doctor claude`.
+- Register a Python implementation by file, unique module path or explicit
+  source. A managed function uses `TaskRepo` to read and write bytes.
+  Give it disjoint roots with separate grants, inspect changes per binding
+  and decide once for the complete output.
+- Install the verified worker interpreter with `shepherd runtime install`.
+  Run `shepherd doctor python` to check assembly and confined imports.
+- Preview local checkout updates with `vcs-core push --dry-run` and write
+  them with `vcs-core push`. Both commands ship with `shepherd-ai`.
 - Inspect a completed task interrupted before its proposal was retained
   with `shepherd run repair --seal RUN_ID`, even when the task wrote no files.
   Use `--json` for scripts. Add `--cancel` to abandon the identified child
-  and resume work. You can safely repeat an interrupted cancellation.
+  and resume work. You can repeat an interrupted cancellation.
 
 ### Changed
 
 - Start with a fresh workspace. Preserve older stores separately. This
   early alpha provides no migration for previous workspace formats.
-- Use CPython 3.11–3.14 for local tasks. Prepared work requires CPython 3.12
-  on ARM64 macOS with Seatbelt or unprivileged ARM64 Linux with Landlock
-  ABI 7 or later and no active capabilities.
-- Register explicit source or a unique import path. Registration refuses
-  producer attribution, and linked tasks cannot be executed as a graph.
+- Registration returns an exact versioned task handle. Repeating an
+  identical active definition reuses it. A changed definition requires an
+  explicit update against the current version. Producer attribution and
+  linked execution of a task graph are unsupported.
+- Managed Python uses a separate CPython 3.12.13 worker. Third-party client
+  packages are unavailable inside it. Use Apple Silicon with Seatbelt or
+  unprivileged glibc Linux ARM64 with Landlock ABI 7 or later and no active
+  capabilities. The client supports CPython 3.11–3.14 on both hosts.
 
 ### Fixed
 
@@ -43,8 +62,8 @@ walks through the decisions in a temporary project.
 
 ### Removed
 
-- The legacy `shepherd.agent` module. Use `shepherd.open()` and
-  `workspace.run(...)` to run a registered task.
+- The legacy `shepherd.agent` module. For instructions, import `shepherd as sp`,
+  use the `@sp.agent` decorator and register the result with `ws.tasks.register`.
 - The `citation-checker` extra and `shepherd-check-citations` command from
   the bundled distribution.
 
@@ -54,7 +73,7 @@ walks through the decisions in a temporary project.
   responses, cached results and transforms. Declare local tasks in trusted
   Python or register source for prepared execution.
 - Linux confinement now protects existing file sizes outside permitted
-  write locations. Unsupported Landlock versions fail the readiness check.
+  write locations. Unsupported Landlock versions fail the worker readiness check.
 
 ## [0.3.1] - 2026-09-09
 
