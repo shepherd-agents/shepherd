@@ -15,7 +15,8 @@ jobs:
     # cannot demonstrate the installed user's Landlock policy.
     runs-on: ubuntu-24.04-arm
     env:
-      UV_PYTHON: '3.12'
+      # The native policy fixture copies the test interpreter and checks its patch version.
+      UV_PYTHON: '3.12.13'
       UV_NO_SYNC: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -25,12 +26,17 @@ jobs:
         with:
           version: '0.11.7'
           enable-cache: false
-      - run: uv sync --frozen --all-packages --all-groups --all-extras
+      - run: uv sync --managed-python --frozen --all-packages --all-groups --all-extras
       - name: Provision the pinned interpreter in a fresh directory
         run: |
           echo "SHEPHERD_INTERPRETER_LAYERS=$RUNNER_TEMP/layers" >> "$GITHUB_ENV"
           SHEPHERD_INTERPRETER_LAYERS="$RUNNER_TEMP/layers" uv run --no-sync shepherd runtime install
-      - run: make release-evidence-linux-policy
+      - name: Verify native Linux preparation
+        run: |
+          # Let the fixture's ldd resolve the Tcl/Tk libraries bundled with managed Python.
+          # Keep this setting local to the fixture. Runtime and consumer checks use a clean environment.
+          python_lib=$(.venv/bin/python -I -c 'import sys; print(sys.base_prefix + "/lib")')
+          LD_LIBRARY_PATH="$python_lib" make release-evidence-linux-policy
       - run: make release-evidence-quickstart
       - run: make release-evidence-lane-c
       - run: make release-evidence-native-apply
