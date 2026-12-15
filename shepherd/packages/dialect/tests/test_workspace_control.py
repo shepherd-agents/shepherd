@@ -1795,6 +1795,8 @@ def test_workspace_control_cli_publishes_retained_workspace_output_through_facad
 
 
 def test_workspace_control_cli_registers_task_through_workspace_facade(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
     from click.testing import CliRunner
 
     from shepherd_dialect import cli
@@ -1802,10 +1804,10 @@ def test_workspace_control_cli_registers_task_through_workspace_facade(monkeypat
     calls: dict[str, object] = {}
 
     class FakeTasks:
-        def register(self, source: str, **kwargs: object) -> PreparedTaskVersion:
+        def register(self, source: str, **kwargs: object) -> SimpleNamespace:
             calls["source"] = source
             calls.update(kwargs)
-            return task_version(task_id=str(kwargs["task_id"]), version="v1")
+            return SimpleNamespace(definition=task_version(task_id=str(kwargs["task_id"]), version="v1"))
 
     class FakeWorkspace:
         tasks = FakeTasks()
