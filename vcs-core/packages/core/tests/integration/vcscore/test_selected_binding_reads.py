@@ -26,7 +26,7 @@ from vcs_core import (
     build_builtin_substrate_context,
 )
 from vcs_core.git_store import build_tree, create_commit_with_recovery
-from vcs_core.runtime_api import CommandRequest, DriverContext, DriverIngressResult
+from vcs_core.runtime_api import CommandRequest, DriverContext, DriverIngressResult, find_trace_revision
 from vcs_core.runtime_substrate import TaskTraceSubstrateDriver
 from vcs_core.spi import (
     BaseSubstrateDriver,
@@ -251,6 +251,7 @@ def test_scoped_reads_resolve_the_scope_world_and_ground_stays_unselected(env) -
     assert mg.read_trace_revision(scope=scope)["frontier_id"] == "frontier:scoped"
     assert mg.read_selected_binding_revision("trace") is None
     assert mg.read_trace_revision() is None
+    assert find_trace_revision(mg, run_ref="run_w2", payload=_hybrid_payload("frontier:scoped")) is None
 
     # Unselected on ground: the bound driver's store_id is the fallback, the head still dereferences.
     assert mg.read_binding_revision("trace", head)["frontier_id"] == "frontier:scoped"
@@ -336,6 +337,51 @@ def test_trace_revision_reads_explicit_heads_independently_of_selection(env) -> 
     assert isinstance(bad.value, ValueError)
 
 
+def test_trace_recovery_uses_exact_ground_history_after_successor(env) -> None:
+    mg, _ = env
+    payload = _hybrid_payload("frontier:one")
+    assert find_trace_revision(mg, run_ref="run_w2", payload=payload) is None
+    first = mg.exec("trace", "append", scope=mg.ground, payload=payload).oids[0]
+    assert find_trace_revision(mg, run_ref="run_w2", payload=payload) == first
+    successor = dict(_hybrid_payload("frontier:two"), run_ref="run_two", trace_owner_id="task:w2:run2")
+    second = mg.exec("trace", "append", scope=mg.ground, payload=successor).oids[0]
+    before = mg.world_oid()
+    assert find_trace_revision(mg, run_ref="run_w2", payload=payload) == first
+    assert find_trace_revision(mg, run_ref="run_two", payload=mg.read_trace_revision(second)) == second
+    assert mg.world_oid() == before
+    assert mg.read_trace_revision()["run_ref"] == "run_two"
+    with pytest.raises(ValueError, match="exact run identity"):
+        find_trace_revision(mg, run_ref="run_w2", payload=successor)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"extra": 1},  # Python considers True and 1 equal, their canonical bytes differ.
+        {"trace_owner_id": "foreign", "frontier_id": "foreign"},
+        {"run_ref": "foreign", "frontier_id": "foreign"},
+        {"run_ref": "foreign", "trace_owner_id": "foreign"},
+    ],
+)
+def test_trace_recovery_refuses_conflicting_history_even_below_exact_match(env, change) -> None:
+    mg, _ = env
+    payload = dict(_hybrid_payload("frontier:one"), extra=True)
+    mg.exec("trace", "append", scope=mg.ground, payload={**payload, **change})
+    mg.exec("trace", "append", scope=mg.ground, payload=payload)
+    with pytest.raises(InvalidRepositoryStateError, match="Conflicting"):
+        find_trace_revision(mg, run_ref="run_w2", payload=payload)
+
+
+@pytest.mark.parametrize("command", ["checkpoint", "append"])
+def test_trace_recovery_refuses_checkpoints_and_duplicate_appends(env, command) -> None:
+    mg, _ = env
+    payload = _hybrid_payload("frontier:one")
+    mg.exec("trace", command, scope=mg.ground, payload=payload)
+    mg.exec("trace", "append", scope=mg.ground, payload=payload)
+    with pytest.raises(InvalidRepositoryStateError, match="Conflicting" if command == "checkpoint" else "Multiple"):
+        find_trace_revision(mg, run_ref="run_w2", payload=payload)
+
+
 def test_exact_head_reads_refuse_a_torn_stored_payload(env) -> None:
     mg, backend = env
     _world_publishing_run(mg, backend, "run-one")
@@ -405,6 +451,8 @@ def test_historical_binding_read_validates_the_selected_payload(env, corrupt_sel
         assert manager.read_world(mg.world_oid()).snapshot.head_for("trace").head == torn
         with pytest.raises(InvalidRepositoryStateError, match="payload_digest disagrees"):
             mg.read_trace_revision()
+        with pytest.raises(InvalidRepositoryStateError, match="payload_digest disagrees"):
+            find_trace_revision(mg, run_ref="run_w2", payload=historical_payload)
 
     # Both cases keep the caller-named historical revision intact and explicitly readable.
     assert mg.read_trace_revision(historical) == historical_payload

@@ -35,7 +35,7 @@ from vcs_core._fork_hints import ForkHints
 from vcs_core._python_runtime_capture_adapter import (
     PYTHON_RUNTIME_EFFECT_TYPE,
 )
-from vcs_core._runtime_types import ExecutionContext, SealRequest
+from vcs_core._runtime_types import ExecutionContext, SealEvidence, SealRequest
 from vcs_core._schema_errors import SchemaValidationError
 from vcs_core._substrate_driver import CapabilitySet, CommandRequest, DriverContext, SubstrateDriver
 from vcs_core._world_transition_coordinator import dispatch_driver
@@ -231,8 +231,9 @@ def build_operation_metadata(
     durable_operation_id = operation_id or new_operation_id()
     op_kind = operation_kind or default_kind
     op_metadata = dict(operation_metadata or {})
-    if "seal_request" in op_metadata:
-        raise ValueError("Reserved seal_request must come from execution options.")
+    for reserved in ("seal_request", "seal_evidence"):
+        if reserved in op_metadata:
+            raise ValueError(f"Reserved {reserved} must come from execution options.")
     return handle_id, op_kind, durable_operation_id, owner._session_id, op_metadata
 
 
@@ -463,8 +464,12 @@ def opened_runtime_operation(
         nested_parent=nested_parent,
         world_disposition=world_disposition,
     )
+    completion: dict[str, object] = {}
     try:
         yield operation
+        # Inside the abort boundary. Invalid evidence cannot leave a successful operation or seal.
+        if seal_request is not None and seal_request.evidence is not None:
+            completion["seal_evidence"] = SealEvidence.capture(seal_request.evidence())
     except BaseException as exc:
         try:
             if failure_policy == "abort_archive":
@@ -489,7 +494,7 @@ def opened_runtime_operation(
                 owner._pipeline.set_context(previous_context)
         raise
     else:
-        owner._pipeline.end_operation(handle_id=operation.handle_id, scope=scope, metadata={})
+        owner._pipeline.end_operation(handle_id=operation.handle_id, scope=scope, metadata=completion)
         if previous_context is not None:
             owner._pipeline.set_context(previous_context)
         owner._flush_workspace_state_for_runtime_operation(operation.durable_id)
@@ -1072,7 +1077,9 @@ def _execute_execution_bound_driver(
                 operation_id=operation_id,
                 operation_kind=operation_kind,
                 operation_label=operation_label,
-                seal_request=SealRequest(seal_owner, scope.ref, execution_options.seal_checkout)
+                seal_request=SealRequest(
+                    seal_owner, scope.ref, execution_options.seal_checkout, execution_options.seal_evidence
+                )
                 if seal_owner
                 else None,
                 operation_metadata=operation_metadata,

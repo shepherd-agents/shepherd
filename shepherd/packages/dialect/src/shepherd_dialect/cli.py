@@ -340,16 +340,23 @@ def run_publish_retained_workspace_output(run_ref: str) -> None:
 @click.option("--json", "json_output", is_flag=True, help="Emit the result as JSON.")
 @click.option("--seal", metavar="RUN_ID", help="Inspect an interrupted seal by full run ID.")
 @click.option("--cancel", is_flag=True, help="Archive that unsealed child and cancel the run.")
-def run_repair(json_output: bool, seal: str | None, cancel: bool) -> None:
-    """Reclaim orphaned operation refs left by an interrupted run.
+@click.option("--resume", is_flag=True, help="Finish publishing a retained proposal without running the task again.")
+def run_repair(json_output: bool, seal: str | None, cancel: bool, resume: bool) -> None:
+    """Inspect an interrupted run or reclaim orphaned operations.
 
-    A run interrupted by Ctrl-C, a kill, or a crash can leave an orphaned operation
-    ref that blocks the next run. Starting another run reclaims it automatically; this
-    command does it explicitly. Scopes remain untouched unless --seal RUN_ID
-    and --cancel identify a verified interrupted child. Inspect with --seal first.
+    With --seal RUN_ID, inspect one exact run. Add --cancel to abandon a verified
+    unsealed attempt or --resume to restore a retained proposal for review.
+    Neither action selects a proposal or updates checkout files.
+
+    Without --seal, reclaim orphaned operations only. Starting another run can
+    also reclaim them.
     """
     from vcs_core import VcsCoreError
 
+    if cancel and resume:
+        raise click.UsageError("--cancel and --resume are mutually exclusive")
+    if resume and not seal:
+        raise click.UsageError("--resume requires --seal RUN_ID")
     try:
         workspace = _open_workspace(activate=True)
     except VcsCoreError as exc:
@@ -357,14 +364,19 @@ def run_repair(json_output: bool, seal: str | None, cancel: bool) -> None:
     try:
         try:
             if seal is not None:
-                from shepherd_dialect.workspace_control.run_ledger import resolve_run_seal
-
-                result = _query(lambda: resolve_run_seal(workspace.mg, seal, cancel=cancel))
+                result = _query(lambda: workspace.runs.repair_seal(seal, cancel=cancel, resume=resume))
                 if json_output:
                     _emit_json(result)
                 else:
                     child = result["seal"]["scope_ref"]
                     click.echo(f"Run {seal} ({result['status']})")
+                    if result["seal"].get("phase") == "retained":
+                        if result["status"] == "running":
+                            click.echo("The proposal is retained. Publication was interrupted.")
+                            click.echo(f"To restore it for review, run 'shepherd run repair --seal {seal} --resume'.")
+                        else:
+                            click.echo(f"Proposal available. Review it with 'shepherd run changeset {seal}'.")
+                        return
                     discarded = result["seal"]["discarded"]
                     if child is None:
                         click.echo("Execution stopped before creating a child.")

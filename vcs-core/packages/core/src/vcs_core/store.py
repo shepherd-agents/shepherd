@@ -46,7 +46,7 @@ from vcs_core._projection_store import (
     scope_registry_mismatches,
 )
 from vcs_core._pygit2_helpers import topological_commits
-from vcs_core._runtime_types import OperationRefInfo, SealRequest
+from vcs_core._runtime_types import OperationRefInfo, SealEvidence, SealRequest
 from vcs_core._sibling_groups import (
     SiblingGroupListing,
     SiblingGroupRecord,
@@ -294,7 +294,10 @@ class Store:
                 )
 
     @staticmethod
-    def _reject_reserved_lifecycle_metadata(metadata: dict[str, Any]) -> None:
+    def _reject_reserved_lifecycle_metadata(metadata: dict[str, Any], *, completion: bool = False) -> None:
+        Store._reject_legacy_lifecycle_aliases(metadata)
+        if "seal_evidence" in metadata and (not completion or not isinstance(metadata["seal_evidence"], SealEvidence)):
+            raise ValueError("Reserved seal_evidence must come from execution options.")
         if "mg" in metadata:
             raise ValueError(
                 "Reserved mg lifecycle metadata is store-owned on public lifecycle writes; "
@@ -540,7 +543,6 @@ class Store:
             if resolved_scope_instance_id is None:
                 raise ValueError("scope_instance_id is required for non-ground operation refs.")
             begin_metadata = dict(metadata or {})
-            self._reject_legacy_lifecycle_aliases(begin_metadata)
             self._reject_reserved_lifecycle_metadata(begin_metadata)
             if "seal_request" in begin_metadata:
                 request = begin_metadata["seal_request"]
@@ -623,7 +625,6 @@ class Store:
         with self._mutation_lock:
             prev_oid, seq, effect_count, started_at = self._current_operation_epoch_state(op)
             raw_metadata = dict(metadata)
-            self._reject_legacy_lifecycle_aliases(raw_metadata)
             self._reject_reserved_lifecycle_metadata(raw_metadata)
             effect_metadata: dict[str, Any] = dict(raw_metadata)
             effect_metadata = self._operation_epoch_metadata(
@@ -679,10 +680,10 @@ class Store:
                 raise MergePreconditionError(msg)
 
             prev_oid, seq, effect_count, started_at = self._current_operation_epoch_state(op)
-            raw_metadata = dict(metadata or {})
-            self._reject_legacy_lifecycle_aliases(raw_metadata)
-            self._reject_reserved_lifecycle_metadata(raw_metadata)
-            completion_metadata: dict[str, Any] = dict(raw_metadata)
+            completion_metadata = dict(metadata or {})
+            self._reject_reserved_lifecycle_metadata(completion_metadata, completion=status == "ok")
+            if "seal_evidence" in completion_metadata:
+                completion_metadata["seal_evidence"] = completion_metadata["seal_evidence"].payload
             closed_at = time.time()
             completion_metadata = self._operation_epoch_metadata(
                 metadata=completion_metadata,
@@ -742,7 +743,6 @@ class Store:
             projection = self._fresh_archived_operation_projection()
             prev_oid, seq, effect_count, started_at = self._current_operation_epoch_state(op)
             raw_metadata = dict(metadata or {})
-            self._reject_legacy_lifecycle_aliases(raw_metadata)
             self._reject_reserved_lifecycle_metadata(raw_metadata)
             completion_metadata = self._operation_epoch_metadata(
                 metadata=raw_metadata,
@@ -801,7 +801,6 @@ class Store:
 
             prev_oid, seq, effect_count, started_at = self._current_operation_epoch_state(op)
             raw_metadata = dict(metadata or {})
-            self._reject_legacy_lifecycle_aliases(raw_metadata)
             self._reject_reserved_lifecycle_metadata(raw_metadata)
             abort_metadata: dict[str, Any] = dict(raw_metadata)
             closed_at = time.time()

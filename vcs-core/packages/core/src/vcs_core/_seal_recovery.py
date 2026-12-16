@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING
 
 from vcs_core._errors import InvalidRepositoryStateError, OrphanedOperationsError
 from vcs_core._operation_projection import project_pointer_history
-from vcs_core._projection_store import scope_status_is_runtime_open, scope_status_owns_ref
+from vcs_core._projection_store import scope_registry_is_fresh, scope_status_is_runtime_open, scope_status_owns_ref
+from vcs_core._runtime_types import SealEvidence
 from vcs_core._seal_handoff import seal_handoff_ref
 from vcs_core._workspace_authority import pending_workspace_authority_records
 from vcs_core._workspace_authority_inventory import probe_workspace_authority_pending
@@ -15,8 +16,9 @@ from vcs_core._world_authority_finalizer import MAX_AUTHORITY_RETRY_ATTEMPTS, Wo
 from vcs_core.git_store import read_effect_json
 
 if TYPE_CHECKING:
+    from vcs_core._operation_projection import ProjectedOperation
     from vcs_core._projection_store import ScopeRegistryEntry
-    from vcs_core.types import ScopeInfo
+    from vcs_core.types import RetainedOutputQueryResult, ScopeInfo
     from vcs_core.vcscore import VcsCore
 
 
@@ -46,13 +48,29 @@ class InterruptedSeal:
     discarded: bool
 
 
+@dataclass(frozen=True)
+class RetainedSeal:
+    """One verified, unconsumed output and the execution evidence that preceded its seal."""
+
+    retained: RetainedOutputQueryResult
+    runtime_operation: str
+    world_id: str
+    evidence: dict[str, object]
+
+
+@dataclass(frozen=True)
+class _SealExecution:
+    chain: InterruptedSeal
+    runtime: ProjectedOperation
+
+
 def _require(condition: bool, problem: str) -> None:
     if not condition:
         raise InvalidRepositoryStateError(f"Cannot resolve interrupted seal: {problem}")
 
 
-def _match(owner: VcsCore, entry: ScopeRegistryEntry, key: str) -> InterruptedSeal | None:
-    if not scope_status_is_runtime_open(entry.status) and entry.status != "discarded":
+def _match(owner: VcsCore, entry: ScopeRegistryEntry, key: str) -> _SealExecution | None:
+    if not scope_status_is_runtime_open(entry.status) and entry.status not in {"discarded", "retained"}:
         return None
     archived = entry.status == "discarded"
     ref = entry.ref
@@ -111,7 +129,7 @@ def _match(owner: VcsCore, entry: ScopeRegistryEntry, key: str) -> InterruptedSe
             ),
             "scope or operation changed",
         )
-    return InterruptedSeal(
+    chain = InterruptedSeal(
         entry.ref,
         entry.instance_id,
         entry.world_id,
@@ -121,6 +139,90 @@ def _match(owner: VcsCore, entry: ScopeRegistryEntry, key: str) -> InterruptedSe
         last.anchor_oid,
         archived,
     )
+    return _SealExecution(chain, runtime)
+
+
+def _verify_world(owner: VcsCore, seal: InterruptedSeal, origin: str, *, published: bool) -> str:
+    manager = owner._world_storage()
+    current = WorldAuthorityFinalizer(manager)
+    world_oid = current.current_world_oid(seal.scope_ref)
+    if world_oid is None:
+        raise InvalidRepositoryStateError("Missing interrupted child world")
+    world = manager.read_world(world_oid)
+    expected = seal.workspace_operation
+    if published or world_oid != origin:
+        _require(
+            expected is not None
+            and world.transition.get("input_world") == origin
+            and world.transition.get("semantic_op") == "workspace-overlay-merge-selection"
+            and world.transition.get("operation_id")
+            in {
+                expected,
+                *(current.retry_operation_id(expected, n) for n in range(1, MAX_AUTHORITY_RETRY_ATTEMPTS + 1)),
+            },
+            "published world changed",
+        )
+    return world_oid
+
+
+def resolve_retained_seal(owner: VcsCore, *, key: str) -> RetainedSeal | None:
+    """Return an exact completed execution in a fresh session without settling its output.
+
+    An unsealed or archived child is left to the cancellation protocol, including
+    its expected registry and pending-publication gaps. A retained match must have
+    intact execution, custody and completion evidence or the query fails closed.
+    """
+    from vcs_core._query_readiness import ReadinessRequest
+    from vcs_core._retained_output_queries import _query_retained_entry
+
+    with owner._lock:
+        _require(bool(key) and owner._ground is not None, "active session and exact identity required")
+        registry = owner.store.require_scope_registry_projection()
+        matches = [(e, match) for e in registry.entries if (match := _match(owner, e, key)) is not None]
+        _require(len(matches) <= 1, "ambiguous seal owner")
+        if not matches or matches[0][0].status != "retained":
+            return None
+        entry, match = matches[0]
+        start = match.runtime.commits[-1].metadata.get("mg")
+        session = start.get("session_id") if isinstance(start, dict) else None
+        _require(
+            isinstance(session, str)
+            and bool(session)
+            and session != owner._session_id
+            and all(
+                isinstance(mg := c.metadata.get("mg"), dict) and mg.get("session_id") == session
+                for c in match.runtime.commits
+            ),
+            "the executing session has not ended",
+        )
+        _require(
+            owner._lifecycle_run is None
+            and not owner._orphaned_operations
+            and not owner._orphaned_refs
+            and not owner._sibling_group_blockers
+            and not owner._scope_registry_mismatches
+            and not owner.store.list_open_operations()
+            and scope_registry_is_fresh(owner.store._repo, registry)
+            and not owner.store.scope_registry_projection_mismatches()
+            and not any(e.parent_ref == entry.ref and scope_status_owns_ref(e.status) for e in registry.entries)
+            and owner.query_readiness(ReadinessRequest.create(command="vcscore.runtime")).allowed,
+            "an unresolved operation, registry change or dependent prevents retained recovery",
+        )
+        retained = _query_retained_entry(owner, registry, entry, binding="workspace")
+        if retained is None or retained.state != "unconsumed":
+            raise InvalidRepositoryStateError("Expected one valid unconsumed workspace output.")
+        origin = owner._world_storage().fork_origin_world_oid(entry.ref, expected_forked_from_ref=owner.ground.ref)
+        # A no-op seal borrows the selected tree. Any snapshot must instead own its exact publication.
+        output = _verify_world(owner, match.chain, origin, published=match.chain.snapshot_operation is not None)
+        _require(
+            retained.parent_basis_world_oid == origin and retained.output_world_oid == output,
+            "retained basis or output changed",
+        )
+        try:
+            evidence = SealEvidence.capture(match.runtime.commits[0].metadata.get("seal_evidence"))
+        except (TypeError, ValueError) as exc:
+            raise InvalidRepositoryStateError("Missing or invalid execution completion evidence.") from exc
+        return RetainedSeal(retained, match.runtime.operation_id, entry.world_id, evidence.payload)
 
 
 def resolve_interrupted_seal(owner: VcsCore, *, key: str, cancel: bool = False) -> InterruptedSeal:
@@ -139,8 +241,11 @@ def resolve_interrupted_seal(owner: VcsCore, *, key: str, cancel: bool = False) 
         _require(owner._lifecycle_run is None, "lifecycle recovery is pending")
         registry = owner.store.require_scope_registry_projection()
         matches = [found for row in registry.entries if (found := _match(owner, row, key)) is not None]
-        _require(len(matches) == 1, "expected exactly one interrupted seal for this owner")
-        seal = matches[0]
+        _require(
+            len(matches) == 1 and registry.entries_by_ref[matches[0].chain.scope_ref].status != "retained",
+            "expected exactly one interrupted seal for this owner",
+        )
+        seal = matches[0].chain
         ref = seal.scope_ref
         manager = owner._world_storage()
         current = WorldAuthorityFinalizer(manager)
@@ -210,23 +315,7 @@ def resolve_interrupted_seal(owner: VcsCore, *, key: str, cancel: bool = False) 
         # Pin reconciliation runs at activation. Before protection there is
         # no workspace operation to finish. Require the exact unchanged fork,
         # never merely an absent transition or the parent's current world.
-        world_oid = current.current_world_oid(ref)
-        if world_oid is None:
-            raise InvalidRepositoryStateError("Missing interrupted child world")
-        world = manager.read_world(world_oid)
-        expected = seal.workspace_operation
-        if pending or world_oid != origin:
-            _require(
-                expected is not None
-                and world.transition.get("input_world") == origin
-                and world.transition.get("semantic_op") == "workspace-overlay-merge-selection"
-                and world.transition.get("operation_id")
-                in {
-                    expected,
-                    *(current.retry_operation_id(expected, n) for n in range(1, MAX_AUTHORITY_RETRY_ATTEMPTS + 1)),
-                },
-                "published world changed",
-            )
+        _verify_world(owner, seal, origin, published=bool(pending))
         if cancel:
             if archived:
                 from vcs_core._vcscore_lifecycle import _publish_scope_registry_status_locked
@@ -256,7 +345,7 @@ def fork_checkpoint(owner: VcsCore, *, key: str) -> str:
 
 def verify_unstarted_fork(owner: VcsCore, *, key: str, checkpoint: str) -> bool:
     """Prove the owning session ended before creating any child. Require exclusive activation."""
-    from vcs_core._projection_store import first_registry_fork_session, scope_registry_is_fresh
+    from vcs_core._projection_store import first_registry_fork_session
 
     with owner._lock:
         _require(owner._ground is not None and bool(key), "an active session and an owner are required")

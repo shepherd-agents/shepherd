@@ -20,7 +20,7 @@ success, discard on failure — with the two pre-land gates from the execplan §
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -46,6 +46,7 @@ from vcs_core.runtime_api import (
     DriverContext,
     DriverIngressResult,
     resolve_interrupted_seal,
+    resolve_retained_seal,
 )
 from vcs_core.spi import (
     BaseSubstrateDriver,
@@ -305,7 +306,7 @@ def _make_env(
     isolation_capable: bool = True,
     admission_error: Exception | None = None,
 ) -> tuple[VcsCore, _RunDriver, MockOverlayBackend | None]:
-    root.mkdir()
+    root.mkdir(exist_ok=True)
     store = Store(str(root / ".vcscore"))
     from vcs_core import build_builtin_substrate_context
 
@@ -492,6 +493,7 @@ def test_only_exact_completed_seal_can_be_cancelled_after_restart(
     (ref,) = mg.list_orphaned_scope_refs()
     with pytest.raises(InvalidRepositoryStateError, match="exactly one"):
         resolve_interrupted_seal(mg, key="request-2", cancel=True)
+    assert resolve_retained_seal(mg, key=key) is None
     info = resolve_interrupted_seal(mg, key=key)
     assert info.scope_ref == ref
     assert not info.discarded
@@ -519,6 +521,150 @@ def test_only_exact_completed_seal_can_be_cancelled_after_restart(
     assert resolve_interrupted_seal(mg, key=key, cancel=True) == cancelled
     assert not mg.list_orphaned_scope_refs()
     assert mg.world_oid(mg.ground) == selected
+
+
+@pytest.mark.parametrize("behavior", ["write", "noop"])
+def test_retained_seal_uses_exact_evidence_and_custody_after_restart(
+    tmp_path: Path, behavior: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "retained"
+    mg, driver, _ = _make_env(root)
+    evidence = {"runner": "first", "attempt": [1, True]}
+    key = "owned-seal"
+    try:
+        mg.exec("filesystem", "write", scope=mg.ground, path="base.txt", content=b"base\n")
+
+        def observe() -> dict[str, object]:
+            assert driver.seen[-1]["entry"] == "prepare_bound"
+            return evidence
+
+        result = mg.execute_recorded(
+            "runprobe",
+            "run",
+            scope=mg.ground,
+            behavior=behavior,
+            execution_options=CommandExecutionOptions(
+                success_disposition="seal", seal_owner=key, seal_evidence=observe
+            ),
+        ).value
+        assert isinstance(result, SealedExecutionOutcome)
+        with pytest.raises(InvalidRepositoryStateError, match="executing session"):
+            resolve_retained_seal(mg, key=key)
+        # An identically shaped later proposal, even a no-op, belongs to a different execution.
+        evidence["runner"] = "other"
+        mg.execute_recorded(
+            "runprobe",
+            "run",
+            scope=mg.ground,
+            behavior=behavior,
+            execution_options=CommandExecutionOptions(
+                success_disposition="seal", seal_owner="other", seal_evidence=observe
+            ),
+        )
+    finally:
+        mg.deactivate()
+
+    mg, _, _ = _make_env(root)
+    try:
+        assert resolve_retained_seal(mg, key="unknown") is None
+        found = resolve_retained_seal(mg, key=key)
+        assert found is not None
+        assert found.runtime_operation == result.driver_result.transitions[0].payload["operation_id"]
+        assert found.world_id == result.handoff.scope_world_id
+        assert found.evidence == {"runner": "first", "attempt": [1, True]}
+        assert found.retained.handoff_ref == result.handoff.handoff_ref
+        assert found.retained.state == "unconsumed"
+        with pytest.raises(InvalidRepositoryStateError):
+            resolve_interrupted_seal(mg, key=key, cancel=True)
+        with (
+            mg.runtime_activity(scope=mg.ground, operation_label="active", operation_kind="test.active"),
+            pytest.raises(InvalidRepositoryStateError, match="unresolved operation"),
+        ):
+            resolve_retained_seal(mg, key=key)
+        registry = mg.store.require_scope_registry_projection()
+        child = registry.entries_by_ref[found.retained.scope_ref]
+        with monkeypatch.context() as patch:
+            dependent = replace(child, name="dependent", ref="refs/vcscore/scopes/dependent", parent_ref=child.ref)
+            blocked = replace(registry, entries=(*registry.entries, dependent))
+            patch.setattr(mg.store, "require_scope_registry_projection", lambda: blocked)
+            with pytest.raises(InvalidRepositoryStateError, match="dependent"):
+                resolve_retained_seal(mg, key=key)
+        with monkeypatch.context() as patch:
+            patch.setattr(type(mg._world_storage()), "fork_origin_world_oid", lambda *_, **kw: "0" * 40)
+            with pytest.raises(InvalidRepositoryStateError, match="world changed"):
+                resolve_retained_seal(mg, key=key)
+        assert resolve_retained_seal(mg, key=key) == found
+        mg.discard_retained_output(found.retained.scope_name, parent=mg.ground)
+        with pytest.raises(InvalidRepositoryStateError, match="unconsumed"):
+            resolve_retained_seal(mg, key=key)
+        other = resolve_retained_seal(mg, key="other")
+        assert other is not None
+        assert other.evidence == evidence
+    finally:
+        mg.deactivate()
+
+
+def test_retained_seal_rejects_missing_evidence_and_ambiguous_ownership(tmp_path: Path) -> None:
+    root = tmp_path / "ambiguous"
+    mg, _, _ = _make_env(root)
+    try:
+        mg.exec("filesystem", "write", scope=mg.ground, path="base.txt", content=b"base\n")
+        for key in ("absent", "duplicate", "duplicate"):
+            mg.execute_recorded(
+                "runprobe",
+                "run",
+                scope=mg.ground,
+                behavior="noop",
+                execution_options=CommandExecutionOptions(
+                    success_disposition="seal",
+                    seal_owner=key,
+                    seal_evidence=None if key == "absent" else lambda: {"test": True},
+                ),
+            )
+    finally:
+        mg.deactivate()
+    mg, _, _ = _make_env(root)
+    try:
+        with pytest.raises(InvalidRepositoryStateError, match="execution completion evidence"):
+            resolve_retained_seal(mg, key="absent")
+        with pytest.raises(InvalidRepositoryStateError, match="ambiguous seal owner"):
+            resolve_retained_seal(mg, key="duplicate")
+    finally:
+        mg.deactivate()
+
+
+def test_seal_evidence_is_private_and_validated_before_custody(
+    env: tuple[VcsCore, _RunDriver, MockOverlayBackend],
+) -> None:
+    mg, _, _ = env
+    with (
+        pytest.raises(ValueError, match="Reserved seal_evidence"),
+        mg.runtime_activity(
+            scope=mg.ground,
+            operation_label="plain",
+            operation_kind="test.activity",
+            operation_metadata={"seal_evidence": {"task": "spoofed"}},
+        ),
+    ):
+        pytest.fail("caller-supplied seal evidence was accepted")
+    with mg.runtime_activity(scope=mg.ground, operation_label="plain", operation_kind="test.activity"):
+        operation = mg._pipeline.current_operation()
+        assert operation is not None
+        with pytest.raises(ValueError, match="Reserved seal_evidence"):
+            mg.store.finalize_operation(operation, scope=mg.ground, metadata={"seal_evidence": {"task": "spoofed"}})
+    for invalid in ({}, {"x": "a" * (256 * 1024)}, {"x": float("nan")}, {"x": object()}):
+        with pytest.raises((ValueError, TypeError)):
+            mg.execute_recorded(
+                "runprobe",
+                "run",
+                scope=mg.ground,
+                behavior="write",
+                execution_options=CommandExecutionOptions(
+                    success_disposition="seal", seal_owner="bad", seal_evidence=lambda invalid=invalid: invalid
+                ),
+            )
+        assert not mg.store.list_open_operations()
+        assert not mg.list_retained_outputs()
 
 
 def test_reversible_run_can_seal_on_success_without_advancing_parent_world(

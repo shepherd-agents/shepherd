@@ -83,6 +83,8 @@ class CommandExecutionOptions:
     authority_merge: AuthorityMergeControl | None = None
     seal_owner: str | None = None
     seal_checkout: WorkspaceFileInput | None = None
+    # Trusted host callback. Capture only bounded completion evidence, never task inputs or output bytes.
+    seal_evidence: Callable[[], dict[str, object]] | None = None
 
 
 def command_execution_options_from_mapping(options: Mapping[str, object] | None) -> CommandExecutionOptions:
@@ -122,6 +124,10 @@ def validate_command_execution_options(options: CommandExecutionOptions) -> None
         options.success_disposition != "seal" or not isinstance(options.seal_owner, str) or not options.seal_owner
     ):
         raise CommandEnvelopeError("Only a seal may carry a nonempty execution owner.")
+    if options.seal_evidence is not None and (
+        not options.seal_owner or options.seal_output_binding != "workspace" or not callable(options.seal_evidence)
+    ):
+        raise CommandEnvelopeError("Only an owned workspace seal may carry a completion evidence callback.")
     if options.seal_checkout is not None:
         from vcs_core._workspace_files import WorkspaceFileInput
 

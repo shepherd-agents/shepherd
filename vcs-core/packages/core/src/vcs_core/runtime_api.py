@@ -80,8 +80,15 @@ from vcs_core._preparation_request import (
     validate_preparation_launch,
 )
 from vcs_core._runtime_primer import run_confined_runtime_probe
-from vcs_core._seal_recovery import fork_checkpoint, resolve_interrupted_seal, verify_unstarted_fork
+from vcs_core._seal_recovery import (
+    RetainedSeal,
+    fork_checkpoint,
+    resolve_interrupted_seal,
+    resolve_retained_seal,
+    verify_unstarted_fork,
+)
 from vcs_core._shared_runtime_cache import SharedRuntimeLease
+from vcs_core._trace_recovery import find_trace_revision
 from vcs_core._workspace_adoption import adopt_workspace_baseline
 from vcs_core._workspace_files import WorkspaceFileInput
 
@@ -135,6 +142,7 @@ __all__ = [
     "PreparationRequest",
     "PreparationResult",
     "PreparedBindingsCapability",
+    "RetainedSeal",
     "SharedRuntimeLease",
     "StagedBindingRevision",
     "Store",
@@ -143,6 +151,7 @@ __all__ = [
     "WorkspaceFileInput",
     "adopt_workspace_baseline",
     "build_builtin_substrate_context",
+    "find_trace_revision",
     "fork_checkpoint",
     "host_cache_home",
     "initialize_ground_world_id",
@@ -150,6 +159,7 @@ __all__ = [
     "preparation_profile_available",
     "read_installed_ground_binding",
     "resolve_interrupted_seal",
+    "resolve_retained_seal",
     "run_confined_runtime_probe",
     "run_readiness_allowed",
     "substrate_client",

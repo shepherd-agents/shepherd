@@ -35,10 +35,10 @@ in a temporary project.
   Run `shepherd doctor python` to check assembly and confined imports.
 - Preview local checkout updates with `vcs-core push --dry-run` and write
   them with `vcs-core push`. Both commands ship with `shepherd-ai`.
-- Inspect a completed task interrupted before its proposal was retained
-  with `shepherd run repair --seal RUN_ID`, even when the task wrote no files.
-  Use `--json` for scripts. Add `--cancel` to abandon the identified child
-  and resume work. You can repeat an interrupted cancellation.
+- Inspect an interrupted run with `shepherd run repair --seal RUN_ID`.
+  Use `--resume` to restore a retained proposal and its trace for review
+  without running the task again. Use `--cancel` to abandon an identified
+  unsealed child or staged text. You can repeat an interrupted repair.
 
 ### Changed
 

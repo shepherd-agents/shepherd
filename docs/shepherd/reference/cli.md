@@ -249,7 +249,7 @@ Commands:
   publish-retained-workspace-output
                                   Publish or repair the retained...
   release                         Release one retained run output...
-  repair                          Reclaim orphaned operation refs left...
+  repair                          Inspect an interrupted run or...
   select                          Select one retained run output into...
   show                            Show one run record from the...
   start                           Run the fenced compatibility start...
@@ -383,18 +383,21 @@ Options:
 ```text
 Usage: shepherd run repair [OPTIONS]
 
-  Reclaim orphaned operation refs left by an interrupted run.
+  Inspect an interrupted run or reclaim orphaned operations.
 
-  A run interrupted by Ctrl-C, a kill, or a crash can leave an orphaned
-  operation ref that blocks the next run. Starting another run reclaims it
-  automatically; this command does it explicitly. Scopes remain untouched
-  unless --seal RUN_ID and --cancel identify a verified interrupted child.
-  Inspect with --seal first.
+  With --seal RUN_ID, inspect one exact run. Add --cancel to abandon a
+  verified unsealed attempt or --resume to restore a retained proposal for
+  review. Neither action selects a proposal or updates checkout files.
+
+  Without --seal, reclaim orphaned operations only. Starting another run can
+  also reclaim them.
 
 Options:
   --json         Emit the result as JSON.
   --seal RUN_ID  Inspect an interrupted seal by full run ID.
   --cancel       Archive that unsealed child and cancel the run.
+  --resume       Finish publishing a retained proposal without running the
+                 task again.
   --help         Show this message and exit.
 ```
 

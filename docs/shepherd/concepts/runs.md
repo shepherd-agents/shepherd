@@ -69,13 +69,19 @@ review the reconciled text against a fresh handle before retrying.
   the outcome. Use `ws.tasks.resume_registration(operation_ref)` to
   continue pending work or `ws.tasks.cancel_registration(operation_ref)`
   to cancel before finalization. Inspect the returned receipt.
-- **Unfinished seal.** If the task completed but the coordinator stopped before
-  retaining its proposal, inspect `shepherd run repair --seal RUN_ID`. This
-  includes tasks that wrote no files. Add `--json` for machine-readable output.
-  If Shepherd identifies the child you intend to abandon, repeat with
-  `--cancel`. This archives that child and cancels its run. If cancellation
-  was interrupted, repeat the same command to finish it. This cannot settle
-  a retained proposal or recover an arbitrary process failure.
+- **Interrupted proposal.** A run may still appear as running after the process
+  stops. Find its full ID with `shepherd run list --json`, then inspect it with
+  `shepherd run repair --seal RUN_ID`. Add `--json` for scripts. If opening the
+  project reports an interrupted seal lifecycle, first run
+  `vcs-core activate --recover-lifecycle resume`.
+    - For a retained proposal, run `shepherd run repair --seal RUN_ID --resume`.
+      Review the original result with `shepherd run changeset RUN_ID`. The task
+      does not run again. Selection and checkout remain separate decisions.
+    - To abandon an identified unsealed child or staged text, repeat the
+      inspection command with `--cancel`. Cancellation refuses retained proposals.
+    - If repair stops, repeat the same command with the same ID. Recovery requires
+      one verified owner and an unconsumed proposal to restore. It cannot continue
+      an unfinished task. Preserve the store if ownership cannot be verified.
 - **Interrupted checkout.** Preserve your files and the workspace store.
   `vcs-core recover-materialization --mode verify` checks the original
   target without writing checkout files. Use `--mode repair` to resume.

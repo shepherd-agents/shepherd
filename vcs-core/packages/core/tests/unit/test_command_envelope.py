@@ -52,6 +52,25 @@ def test_seal_success_disposition_is_deliberately_not_session_transportable() ->
         command_execution_options_to_mapping(CommandExecutionOptions(success_disposition="seal"))
 
 
+def test_seal_evidence_requires_owned_execution_and_stays_off_the_wire() -> None:
+    with pytest.raises(CommandEnvelopeError, match="Unknown command execution option"):
+        command_execution_options_from_mapping({"seal_evidence": {"origin": "caller"}})
+    for options in (
+        CommandExecutionOptions(seal_evidence=dict),
+        CommandExecutionOptions(success_disposition="seal", seal_evidence=dict),
+        CommandExecutionOptions(success_disposition="seal", seal_owner="key", seal_evidence={"owner": "caller"}),
+        CommandExecutionOptions(
+            success_disposition="seal", seal_output_binding="other", seal_owner="key", seal_evidence=dict
+        ),
+    ):
+        with pytest.raises(CommandEnvelopeError, match="completion evidence callback"):
+            validate_command_execution_options(options)
+    options = CommandExecutionOptions(success_disposition="seal", seal_owner="key", seal_evidence=dict)
+    validate_command_execution_options(options)
+    with pytest.raises(CommandEnvelopeError, match="not supported"):
+        command_execution_options_to_mapping(options)
+
+
 def test_authority_merge_success_disposition_is_deliberately_not_session_transportable() -> None:
     options = CommandExecutionOptions(
         success_disposition="authority_merge",

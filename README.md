@@ -201,13 +201,25 @@ For a separate local example using trusted Python and `@sp.task`, run
 
 ### Inspect an interrupted run
 
-Use `shepherd run list --json` for full run IDs. If execution completed but the coordinator
-stopped before retaining the proposal, inspect the run with `shepherd run repair --seal RUN_ID`.
-This also works when the task wrote no files. Add `--json` for machine-readable output.
-If the command identifies the child you want to discard, repeat with `--cancel` to archive
-that child and cancel its run. For an interrupted text proposal the command can also
-identify staged input before any child started. Use its full ID to cancel only that staged proposal. The command cannot settle a retained proposal or recover arbitrary
-process failures.
+Use `shepherd run list --json` to find the full run ID. If a process stopped
+while saving a proposal, inspect it before deciding what to do.
+
+```bash
+shepherd run repair --seal RUN_ID
+```
+
+- If Shepherd reports a **retained proposal**, finish recording the result with
+  `shepherd run repair --seal RUN_ID --resume`. This restores the original
+  execution and trace for review. It never runs the task again, selects the
+  proposal or writes to your checkout. Inspect it with `shepherd run changeset RUN_ID`.
+- If it identifies an **unsealed child** or **staged text** you want to abandon,
+  use `shepherd run repair --seal RUN_ID --cancel`. Cancellation refuses to
+  discard a retained proposal.
+
+You can repeat an interrupted repair with the same ID. Add `--json` for
+machine-readable output. If opening the project reports an interrupted seal
+lifecycle, run `vcs-core activate --recover-lifecycle resume` first. Recovery
+requires verifiable ownership. It cannot resume a partially executed task.
 
 ## Permissions: the signature is the permission surface
 

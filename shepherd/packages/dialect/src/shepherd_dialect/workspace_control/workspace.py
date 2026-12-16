@@ -12,13 +12,11 @@ from pathlib import Path
 from threading import RLock
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NoReturn, Protocol, Self
 
-from shepherd2.schemas.execution import execution_id_for
 from vcs_core import InvalidRepositoryStateError, terminate_as_interrupt
 from vcs_core.runtime_api import VcsCore, native_jail_available
 from vcs_core.runtime_substrate import TaskTraceSubstrateDriver
 
 from shepherd_dialect.confinement import BindingRootGrant
-from shepherd_dialect.trace import VCSCORE_DOMAIN
 from shepherd_dialect.workspace_control._confined_task_executor import (
     ConfinedBindingAuthority,
     ConfinedProcessTaskExecutorDescriptor,
@@ -31,6 +29,14 @@ from shepherd_dialect.workspace_control._interruption import (
     _RetainedRunInterruption,
     _RetainedRunProgress,
     enter_retained_admission,
+)
+from shepherd_dialect.workspace_control.completion import (
+    RetainedCompletion,
+    completion_evidence,
+    output_publication_error,
+    repair_seal,
+    run_trace_payload,
+    workspace_control_trace_ref,
 )
 from shepherd_dialect.workspace_control.drivers import (
     ShepherdRunLedgerDriver,
@@ -95,6 +101,7 @@ from shepherd_dialect.workspace_control.run_ledger import (
     RunLedgerPublishError,
     append_resolution,
     canonical_digest,
+    complete_interrupted_run,
     publish_run_record,
     publish_terminal_run_record,
     run_ledger_payload,
@@ -1494,6 +1501,11 @@ class RunControlClient:
             raise WorkspaceControlError(f"run {run_ref_id!r} has multiple outputs named {output_name!r}")
         return outputs[0]
 
+    def repair_seal(self, run_ref: str, *, cancel: bool = False, resume: bool = False) -> JsonObject:
+        """Inspect or explicitly resolve one interrupted run by its full ID."""
+        self._workspace._ensure_open("repair a run")
+        return repair_seal(self, run_ref, cancel=cancel, resume=resume, project=_completed_launch)
+
     def publish_retained_workspace_output(self, run_ref: RunRefInput) -> RunRecord:
         """Publish or repair the retained workspace output for one terminal run."""
         from shepherd_dialect.workspace_control.output_transition import publish_retained_workspace_output
@@ -1654,7 +1666,7 @@ class RunControlClient:
         )
         args_digest = str(args_payload["args_digest"])
         validate_run_artifact_input_refs(self._workspace, args_payload["payload"])
-        trace_ref = _workspace_control_trace_ref(run_ref)
+        trace_ref = workspace_control_trace_ref(run_ref)
         authority_shepherd_context = _workspace_authority_shepherd_context(
             run_ref=run_ref,
             root_resolution=root_resolution,
@@ -2023,7 +2035,7 @@ class RunControlClient:
                 created_at=started_at,
             )
         )
-        trace_ref = _workspace_control_trace_ref(run_ref)
+        trace_ref = workspace_control_trace_ref(run_ref)
         authority_shepherd_context = _workspace_authority_shepherd_context(
             run_ref=run_ref,
             root_resolution=root_resolution,
@@ -2117,7 +2129,7 @@ class RunControlClient:
             running,
             execute=partial(
                 self._execute_nucleus_retained_run,
-                run_ref=run_ref,
+                running=running,
                 args=run_args,
                 edit=edit,
                 authority_decision=authority_decision,
@@ -2130,12 +2142,7 @@ class RunControlClient:
                 multi_binding=multi_binding,
                 single_binding_authority=single_binding_authority,
             ),
-            publish_success=partial(
-                self._publish_successful_retained_workspace_run,
-                running,
-                trace_ref=trace_ref,
-                resolved=resolved,
-            ),
+            publish_success=partial(self._publish_successful_retained_workspace_run, running),
             publish_failure=partial(self._publish_failed_retained_workspace_run, running),
         )
 
@@ -2182,18 +2189,37 @@ class RunControlClient:
         sealed_execution: Any,
         completed_resolutions: tuple[TaskResolutionRecord, ...],
         task_executions: tuple[TaskExecutionRecord, ...],
-        trace_ref: TraceRef,
-        resolved: ResolvedTask,
     ) -> RunRecord:
-        retained_custody = RunRetainedCustody.from_seal_handoff(sealed_execution.handoff)
-        interrupted_terminal = replace(
+        return self._complete_retained_run(
             running,
+            RetainedCompletion(
+                sealed_execution.handoff,
+                sealed_execution.seal_result.parent,
+                _runtime_operation_id_for_sealed_execution(sealed_execution),
+            ),
+            completed_resolutions,
+            task_executions,
+        )
+
+    def _complete_retained_run(
+        self,
+        running: RunRecord,
+        completion: RetainedCompletion,
+        completed_resolutions: tuple[TaskResolutionRecord, ...],
+        task_executions: tuple[TaskExecutionRecord, ...],
+        *,
+        recovering: RunRecord | None = None,
+        existing_trace: str | None = None,
+    ) -> RunRecord:
+        trace_ref = running.trace_ref
+        if trace_ref is None:
+            raise RunStartError("retained execution has no trace identity")
+        retained_custody = RunRetainedCustody.from_seal_handoff(completion.handoff)
+        interrupted_terminal = replace(
+            _completed_launch(running, task_executions),
             status="retained",
             terminal_workspace_world_oid=retained_custody.output_world_oid,
             task_resolutions=completed_resolutions,
-            task_executions=task_executions,
-            enforcement=_run_enforcement_for_task_executions(task_executions, fallback=running.enforcement),
-            execution_evidence=_run_execution_evidence_for_task_executions(running.execution_evidence, task_executions),
             finished_at=_utc_now(),
             terminalization=RunTerminalization(
                 body_status="completed",
@@ -2208,30 +2234,21 @@ class RunControlClient:
             output_citations = _nucleus_output_citations_for_sealed_execution(
                 self._workspace,
                 trace_ref=trace_ref,
-                sealed_execution=sealed_execution,
+                completion=completion,
             )
-        except Exception as exc:  # noqa: BLE001 - custody exists; record diagnosable terminal state.
-            publication_error = _output_publication_error(exc, sealed_execution=sealed_execution)
+        except Exception as exc:
+            if recovering is not None:
+                # Preserve the retry point if publication is still unavailable.
+                raise
+            publication_error = output_publication_error(exc, completion=completion)
         except (KeyboardInterrupt, SystemExit) as exc:
             exc.__dict__["_shepherd_interrupted_terminal_record"] = interrupted_terminal
             exc.__dict__["_shepherd_interrupted_phase"] = "output_publication"
             raise
 
         terminal_without_trace = replace(
-            running,
-            status="retained",
-            launch_context=_terminal_launch_context_with_execution_evidence(running.launch_context),
-            trace_ref=trace_ref,
-            terminal_workspace_world_oid=sealed_execution.handoff.output_world_oid,
+            interrupted_terminal,
             outputs=output_citations,
-            enforcement=_run_enforcement_for_task_executions(task_executions, fallback=running.enforcement),
-            execution_evidence=_run_execution_evidence_for_task_executions(
-                running.execution_evidence,
-                task_executions,
-            ),
-            task_resolutions=completed_resolutions,
-            task_executions=task_executions,
-            finished_at=_utc_now(),
             terminalization=RunTerminalization(
                 body_status="completed",
                 world_disposition="retained",
@@ -2241,10 +2258,10 @@ class RunControlClient:
             ),
         )
         try:
-            trace_head = self._append_run_trace(
+            trace_head = existing_trace or self._append_run_trace(
                 run_ref=running.run_ref,
                 trace_ref=trace_ref,
-                resolved=resolved,
+                resolved=completed_resolutions[0].task_lock,
                 status=run_trace_terminal_status(terminal_without_trace),
                 executions=task_executions,
             )
@@ -2252,17 +2269,20 @@ class RunControlClient:
             exc.__dict__["_shepherd_interrupted_terminal_record"] = terminal_without_trace
             exc.__dict__["_shepherd_interrupted_phase"] = "trace_publication"
             raise
-        runtime_operation = _runtime_operation_id_for_sealed_execution(sealed_execution)
         terminal = replace(
             terminal_without_trace,
             operation_refs=replace(
                 running.operation_refs,
-                runtime_operation=runtime_operation,
+                runtime_operation=completion.runtime_operation,
                 trace_head=trace_head,
             ),
         )
         try:
-            published = self._publish_terminal_record(terminal)
+            published = (
+                self._publish_terminal_record(terminal)
+                if recovering is None
+                else self._publish_terminal_record(terminal, recovering=recovering)
+            )
         except (KeyboardInterrupt, SystemExit) as exc:
             exc.__dict__["_shepherd_interrupted_terminal_record"] = terminal
             exc.__dict__["_shepherd_interrupted_phase"] = "terminal_publication"
@@ -2277,7 +2297,7 @@ class RunControlClient:
     def _execute_nucleus_retained_run(
         self,
         *,
-        run_ref: str,
+        running: RunRecord,
         admission_stack: ExitStack,
         args: Mapping[str, Any],
         authority_decision: WorkspaceAuthorityDecision,
@@ -2296,6 +2316,7 @@ class RunControlClient:
         from vcs_core.runtime_api import CommandExecutionOptions
         from vcs_core.types import SealedExecutionOutcome
 
+        run_ref = running.run_ref
         task_execution_metadata = placement_decision.task_execution_metadata()
         progress.metadata = task_execution_metadata
         execution_provider = self._retained_execution_provider(
@@ -2332,6 +2353,7 @@ class RunControlClient:
             executor_descriptor=executor_descriptor,
             task_execution_metadata=task_execution_metadata,
             error_cls=_NucleusRetainedRunExecutionError,
+            running=running,
             multi_binding=multi_binding,
             single_binding_authority=single_binding_authority,
             progress=progress,
@@ -2449,6 +2471,7 @@ class RunControlClient:
         executor_descriptor: TaskExecutorDescriptor | None,
         task_execution_metadata: Mapping[str, object] | None,
         error_cls: type[_NucleusRunExecutionError],
+        running: RunRecord | None = None,
         multi_binding: _MultiBindingRunStaging | None = None,
         single_binding_authority: ConfinedBindingAuthority | None = None,
         progress: _RetainedRunProgress | None = None,
@@ -2490,6 +2513,15 @@ class RunControlClient:
         task_body.__module__ = root_resolution.task_lock.task_id.rpartition(".")[0] or task_body.__module__
         task_body.__qualname__ = root_resolution.task_lock.task_id
         task_body.__name__ = root_resolution.task_lock.task_id.rsplit(".", 1)[-1]
+        completed: TaskExecutionRecord | None = None
+        if running is not None:
+
+            def capture() -> JsonObject:
+                nonlocal completed
+                completed = _completed_task_execution_record(replace(started, metadata=dict(execution_metadata)))
+                return completion_evidence(running, _completed_launch(running, (completed,)))
+
+            execution_options = replace(execution_options, seal_evidence=capture)
         recorded_kwargs: dict[str, Any] = {
             "task_body": task_body,
             "may": _runtime_provenance_may(authority_decision, multi_binding),
@@ -2519,40 +2551,24 @@ class RunControlClient:
                 task_resolutions=(root_resolution,),
                 task_executions=(_failed_task_execution_record(failed_started, exc),),
             ) from exc
-        completed_started = replace(started, metadata=dict(execution_metadata))
-        return recorded.value, (root_resolution,), (_completed_task_execution_record(completed_started),)
+        if completed is None:
+            if running is not None:
+                raise RunStartError("sealed execution returned without recording completion")
+            completed = _completed_task_execution_record(replace(started, metadata=dict(execution_metadata)))
+        return recorded.value, (root_resolution,), (completed,)
 
     def _append_run_trace(
         self,
         *,
         run_ref: str,
         trace_ref: TraceRef,
-        resolved: ResolvedTask,
+        resolved: ResolvedTask | PreparedTaskLock,
         status: str,
         executions: tuple[TaskExecutionRecord, ...] = (),
     ) -> str | None:
-        proposal = next((row.metadata["proposal"] for row in executions if "proposal" in row.metadata), None)
-        payload: JsonObject = {
-            "trace_runtime": "shepherd.workspace_control.trace.v1",
-            "trace_owner_id": f"task:{resolved.task_id}@{resolved.version}:{run_ref}",
-            "frontier_id": trace_ref.frontier_id,
-            "run_ref": run_ref,
-            "identity_domain": VCSCORE_DOMAIN,
-            "events": [
-                {
-                    "id": f"{run_ref}:terminal",
-                    "kind": "run.lifecycle",
-                    **({"proposal": proposal} if proposal is not None else {}),
-                    "transition": status,
-                    "terminal_status": status,
-                    "task_id": resolved.task_id,
-                    "task_version": resolved.version,
-                    "artifact_digest": resolved.artifact_digest,
-                }
-            ],
-            "causal_edges": [],
-            "owner_paths": {f"task:{resolved.task_id}@{resolved.version}:{run_ref}": [f"{run_ref}:terminal"]},
-        }
+        payload = run_trace_payload(
+            run_ref=run_ref, trace_ref=trace_ref, resolved=resolved, status=status, executions=executions
+        )
         outcome = self.mg.exec("trace", "append", scope=self.mg.ground, payload=payload)
         return outcome.oids[0] if outcome.oids else None
 
@@ -2578,7 +2594,9 @@ class RunControlClient:
         except RunLedgerPublishError as exc:
             raise RunStartError(str(exc)) from exc
 
-    def _publish_terminal_record(self, record: RunRecord) -> RunRecord:
+    def _publish_terminal_record(self, record: RunRecord, *, recovering: RunRecord | None = None) -> RunRecord:
+        if recovering is not None:
+            return complete_interrupted_run(self.mg, recovering, record)
         return publish_terminal_run_record(self.mg, record)
 
     def _merge_current_run_state(self, record: RunRecord) -> RunRecord:
@@ -2885,6 +2903,17 @@ def _validate_workspace_runtime_plan_for_placement(
         raise RunStartError(f"{owner} requires native jail placement")
 
 
+def _completed_launch(running: RunRecord, executions: tuple[TaskExecutionRecord, ...]) -> RunRecord:
+    """Project exactly the launch evidence persisted with a successful execution."""
+    return replace(
+        running,
+        task_executions=executions,
+        launch_context=_terminal_launch_context_with_execution_evidence(running.launch_context),
+        enforcement=_run_enforcement_for_task_executions(executions, fallback=running.enforcement),
+        execution_evidence=_run_execution_evidence_for_task_executions(running.execution_evidence, executions),
+    )
+
+
 def _terminal_launch_context_with_execution_evidence(
     launch_context: RunLaunchContext,
     *,
@@ -2986,28 +3015,18 @@ def _nucleus_output_citations_for_sealed_execution(
     workspace: ShepherdWorkspace,
     *,
     trace_ref: TraceRef,
-    sealed_execution: Any,
+    completion: RetainedCompletion,
 ) -> dict[str, RunOutputCitationRef]:
     from shepherd_dialect.workspace_control.output_publication import publish_run_output_descriptor
     from shepherd_dialect.workspace_control.outputs import run_output_publication_from_seal_handoff
 
     draft = run_output_publication_from_seal_handoff(
-        sealed_execution.handoff,
-        parent=sealed_execution.seal_result.parent,
+        completion.handoff,
+        parent=completion.parent,
         trace_ref=trace_ref,
     )
-    return {draft.output_name: publish_run_output_descriptor(workspace.trace_store_path, draft)}
-
-
-def _output_publication_error(exc: BaseException, *, sealed_execution: Any) -> JsonObject:
-    handoff = sealed_execution.handoff
     return {
-        "type": type(exc).__name__,
-        "message": str(exc),
-        "stage": "output_publication",
-        "phase": "run_output_descriptor",
-        "retained_custody_ref": handoff.handoff_ref,
-        "retained_output_world_oid": handoff.output_world_oid,
+        draft.output_name: publish_run_output_descriptor(workspace.trace_store_path, draft, verify_custody=workspace.mg)
     }
 
 
@@ -3432,14 +3451,6 @@ def _next_version(existing_versions: tuple[PreparedTaskVersion, ...]) -> str:
         if version.version.startswith("v") and version.version[1:].isdigit():
             max_version = max(max_version, int(version.version[1:]))
     return f"v{max_version + 1}"
-
-
-def _workspace_control_trace_ref(run_ref: str) -> TraceRef:
-    return TraceRef(
-        run_id=run_ref,
-        execution_id=execution_id_for(f"workspace-control:{run_ref}:create"),
-        frontier_id=f"frontier:workspace-control:{run_ref}:terminal",
-    )
 
 
 def _default_trace_store_path(workspace_path: Path | None) -> Path:

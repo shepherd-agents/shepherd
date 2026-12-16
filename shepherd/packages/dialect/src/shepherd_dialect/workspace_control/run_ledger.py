@@ -117,24 +117,36 @@ def resolve_run_seal(mg: VcsCore, run_ref: str, *, cancel: bool) -> JsonObject:
     return {"run_ref": run_ref, "status": "cancelled" if cancel else "running", "seal": asdict(seal)}
 
 
-def _resolve_staged_writer(mg: VcsCore, current: RunRecord, *, cancel: bool) -> JsonObject:
-    """Cancel only a proven pre-fork owner whose exact staged bytes still exist."""
+def verified_arguments(mg: VcsCore, current: RunRecord) -> Mapping[str, object]:
+    """Resolve the exact admitted input, independently of the latest run."""
+    args = RunLedgerStore(mg).get_args(current.args_ref) if current.args_ref else None
+    if not args or canonical_digest(args.get("payload")) != current.args_digest:
+        raise RunLedgerPublishError("run argument identity changed")
+    _validate_run_args_record(current, args)
+    return args
+
+
+def verified_staging(mg: VcsCore, current: RunRecord, args: Mapping[str, object]) -> bytes:
+    """Verify the staged input is still bound to the exact writer being closed."""
     from vcs_core.spi import RawFilePut
 
-    from shepherd_dialect.workspace_control.schemas import RunTerminalization
     from shepherd_dialect.workspace_control.text_edits import MAX_TEXT_BYTES, staging_path
 
-    if current.task_executions or current.operation_refs.runtime_operation or not current.args_ref:
-        raise RunLedgerPublishError("unexpected execution evidence for staged input")
-    run_ref = current.run_ref
-    path = staging_path(run_ref)
-    args = RunLedgerStore(mg).get_args(current.args_ref)
-    if not args or canonical_digest(args.get("payload")) != current.args_digest:
-        raise RunLedgerPublishError("staged argument identity changed")
-    _validate_run_args_record(current, args)
+    path = staging_path(current.run_ref)
     with mg.read_binding_snapshot((RUN_LEDGER_BINDING,)) as snapshot:
         data = snapshot.read_raw_entry(RUN_LEDGER_BINDING, "data/" + path, maximum=MAX_TEXT_BYTES)
     _validated_staging(current, args, RawFilePut(path, data), existing=False)
+    return data
+
+
+def _resolve_staged_writer(mg: VcsCore, current: RunRecord, *, cancel: bool) -> JsonObject:
+    """Cancel only a proven pre-fork owner whose exact staged bytes still exist."""
+    from shepherd_dialect.workspace_control.schemas import RunTerminalization
+
+    if current.task_executions or current.operation_refs.runtime_operation:
+        raise RunLedgerPublishError("unexpected execution evidence for staged input")
+    run_ref = current.run_ref
+    verified_staging(mg, current, verified_arguments(mg, current))
     seal = {"phase": "before_fork", "scope_ref": None, "discarded": False}
     if cancel:
 
@@ -451,6 +463,23 @@ def _publish_run_record_impl(
 def publish_record(mg: VcsCore, record: RunRecord, *, scope: Any = None) -> str:
     """Append or replace one run record in the selected ``shepherd.runs`` ledger."""
     return publish_run_record(mg, record, scope=scope)
+
+
+def complete_interrupted_run(mg: VcsCore, expected: RunRecord, terminal: RunRecord) -> RunRecord:
+    """Atomically close this running row and its staging entry without moving @latest."""
+
+    def finish(row: RunRecord) -> RunRecord:
+        if (
+            row != expected
+            or row.run_ref != terminal.run_ref
+            or row.status != "running"
+            or terminal.status != "retained"
+        ):
+            raise RunLedgerPublishError("run changed during retained output recovery")
+        return terminal
+
+    _update_run_record_impl(mg, expected.run_ref, finish, missing_message="Run disappeared during repair.")
+    return terminal
 
 
 def publish_terminal_run_record(mg: VcsCore, record: RunRecord, *, scope: Any = None) -> RunRecord:
