@@ -2,7 +2,7 @@
   "commands": [
     {
       "name": "shepherd",
-      "help": "Usage: shepherd [OPTIONS] COMMAND [ARGS]...\n\n  Shepherd — effect-based AI agent framework.\n\nOptions:\n  --version  Show the version and exit.\n  --help     Show this message and exit.\n\nCommands:\n  demo     Emit checked-in quickstart demo scripts.\n  doctor   Check the portable workspace, declarations and proposals.\n  init     Initialize PATH as a Shepherd workspace.\n  package  Create and manage Shepherd extension packages.\n  run      Inspect runs and settle retained outputs; start is a fenced...\n  runtime  Manage the interpreter used by prepared tasks.\n  task     Manage and inspect task-library entries."
+      "help": "Usage: shepherd [OPTIONS] COMMAND [ARGS]...\n\n  Shepherd — effect-based AI agent framework.\n\nOptions:\n  --version  Show the version and exit.\n  --help     Show this message and exit.\n\nCommands:\n  demo       Emit checked-in quickstart demo scripts.\n  doctor     Check the portable workspace, declarations and proposals.\n  init       Initialize PATH as a Shepherd workspace.\n  package    Create and manage Shepherd extension packages.\n  run        Inspect runs and settle retained outputs; start is a fenced...\n  runtime    Manage the interpreter used by prepared tasks.\n  task       Manage and inspect task-library entries.\n  workspace  Inspect, restore or permanently remove saved work on this host."
     },
     {
       "name": "shepherd demo",
@@ -22,7 +22,27 @@
     },
     {
       "name": "shepherd init",
-      "help": "Usage: shepherd init [OPTIONS] [PATH]\n\n  Initialize PATH as a Shepherd workspace.\n\n  This creates or reuses ``.vcscore`` in PATH, validates the workspace-control\n  substrate, and leaves ordinary Git history untouched. Use ``sp package init\n  NAME`` for package scaffolding.\n\nOptions:\n  --backend [auto|clonefile|fuse|kernel|copy]\n                                  Filesystem carrier backend to validate with.\n                                  [default: auto]\n  --adopt [none|git-head|worktree]\n                                  Record an existing project baseline into\n                                  Shepherd custody.  [default: worktree]\n  --init-git / --no-init-git      Initialize a Git repository when PATH is not\n                                  already inside one.  [default: init-git]\n  --help                          Show this message and exit."
+      "help": "Usage: shepherd init [OPTIONS] [PATH]\n\n  Initialize PATH as a Shepherd workspace.\n\n  This creates or reuses a private installation outside PATH, validates the\n  workspace-control substrate, and leaves ordinary Git history untouched. Use\n  ``sp package init NAME`` for package scaffolding.\n\nOptions:\n  --backend [auto|clonefile|fuse|kernel|copy]\n                                  Filesystem carrier backend to validate with.\n                                  [default: auto]\n  --adopt [none|git-head|worktree]\n                                  Record an existing project baseline into\n                                  Shepherd custody.  [default: worktree]\n  --init-git / --no-init-git      Initialize a Git repository when PATH is not\n                                  already inside one.  [default: init-git]\n  --resume TEXT                   Resume exactly this incomplete workspace\n                                  setup ID.\n  --fresh-after OLD_ID            Start independent history in a verified\n                                  replacement checkout.\n  --retire-setup ID               Release the exact incomplete setup and\n                                  preserve its evidence.\n  --help                          Show this message and exit."
+    },
+    {
+      "name": "shepherd workspace",
+      "help": "Usage: shepherd workspace [OPTIONS] COMMAND [ARGS]...\n\n  Inspect, restore or permanently remove saved work on this host.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  delete   Permanently remove one local history.\n  info     Inspect one installation by exact ID from any directory.\n  list     List saved workspaces without opening a session.\n  restore  Restore a detached selection or retire a proven failed restore."
+    },
+    {
+      "name": "shepherd workspace list",
+      "help": "Usage: shepherd workspace list [OPTIONS]\n\n  List saved workspaces without opening a session.\n\nOptions:\n  --json\n  --help  Show this message and exit."
+    },
+    {
+      "name": "shepherd workspace info",
+      "help": "Usage: shepherd workspace info [OPTIONS] ID\n\n  Inspect one installation by exact ID from any directory.\n\nOptions:\n  --json\n  --help  Show this message and exit."
+    },
+    {
+      "name": "shepherd workspace restore",
+      "help": "Usage: shepherd workspace restore [OPTIONS] ID [NEW_DIRECTORY]\n\n  Restore a detached selection or retire a proven failed restore.\n\nOptions:\n  --retire-attempt ATTEMPT_ID\n  --retire-attachment ATTACHMENT_ID\n                                  Confirm loss of a replaced project prefix in\n                                  the original Git worktree.\n  --json\n  --help                          Show this message and exit."
+    },
+    {
+      "name": "shepherd workspace delete",
+      "help": "Usage: shepherd workspace delete [OPTIONS] ID\n\n  Permanently remove one local history. The checkout and user Git data stay in\n  place.\n\nOptions:\n  --help  Show this message and exit."
     },
     {
       "name": "shepherd doctor",
@@ -69,6 +89,10 @@
       "help": "Usage: shepherd run trace [OPTIONS] [RUN_REF]\n\n  Print the materialized trace associated with one run ref.\n\nOptions:\n  --latest  Show the latest run trace.\n  --events  Print the full event list too.\n  --json    Emit the raw JSON payload.\n  --help    Show this message and exit."
     },
     {
+      "name": "shepherd run outputs",
+      "help": "Usage: shepherd run outputs [OPTIONS] [RUN_REF]\n\n  List product run outputs after trace-descriptor and custody validation.\n\nOptions:\n  --trace-store FILE\n  --binding TEXT      Only include outputs for this binding.\n  --state TEXT        Only include outputs with this retained-output state.\n  --latest            Only include outputs for the latest run.\n  --json              Emit the raw JSON payload.\n  --help              Show this message and exit."
+    },
+    {
       "name": "shepherd run changeset",
       "help": "Usage: shepherd run changeset [OPTIONS] [RUN_REF]\n\n  Inspect the read-only changeset view for one retained run output.\n\nOptions:\n  --trace-store FILE\n  --output-name TEXT  Run output name to inspect.  [default: workspace]\n  --binding TEXT      Only include outputs for this binding.\n  --state TEXT        Only include outputs with this retained-output state.\n  --latest            Inspect the latest run.\n  --read PATH         Print one changed file's content instead of the summary.\n  --json              Emit the raw JSON payload.\n  --help              Show this message and exit."
     },
@@ -90,11 +114,19 @@
     },
     {
       "name": "shepherd run repair",
-      "help": "Usage: shepherd run repair [OPTIONS]\n\n  Inspect an interrupted run or reclaim orphaned operations.\n\n  With --seal RUN_ID, inspect one exact run. Add --cancel to abandon a\n  verified unsealed attempt or --resume to restore a retained proposal for\n  review. Neither action selects a proposal or updates checkout files.\n\n  Without --seal, reclaim orphaned operations only. Starting another run can\n  also reclaim them.\n\nOptions:\n  --json         Emit the result as JSON.\n  --seal RUN_ID  Inspect an interrupted seal by full run ID.\n  --cancel       Archive that unsealed child and cancel the run.\n  --resume       Finish publishing a retained proposal without running the\n                 task again.\n  --help         Show this message and exit."
+      "help": "Usage: shepherd run repair [OPTIONS]\n\n  Inspect an interrupted run or reclaim orphaned operations.\n\n  With --seal RUN_ID, inspect one exact run. Add --cancel to abandon a\n  verified unsealed attempt or --resume to restore a retained proposal for\n  review. Neither action selects a proposal or updates checkout files.\n\n  Without --seal, reclaim orphaned operations only. Starting another run can\n  also reclaim them.\n\nOptions:\n  --json          Emit the result as JSON.\n  --workspace ID  Use the full workspace ID without a checkout.\n  --trace         Recover the existing trace database for --workspace ID and\n                  verify citations.\n  --seal RUN_ID   Inspect an interrupted seal by full run ID.\n  --cancel        Archive that unsealed child and cancel the run.\n  --resume        Finish publishing a retained proposal without running the\n                  task again.\n  --help          Show this message and exit."
+    },
+    {
+      "name": "vcs-core init",
+      "help": "Usage: vcs-core init [OPTIONS] [PATH]\n\n  Initialize a vcs-core repository.\n\nOptions:\n  --adopt [git-head|worktree]  Adopt an existing baseline into vcs-core's\n                               filesystem store.\n  --all                        Adopt all supported files from the selected\n                               baseline.\n  --resume TEXT                Resume this exact incomplete setup ID.\n  --fresh-after OLD_ID         Start independent history in a verified\n                               replacement checkout.\n  --retire-setup ID            Release a verified incomplete claim and\n                               preserve its evidence.\n  --help                       Show this message and exit."
+    },
+    {
+      "name": "vcs-core status",
+      "help": "Usage: vcs-core status [OPTIONS]\n\n  Show pending changes and materialization state.\n\nOptions:\n  --help  Show this message and exit."
     },
     {
       "name": "vcs-core push",
-      "help": "Usage: vcs-core push [OPTIONS]\n\n  Materialize accepted workspace state and pending substrate operations.\n\n  Workspace selection and physical materialization are separate. Stop the\n  active session before push. Physical drift refuses before destructive\n  writes; completion records the exact verified target, including after\n  recovery.\n\nOptions:\n  --dry-run     Preview without executing\n  --up-to TEXT  Stop before phase (auto, compensable, none)\n  --help        Show this message and exit."
+      "help": "Usage: vcs-core push [OPTIONS]\n\n  Materialize accepted workspace state and pending substrate operations.\n\n  Stop the active session before push or preview. The preview distinguishes\n  matching files from physical writes. Every push rechecks the checkout.\n\nOptions:\n  --dry-run     Preview without executing\n  --json        Show a machine-readable preview with --dry-run.\n  --up-to TEXT  Stop before phase (auto, compensable, none)\n  --help        Show this message and exit."
     },
     {
       "name": "vcs-core recover-materialization",

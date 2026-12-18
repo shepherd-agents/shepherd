@@ -4,7 +4,7 @@
 import shepherd as sp
 
 with sp.open(".") as ws:
-    run = ws.propose_local(repo=ws.git_repo(), path="demo.py")
+    run = ws.edit("demo.py", sp.FROM_CHECKOUT)
     print(run.run_ref)
-    print(run.output().changed_paths)
+    print(run.changed_paths)
 # --8<-- [end:local]

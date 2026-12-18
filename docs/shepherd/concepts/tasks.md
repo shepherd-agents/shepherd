@@ -9,7 +9,7 @@
 *Concept. Decide who supplies the work and what access they need.*
 
 If you already have the new text, [propose it directly](../start/index.md#bring-your-own-editor)
-with `ws.propose`. For an agent or executable Python, register the task
+with `ws.edit(path, text)`. For an agent or executable Python, register the task
 once and use the returned handle to start a run. Every run gets its own
 ID and review decision.
 
@@ -55,7 +55,8 @@ with sp.open(".") as ws:
         goal="Explain the offline demo",
         runtime={"provider": "claude"},
     )
-    print(run.run_ref, run.output().changed_paths)
+    print(ws.ref.id, run.run_ref, run.changed_paths)
+    print(run.read_text("README.md"))
 ```
 
 Use the run ID to [inspect the proposal](runs.md#inspect-a-run).

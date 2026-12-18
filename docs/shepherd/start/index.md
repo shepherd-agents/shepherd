@@ -34,7 +34,10 @@ Save this script as `demo.py`. You choose the destination and supply the new tex
 Initialize the workspace **after saving the script**. Shepherd records
 the project's initial files so it can detect later edits. It adopts regular
 files, including executables, and excludes Git-ignored untracked files.
-Keep symlinks and Git submodules outside the adopted files.
+Keep symlinks and Git submodules outside the adopted files. The text editor
+accepts one new or existing non-executable regular file in an existing
+directory, up to 1 MiB of UTF-8 without NUL bytes. It cannot delete files
+or change permissions.
 
 ```bash
 shepherd init
@@ -49,7 +52,9 @@ containing the full run ID.
 
 ## Inspect a proposed edit
 
-Your script prints a unique run ID, then the changed paths and the proposed contents.
+Your script prints the workspace ID beside the checkout path, followed by
+the run ID. Save both IDs together outside this directory. The final lines show
+the changed paths and proposed contents.
 
 ```text
 ('NOTE.txt',)
@@ -75,6 +80,36 @@ You can also [decline the proposal](../concepts/runs.md#make-one-decision).
 Choose once per output. Selecting advances the files available to the next run.
 It leaves your checkout untouched.
 
+To check that decision after restarting, save this as `review.py` outside the
+project and run `python /path/to/review.py WORKSPACE_ID RUN_ID` in the project.
+
+```python title="review.py"
+--8<-- "quickstart/reopen.py:reopen"
+```
+
+The original run has status `retained` and its output state is now `selected`.
+Use `shepherd run show RUN_ID` and `shepherd run outputs RUN_ID` to check the
+same two facts in the shell. A second decision on the same result is refused.
+
+## Compare two proposals
+
+Try this independent example in another empty directory.
+
+```bash
+printf '%s\n' '{"theme":"light","language":"fr"}' > settings.json
+shepherd init
+```
+
+Both proposals change the theme. The first drops the language preference.
+This example explicitly keeps the second and discards the first.
+
+```python
+--8<-- "quickstart/settings.py:settings"
+```
+
+The selected settings now contain dark mode and French. The checkout
+still contains light mode. Return to the first project for the next step.
+
 ## Bring your own editor
 
 Open a Python prompt in the same directory and paste the following block.
@@ -88,6 +123,8 @@ and your chosen destination.
 ```
 
 The second run reads the accepted note and proposes `Reviewed by the team.`
+The same `repo` pins the read and submission to one selection. If the selection
+changes before submission, read it again and recompute the edit before retrying.
 Exit the prompt. Use its new ID in place of `SECOND_ID`.
 
 ```bash

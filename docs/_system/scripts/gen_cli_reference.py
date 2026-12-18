@@ -21,6 +21,11 @@ COMMANDS = (
     "shepherd runtime",
     "shepherd runtime install",
     "shepherd init",
+    "shepherd workspace",
+    "shepherd workspace list",
+    "shepherd workspace info",
+    "shepherd workspace restore",
+    "shepherd workspace delete",
     "shepherd doctor",
     "shepherd doctor python",
     "shepherd doctor claude",
@@ -32,12 +37,15 @@ COMMANDS = (
     "shepherd run list",
     "shepherd run show",
     "shepherd run trace",
+    "shepherd run outputs",
     "shepherd run changeset",
     "shepherd run select",
     "shepherd run apply",
     "shepherd run release",
     "shepherd run discard",
     "shepherd run repair",
+    "vcs-core init",
+    "vcs-core status",
     "vcs-core push",
     "vcs-core recover-materialization",
     "shepherd package",
@@ -56,6 +64,10 @@ HEAD = f"""# CLI
 Start with the [quickstart](../start/index.md). Use `shepherd run list --json`
 to find a full run ID. You can inspect the latest changeset with `--latest`.
 Use the exact ID for a decision. Only one decision can consume an output.
+
+Use `shepherd workspace list` from any directory to find the workspace ID.
+Inspect `shepherd workspace info WORKSPACE_ID` before trying to restore a
+[lost checkout](../concepts/runs.md#restore-a-lost-checkout).
 
 [Selecting or applying](../concepts/runs.md) advances the managed workspace.
 To update your checkout, first preview the effect with `vcs-core push --dry-run`.

@@ -12,6 +12,10 @@ Start with the [quickstart](../start/index.md). Use `shepherd run list --json`
 to find a full run ID. You can inspect the latest changeset with `--latest`.
 Use the exact ID for a decision. Only one decision can consume an output.
 
+Use `shepherd workspace list` from any directory to find the workspace ID.
+Inspect `shepherd workspace info WORKSPACE_ID` before trying to restore a
+[lost checkout](../concepts/runs.md#restore-a-lost-checkout).
+
 [Selecting or applying](../concepts/runs.md) advances the managed workspace.
 To update your checkout, first preview the effect with `vcs-core push --dry-run`.
 
@@ -27,13 +31,14 @@ Options:
   --help     Show this message and exit.
 
 Commands:
-  demo     Emit checked-in quickstart demo scripts.
-  doctor   Check the portable workspace, declarations and proposals.
-  init     Initialize PATH as a Shepherd workspace.
-  package  Create and manage Shepherd extension packages.
-  run      Inspect runs and settle retained outputs; start is a fenced...
-  runtime  Manage the interpreter used by prepared tasks.
-  task     Manage and inspect task-library entries.
+  demo       Emit checked-in quickstart demo scripts.
+  doctor     Check the portable workspace, declarations and proposals.
+  init       Initialize PATH as a Shepherd workspace.
+  package    Create and manage Shepherd extension packages.
+  run        Inspect runs and settle retained outputs; start is a fenced...
+  runtime    Manage the interpreter used by prepared tasks.
+  task       Manage and inspect task-library entries.
+  workspace  Inspect, restore or permanently remove saved work on this host.
 ```
 
 ## `shepherd demo`
@@ -100,9 +105,9 @@ Usage: shepherd init [OPTIONS] [PATH]
 
   Initialize PATH as a Shepherd workspace.
 
-  This creates or reuses ``.vcscore`` in PATH, validates the workspace-control
-  substrate, and leaves ordinary Git history untouched. Use ``sp package init
-  NAME`` for package scaffolding.
+  This creates or reuses a private installation outside PATH, validates the
+  workspace-control substrate, and leaves ordinary Git history untouched. Use
+  ``sp package init NAME`` for package scaffolding.
 
 Options:
   --backend [auto|clonefile|fuse|kernel|copy]
@@ -113,7 +118,82 @@ Options:
                                   Shepherd custody.  [default: worktree]
   --init-git / --no-init-git      Initialize a Git repository when PATH is not
                                   already inside one.  [default: init-git]
+  --resume TEXT                   Resume exactly this incomplete workspace
+                                  setup ID.
+  --fresh-after OLD_ID            Start independent history in a verified
+                                  replacement checkout.
+  --retire-setup ID               Release the exact incomplete setup and
+                                  preserve its evidence.
   --help                          Show this message and exit.
+```
+
+## `shepherd workspace`
+
+```text
+Usage: shepherd workspace [OPTIONS] COMMAND [ARGS]...
+
+  Inspect, restore or permanently remove saved work on this host.
+
+Options:
+  --help  Show this message and exit.
+
+Commands:
+  delete   Permanently remove one local history.
+  info     Inspect one installation by exact ID from any directory.
+  list     List saved workspaces without opening a session.
+  restore  Restore a detached selection or retire a proven failed restore.
+```
+
+## `shepherd workspace list`
+
+```text
+Usage: shepherd workspace list [OPTIONS]
+
+  List saved workspaces without opening a session.
+
+Options:
+  --json
+  --help  Show this message and exit.
+```
+
+## `shepherd workspace info`
+
+```text
+Usage: shepherd workspace info [OPTIONS] ID
+
+  Inspect one installation by exact ID from any directory.
+
+Options:
+  --json
+  --help  Show this message and exit.
+```
+
+## `shepherd workspace restore`
+
+```text
+Usage: shepherd workspace restore [OPTIONS] ID [NEW_DIRECTORY]
+
+  Restore a detached selection or retire a proven failed restore.
+
+Options:
+  --retire-attempt ATTEMPT_ID
+  --retire-attachment ATTACHMENT_ID
+                                  Confirm loss of a replaced project prefix in
+                                  the original Git worktree.
+  --json
+  --help                          Show this message and exit.
+```
+
+## `shepherd workspace delete`
+
+```text
+Usage: shepherd workspace delete [OPTIONS] ID
+
+  Permanently remove one local history. The checkout and user Git data stay in
+  place.
+
+Options:
+  --help  Show this message and exit.
 ```
 
 ## `shepherd doctor`
@@ -300,6 +380,22 @@ Options:
   --help    Show this message and exit.
 ```
 
+## `shepherd run outputs`
+
+```text
+Usage: shepherd run outputs [OPTIONS] [RUN_REF]
+
+  List product run outputs after trace-descriptor and custody validation.
+
+Options:
+  --trace-store FILE
+  --binding TEXT      Only include outputs for this binding.
+  --state TEXT        Only include outputs with this retained-output state.
+  --latest            Only include outputs for the latest run.
+  --json              Emit the raw JSON payload.
+  --help              Show this message and exit.
+```
+
 ## `shepherd run changeset`
 
 ```text
@@ -393,12 +489,46 @@ Usage: shepherd run repair [OPTIONS]
   also reclaim them.
 
 Options:
-  --json         Emit the result as JSON.
-  --seal RUN_ID  Inspect an interrupted seal by full run ID.
-  --cancel       Archive that unsealed child and cancel the run.
-  --resume       Finish publishing a retained proposal without running the
-                 task again.
-  --help         Show this message and exit.
+  --json          Emit the result as JSON.
+  --workspace ID  Use the full workspace ID without a checkout.
+  --trace         Recover the existing trace database for --workspace ID and
+                  verify citations.
+  --seal RUN_ID   Inspect an interrupted seal by full run ID.
+  --cancel        Archive that unsealed child and cancel the run.
+  --resume        Finish publishing a retained proposal without running the
+                  task again.
+  --help          Show this message and exit.
+```
+
+## `vcs-core init`
+
+```text
+Usage: vcs-core init [OPTIONS] [PATH]
+
+  Initialize a vcs-core repository.
+
+Options:
+  --adopt [git-head|worktree]  Adopt an existing baseline into vcs-core's
+                               filesystem store.
+  --all                        Adopt all supported files from the selected
+                               baseline.
+  --resume TEXT                Resume this exact incomplete setup ID.
+  --fresh-after OLD_ID         Start independent history in a verified
+                               replacement checkout.
+  --retire-setup ID            Release a verified incomplete claim and
+                               preserve its evidence.
+  --help                       Show this message and exit.
+```
+
+## `vcs-core status`
+
+```text
+Usage: vcs-core status [OPTIONS]
+
+  Show pending changes and materialization state.
+
+Options:
+  --help  Show this message and exit.
 ```
 
 ## `vcs-core push`
@@ -408,13 +538,12 @@ Usage: vcs-core push [OPTIONS]
 
   Materialize accepted workspace state and pending substrate operations.
 
-  Workspace selection and physical materialization are separate. Stop the
-  active session before push. Physical drift refuses before destructive
-  writes; completion records the exact verified target, including after
-  recovery.
+  Stop the active session before push or preview. The preview distinguishes
+  matching files from physical writes. Every push rechecks the checkout.
 
 Options:
   --dry-run     Preview without executing
+  --json        Show a machine-readable preview with --dry-run.
   --up-to TEXT  Stop before phase (auto, compensable, none)
   --help        Show this message and exit.
 ```

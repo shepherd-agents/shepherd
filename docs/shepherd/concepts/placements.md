@@ -11,7 +11,7 @@
 | Execution | What to rely on |
 | --- | --- |
 | Local Python or your own editor | Runs with your privileges. You control external services, costs and what you share. |
-| `ws.propose` or `ws.propose_local` | Shepherd checks the path and contents and retains a candidate. This gives no isolation to the program that supplied the text. |
+| `ws.edit(path, text)` or `ws.edit(path, sp.FROM_CHECKOUT)` | Shepherd checks the path and contents and retains a candidate. This gives no isolation to the program that supplied the text. |
 | Managed Claude CLI | Requires a native jail. Network and credential restrictions are advisory. |
 | Managed Python | Seatbelt on macOS or Landlock on Linux enforces writable roots. An unavailable jail prevents the run. |
 
@@ -21,6 +21,12 @@ provider. Python files require native confinement for both
 registration and execution. The [repository access guide](../guides/grant-repo-access.md)
 uses `placement="jail"` explicitly. An advisory record provides no OS
 guarantee for writes.
+
+The private history for managed workspaces lives under `VCS_CORE_HOME`.
+On macOS, Seatbelt denies jailed tasks read access to that directory.
+On Linux, the Landlock policy restricts writes. Even though Shepherd leaves
+the history out of the working files and task environment, a task running
+as your user can still read files your account can access. Only run trusted code.
 
 ## Check what ran
 

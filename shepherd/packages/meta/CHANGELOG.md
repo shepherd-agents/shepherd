@@ -19,10 +19,20 @@ in a temporary project.
   `shepherd doctor` and `python demo.py` in a fresh directory. The offline
   demo needs Git and CPython 3.11–3.14 on Apple Silicon or glibc Linux
   (x86-64 or ARM64). No model account or worker is required.
-- Read selected text with `ws.read_text`. Propose text from your own editor
-  or model with `ws.propose`. Use `ws.propose_local` to review a disjoint
-  change made in your checkout. Each proposal covers one regular,
-  non-executable file of up to 1 MiB of UTF-8.
+- Read selected text with `ws.read_text(path)`. Use `ws.edit(path, text)`
+  for text from your editor or model, or `ws.edit(path, sp.FROM_CHECKOUT)`
+  for a local edit. Review the returned run with `run.read_text(path)`,
+  then call `run.select()`, `run.apply()` or `run.discard()` once.
+  Each proposal covers one regular non-executable file up to 1 MiB of UTF-8.
+- Save local history outside a Git checkout. Find the full workspace ID with
+  `shepherd workspace list` and inspect pending proposals with
+  `shepherd workspace info ID`. If the checkout disappears, use
+  `shepherd workspace restore ID NEW_DIRECTORY` on the same host to restore
+  the selection into a new Git worktree with an empty index. The original
+  Git history and unsaved edits are outside the saved workspace.
+- Use `shepherd workspace delete ID` to remove one local history after
+  reviewing what will be lost and confirming the full ID. Your checkout
+  and Git history stay in place.
 - Declare instructions with `@sp.agent` in a trusted Python file or
   `sp.AgentSpec` in a notebook. Registration needs no provider. Run a
   single-repository agent with the signed-in Claude CLI on Apple Silicon
@@ -33,14 +43,22 @@ in a temporary project.
   and decide once for the complete output.
 - Install the verified worker interpreter with `shepherd runtime install`.
   Run `shepherd doctor python` to check assembly and confined imports.
-- Preview local checkout updates with `vcs-core push --dry-run` and write
-  them with `vcs-core push`. Both commands ship with `shepherd-ai`.
+- Preview local checkout updates with `vcs-core push --dry-run`. Add
+  `--json` for a file-by-file report of matching paths and remaining writes.
+  Use `vcs-core push` to update the files. Staged and intent-to-add entries
+  in the managed project block physical updates until you resolve them.
 - Inspect an interrupted run with `shepherd run repair --seal RUN_ID`.
   Use `--resume` to restore a retained proposal and its trace for review
   without running the task again. Use `--cancel` to abandon an identified
   unsealed child or staged text. You can repeat an interrupted repair.
 
 ### Changed
+
+- Start in a fresh project with `shepherd init`. Preserve any earlier stores
+  and project files. The new installer rejects older pre-1.0 stores and
+  path-based workspace references.
+- Replacement and recovery preserve modes `0600`, `0644`, `0700` and `0755`.
+  Other file modes are unsupported.
 
 - Start with a fresh workspace. Preserve older stores separately. This
   early alpha provides no migration for previous workspace formats.

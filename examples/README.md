@@ -10,19 +10,18 @@ workspaces and their stores intact.
 privileges, without a provider, workspace setup or runtime download. From the
 repository root, run `python examples/quickstart/offline_task.py`.
 
-## Prepared workspace
+## Managed workspace
 
-Follow the [quickstart](../docs/shepherd/start/index.md) on a supported
-CPython 3.12 host. `shepherd runtime install` prepares the interpreter.
-In a fresh project run `shepherd init` and `shepherd doctor`.
+Follow the [quickstart](../docs/shepherd/start/index.md) with Git and CPython
+3.11 through 3.14. Save the first script in a fresh project before running
+`shepherd init` and `shepherd doctor`.
 
-- [world_channel.py](quickstart/world_channel.py) registers explicit source.
-  Its static provider writes a retained note using advisory placement. The
-  script releases the output, leaving checkout files alone.
+- [world_channel.py](quickstart/world_channel.py) uses `ws.edit` and leaves a
+  note pending. Save both printed IDs to review the same run on restart.
 - [continue_after_apply.py](workspace-handles/continue_after_apply.py) creates
   its own temporary project. It selects one proposal, applies disjoint edits
-  from another, and runs a jailed task against the combined result before
-  updating the checkout.
+  from another, then continues in a fresh process before writing the checkout.
+  Use `--prepared` after installing the optional worker to exercise jailed tasks.
 - [Workspace handles](workspace-handles/README.md) covers choosing among
   proposals, retrying and inspecting a retained output.
 
@@ -30,7 +29,7 @@ In a fresh project run `shepherd init` and `shepherd doctor`.
 
 [agent_task.py](quickstart/agent_task.py) and
 [claude_readme.py](quickstart/claude_readme.py) can make paid requests.
-Review the code and [Claude setup](../README.md#optional-claude-example)
+Review the code and [Claude setup](../README.md#delegate-to-claude)
 first. `shepherd doctor claude` checks readiness locally. Adding `--probe`
 makes a live request.
 

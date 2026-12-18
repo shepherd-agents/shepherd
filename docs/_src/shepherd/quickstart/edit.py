@@ -10,8 +10,8 @@ def edit(text: str) -> str:
 
 with sp.open(".") as ws:
     repo = ws.git_repo()
-    original = ws.read_text(repo=repo, path="NOTE.txt")
-    run = ws.propose(repo=repo, path="NOTE.txt", text=edit(original))
+    original = ws.read_text("NOTE.txt", repo=repo)
+    run = ws.edit("NOTE.txt", edit(original), repo=repo)
     print(run.run_ref)
-    print(run.output().read_text("NOTE.txt"), end="")
+    print(run.read_text("NOTE.txt"), end="")
 # --8<-- [end:edit]
