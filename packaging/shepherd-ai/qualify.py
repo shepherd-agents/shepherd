@@ -96,6 +96,10 @@ def _archives(pair: Path) -> tuple[Path, Path]:
 def _restore_result(text: str, *, backend: str) -> dict:
     receipt = json.loads(text)
     _require(bool(re.fullmatch("ws-[a-f0-9]{32}", receipt["identity"]["id"])), "Missing workspace identity")
+    _require(
+        bool(re.fullmatch("ws-[a-f0-9]{32}", receipt.get("fresh", ""))) and receipt["fresh"] != receipt["identity"]["id"],
+        "Missing separate workspace after path reuse",
+    )
     names = ("first", "captured", "chosen", "caller", "local", "successor")
     runs = {receipt[name] for name in names}
     _require(len(runs) == len(names) and all(run.startswith("run-") for run in runs), "Missing independent edit runs")
@@ -135,11 +139,16 @@ def _target_evidence(case: str, text: str) -> list[dict]:
             and len(rows) == 7,
             "Incomplete ownership evidence",
         )
+        _require(
+            any(r["case"] == "daemon" and r["pid_reuse"] == "detected" and r["locales"] == 2 for r in rows),
+            "Missing daemon identity evidence",
+        )
     elif case == "volume-unavailable":
         (volume,) = rows
         _require(
             volume["cross_device"] == "restored"
             and volume["unmounted"] == "unknown"
+            and volume["pending_retirement"] == "refused"
             and bool(volume["restore_refusal"] and volume["disposal_refusal"]),
             "Missing volume refusal",
         )
@@ -180,11 +189,17 @@ def _target_evidence(case: str, text: str) -> list[dict]:
             any(
                 row.get("case") == "checkout-inspection"
                 and row["partial_commit"] == "clean"
+                and row["inactive_mtime"] == "unchanged"
                 and row["index"] == "unchanged"
                 and all(row[key] == "refused" for key in ("import", "intent", "mode_drift"))
                 for row in rows
             ),
             "Missing checkout refusal evidence",
+        )
+        _require(
+            [r["fault"] for r in rows if r.get("case") == "marker" and r["retirement"] == "refused"]
+            == ["missing", "copied"],
+            "Missing marker refusal evidence",
         )
         reasons = [row["reason"] for row in rows if row.get("case") == "retired"]
         _require(reasons == ["unused"] * 5 + ["lost"], "Incomplete retirement coverage")

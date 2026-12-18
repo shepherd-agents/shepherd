@@ -88,12 +88,20 @@ def _command(*args: str | Path, cwd: Path, refuse: bool = False, stop: str = "",
     return result.stdout
 
 
-def _snapshot(project: Path) -> dict:
+def _active_index(project: Path) -> Path | None:
+    # The probe itself can refresh the active file. Call only before taking a baseline.
+    if not any((project / ".git").glob("sharedindex.*")):
+        return None
+    active = _command("git", "rev-parse", "--shared-index-path", cwd=project).strip()
+    return project / active if active else None
+
+
+def _snapshot(project: Path, active: Path | None = None) -> dict:
     return {
         str(p.relative_to(project)): (
             p.stat().st_ino,
             # Git refreshes only this timestamp when opening a split index.
-            None if p.parent == project / ".git" and p.name.startswith("sharedindex.") else p.stat().st_mtime_ns,
+            None if p == active else p.stat().st_mtime_ns,
             p.stat().st_mode,
             hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None,
         )
@@ -154,7 +162,23 @@ def _retirements(parent: Path, identifier: str, other: Path) -> None:
             assert _snapshot(unaccounted) == before
             unaccounted.rename(staging)
         if phase != "intent":
-            assert (staging / ".git/vcs-core/pending-restore").read_text() == attempt
+            marker = staging / ".git/vcs-core/pending-restore"
+            assert marker.read_text() == attempt
+            if phase == "staged" and not managed:
+                original = parent / "original-marker"
+                marker.rename(original)
+                for fault in ("missing", "copied"):
+                    if fault == "copied":
+                        shutil.copy2(original, marker)
+                        assert marker.stat().st_ino != original.stat().st_ino
+                    before = _snapshot(staging)
+                    assert "retire" not in status()
+                    assert "--retire-attempt" not in _command(*inspect, cwd=parent)
+                    _command(*restore, "--retire-attempt", attempt, cwd=parent, refuse=True)
+                    assert _snapshot(staging) == before
+                    assert status()["attempt_id"] == attempt
+                    print(json.dumps({"case": "marker", "fault": fault, "retirement": "refused"}), flush=True)
+                original.replace(marker)
         dest.mkdir()
         (dest / "owner").write_text("unrelated")
         if managed:
@@ -205,7 +229,8 @@ def _doctor(project: Path, *, pending: bool = False) -> None:
 
 
 def _preview(project: Path, expected: dict[str, str]) -> dict:
-    before = _snapshot(project)
+    active = _active_index(project)
+    before = _snapshot(project, active)
     count = sum(action != "matching" for action in expected.values())
     report = json.loads(_command(CORE, "push", "--dry-run", "--json", cwd=project))
     assert not report["blocked"], report
@@ -216,12 +241,13 @@ def _preview(project: Path, expected: dict[str, str]) -> dict:
         assert f"Physical writes: {count}" in text, text
         for name, action in expected.items():
             assert f"{name!r}: {action}" in text, text
-    assert _snapshot(project) == before
+    assert _snapshot(project, active) == before
     return report
 
 
 def _blocked(project: Path, *terms: str) -> None:
-    before = _snapshot(project)
+    active = _active_index(project)
+    before = _snapshot(project, active)
     report = json.loads(_command(CORE, "push", "--dry-run", "--json", cwd=project, refuse=True))
     assert report["blocked"], report
     for text in (
@@ -231,7 +257,7 @@ def _blocked(project: Path, *terms: str) -> None:
         _command(CORE, "push", cwd=project, refuse=True),
     ):
         assert all(term in text for term in terms), text
-    assert _snapshot(project) == before
+    assert _snapshot(project, active) == before
 
 
 def _receipts(store: Store, references: list[str]) -> list:
@@ -323,6 +349,12 @@ def _inspection(project: Path) -> None:
     def git(*args: str) -> None:
         _command("git", *args, cwd=project)
 
+    # Leave a real inactive shared file alongside the later partial index.
+    git("update-index", "--split-index")
+    inactive = _active_index(project)
+    assert inactive
+    assert inactive.is_file()
+    git("update-index", "--no-split-index")
     git("add", "a")
     git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "partial")
     os.utime(project / "a", (100, 100))
@@ -330,7 +362,10 @@ def _inspection(project: Path) -> None:
     assert report["git"]["tracked"] == ["a"], report
     assert "pkg/model.py" in report["git"]["untracked"], report
     git("update-index", "--split-index")
-    assert list((project / ".git").glob("sharedindex.*"))
+    active = _active_index(project)
+    assert active
+    assert active != inactive
+    assert inactive.is_file()
     _preview(project, {})
     _command(sys.executable, "-I", "-c", "import sys; sys.path.insert(0, '.'); import pkg.model", cwd=project)
     (cache,) = (project / "pkg/__pycache__").glob("model.*.pyc")
@@ -352,12 +387,14 @@ def _inspection(project: Path) -> None:
     _blocked(project, "draft", "intent-to-add")
     git("rm", "-f", "--cached", "--", "draft")
     _preview(project, {})
+    git("update-index", "--no-split-index")
     print(
         json.dumps(
             {
                 "case": "checkout-inspection",
                 "import": "refused",
                 "partial_commit": "clean",
+                "inactive_mtime": "unchanged",
                 "intent": "refused",
                 "mode_drift": "refused",
                 "index": "unchanged",

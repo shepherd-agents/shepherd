@@ -21,11 +21,20 @@ def _receipt(backend: str) -> dict:
     origins = ("first", "captured", "chosen", "caller", "local", "successor")
     return {
         "identity": {"id": "ws-" + "1" * 32},
+        "fresh": "ws-" + "3" * 32,
         "carrier": "CopyCarrierBackend" if backend == "copy" else "ClonefileCarrierBackend",
         "attachment_id": "att-" + "2" * 32,
         "attempt_id": "restore-" + "2" * 32,
         **{name: f"run-{index:012x}" for index, name in enumerate(origins)},
     }
+
+
+def test_reused_path_needs_an_independent_workspace() -> None:
+    """A new initialization at the former path cannot adopt the previous identity."""
+    receipt = _receipt("copy")
+    receipt["fresh"] = receipt["identity"]["id"]
+    with pytest.raises(RuntimeError, match="separate workspace"):
+        RUN["_restore_result"](json.dumps(receipt), backend="copy")
 
 
 def test_native_filesystem_proof() -> None:

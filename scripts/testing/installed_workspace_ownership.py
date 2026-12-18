@@ -151,13 +151,24 @@ def _child(action: str, *args: str) -> None:
                 ws.edit(args[0], sp.FROM_CHECKOUT)
         return
     if action == "inspect-daemon":
+        from dataclasses import replace
+
         from vcs_core._cli_ipc import live_session_info, send_session_request
+        from vcs_core._ipc import session_owner_gone
         from vcs_core._posix_primitives import process_identity
 
         info = live_session_info()
         assert info is not None
         assert info.daemon_instance_id
+        assert info.process_start
         assert process_identity(info.pid).started == info.process_start
+        assert not session_owner_gone(info)
+        # Keep the daemon alive and compare a previous incarnation without editing its record.
+        start = info.process_start
+        previous = start[:-1] + str((int(start[-1]) + 1) % 10)
+        assert session_owner_gone(replace(info, process_start=previous))
+        assert not session_owner_gone(replace(info, process_start=None))
+        assert not session_owner_gone(replace(info, process_start="unknown"))
         reply = send_session_request(info, "get_state")
         assert reply["ok"]
         assert reply["result"]["daemon_instance_id"] == info.daemon_instance_id
@@ -385,8 +396,10 @@ def _daemon(root: Path, first: dict, second: dict) -> None:
             assert metadata["pid"] == daemon.pid
             assert Path(metadata["socket_path"]).parent.name == identifier
             assert lock.read_text().splitlines()[3] == metadata["process_start"]
-            for zone in ("UTC", "Australia/Melbourne"):
-                client = {**second, "VCS_CORE_HOME": first["VCS_CORE_HOME"], "TZ": zone}
+            utf8 = "en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8"
+            for zone, locale in (("UTC", "C"), ("Australia/Melbourne", utf8)):
+                client = {**second, "VCS_CORE_HOME": first["VCS_CORE_HOME"], "TZ": zone, "LC_ALL": locale}
+                _run(project, client, sys.executable, "-I", "-c", "import locale; locale.setlocale(locale.LC_ALL, '')")
                 _run(project, client, *CHILD, "inspect-daemon")
                 _run(project, client, CORE, "session", "status")
                 _run(project, client, CORE, "session", "start", "--foreground", refuse="already running")
@@ -621,6 +634,7 @@ def main() -> None:
             evidence: dict = {}
             if name == "daemon":
                 _daemon(root, first, second)
+                evidence = {"pid_reuse": "detected", "locales": 2}
             elif name == "setup":
                 _setup_and_restore(root, first, second)
             elif name == "cache":

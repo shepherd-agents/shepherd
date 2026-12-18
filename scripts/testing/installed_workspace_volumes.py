@@ -110,12 +110,50 @@ with sp.open(".", backend="copy" if sys.argv[1] == "copy" else None) as ws:
     assert (restored / "note").stat().st_mode & 0o777 == 0o600
     assert "Would materialize 0 operations" in cli(restored, BIN / "vcs-core", "push", "--dry-run")
     assert restored.stat().st_dev == checkout_disk["device"]
+    # The original checkout is on the data device. Only the destination will
+    # disappear. A demonstrable unused attempt must become ineligible.
+    source = root / "secondary"
+    source.mkdir()
+    (source / "document").write_text("independent")
+    cli(source, SHELL, "init", "--backend", backend)
+    entries = json.loads(cli(root, SHELL, "workspace", "list", "--json"))
+    (pending_id,) = (r["workspace_id"] for r in entries if r["workspace_id"] != identifier)
+    inspect = (SHELL, "workspace", "info", pending_id)
+    restore = (SHELL, "workspace", "restore", pending_id)
+    shutil.rmtree(source)
+    pending_path = restore_parent / "pending"
+    interrupt = """
+import os, sys
+from shepherd.cli import main
+from vcs_core import _restore_protocol
+_restore_protocol._prepare = lambda *args, **kwargs: os._exit(78)
+main(["workspace", "restore", *sys.argv[1:]])
+"""
+    stopped = subprocess.run(
+        [sys.executable, "-I", "-c", interrupt, pending_id, pending_path], cwd=root, env=env, check=False, timeout=90
+    )
+    assert stopped.returncode == 78
+    offer = json.loads(cli(root, *inspect, "--json"))
+    assert offer["restore"]["eligible_reason"] == "unused"
+    assert offer["retire"]
+    pending_record = Path(offer["store_path"]).parent / "installation.json"
+    pending_before = pending_record.read_bytes()
     record = Path(prior["store_path"]).parent / "installation.json"
     before = record.read_bytes()
     subprocess.run(["hdiutil", "detach", "-quiet", str(mount)], check=True, timeout=60)
     assert not mount.is_mount()
     env["TMPDIR"] = str(root / "tmp")
     Path(env["TMPDIR"]).mkdir(mode=0o700)
+    unavailable = json.loads(cli(root, *inspect, "--json"))
+    assert "retire" not in unavailable
+    assert "eligible_reason" not in unavailable["restore"]
+    assert unavailable["attempt_id"] == offer["attempt_id"]
+    assert "--retire-attempt" not in cli(root, *inspect)
+    for args in [(pending_path,), ("--retire-attempt", offer["attempt_id"])]:
+        denied = cli(root, *restore, *args, "--json", refuse=True)
+        assert "Traceback" not in denied, denied
+        assert pending_record.read_bytes() == pending_before
+        assert not pending_path.exists()
     absent = info()
     assert absent["state"] == "unknown", absent
     assert absent["checkpoint"] == prior["checkpoint"]
@@ -134,6 +172,7 @@ with sp.open(".", backend="copy" if sys.argv[1] == "copy" else None) as ws:
         "backend": carrier,
         "cross_device": "restored",
         "unmounted": absent["state"],
+        "pending_retirement": "refused",
         "restore_refusal": refusal.strip(),
         "disposal_refusal": disposal.strip(),
     }

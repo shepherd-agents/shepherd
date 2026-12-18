@@ -117,9 +117,12 @@ If a branch switch removes or replaces the project subdirectory, preserve any ne
 and inspect the previous workspace ID. Only when you have verified loss of
 the original project prefix inside the same Git worktree, use the reported
 attachment ID with `shepherd workspace restore WORKSPACE_ID NEW_DIRECTORY --retire-attachment ATTACHMENT_ID`.
-This confirms loss of the old attachment. For a verified replacement that
-needs independent history, `shepherd init --fresh-after OLD_ID` starts a
-different workspace. It cannot recover the previous ID's decisions.
+This confirms loss of the old attachment. To start independent history after
+replacing an entire main checkout, initialize a different Git repository at
+its former root and use `shepherd init --fresh-after OLD_ID`. This requires
+a verified replacement with its own `.git` directory. For a linked worktree
+or a project subdirectory, start in a new, unused directory. A fresh workspace
+cannot recover the previous ID's decisions.
 
 When a restore itself stops, inspect the exact attempt with
 `shepherd workspace info WORKSPACE_ID`. Resume the same destination if possible. Only an

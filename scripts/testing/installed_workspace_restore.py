@@ -247,7 +247,20 @@ def _case(root: Path, backend: str) -> dict:
     facts = client(restored, "continue", facts)
     _command(restored, core, "push")
     assert (restored / "later.txt").read_bytes() == b"continued"
-    return {**facts, "attachment_id": receipt["attachment_id"], "attempt_id": receipt["attempt_id"]}
+    # Fresh setup at the old spelling must never rebind the restored history.
+    previous = management("info", identifier)
+    project.mkdir()
+    initialized = _command(project, shell, "init", "--backend", backend)
+    by_id = {row["workspace_id"]: row["state"] for row in management("list")}
+    assert by_id.pop(identifier) == "attached"
+    (fresh,) = by_id
+    assert fresh in initialized
+    assert by_id[fresh] == "attached"
+    successor = management("info", identifier)
+    for field in ("checkpoint", "runs", "pending_runs", "attachment_id", "store_path"):
+        assert previous[field] == successor[field]
+    assert management("info", fresh)["store_path"] != attached["store_path"]
+    return {**facts, "attachment_id": receipt["attachment_id"], "attempt_id": receipt["attempt_id"], "fresh": fresh}
 
 
 def main() -> None:
