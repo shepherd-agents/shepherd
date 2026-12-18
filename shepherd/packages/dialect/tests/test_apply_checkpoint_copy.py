@@ -34,6 +34,24 @@ def test_closed_workspace_copies_publish_complete_independent_trees(
     assert not list(tmp_path.glob(".*.staging-*"))
 
 
+def test_copy_rebinds_only_its_own_known_absolute_alternate(tmp_path: Path) -> None:
+    template, clone = tmp_path / "source", tmp_path / "clone"
+    relative = Path(".vcscore/world-vectors/substrates/workspace.git/objects/info/alternates")
+    original = template / relative
+    original.parent.mkdir(parents=True)
+    scalar = Path(".vcscore/objects")
+    (template / scalar).mkdir()
+    original.write_text(str(tmp_path / "foreign") + "\n")
+    with pytest.raises(ValueError, match="Unexpected alternate"):
+        copy_closed_workspace(template, clone, prefer_clonefile=False)
+    assert not clone.exists()
+    original.write_text(str((template / scalar).resolve()) + "\n")
+    copy_closed_workspace(template, clone, prefer_clonefile=False)
+    assert original.read_text().strip() == str((template / scalar).resolve())
+    shutil.rmtree(template)
+    assert (clone / relative).read_text().strip() == str((clone / scalar).resolve())
+
+
 def test_interrupted_copy_removes_partial_stage_and_never_publishes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

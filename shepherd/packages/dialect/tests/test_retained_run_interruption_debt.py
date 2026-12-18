@@ -571,7 +571,7 @@ def test_materialization_unwind_preserves_interrupt_and_reports_completed_snapsh
 @pytest.mark.prepared_native
 @pytest.mark.workspace_native_jail
 def test_real_prepared_child_host_only_sigterm_is_reaped_and_reopened(tmp_path):
-    fixture = Path(__file__).resolve().parents[4] / "docs/readiness/evidence/prepared_interruption_witness.py"
+    fixture = Path(__file__).resolve().parents[4] / "scripts/testing/prepared_interruption_witness.py"
     result = subprocess.run(
         [sys.executable, "-I", str(fixture), "--run", str(tmp_path / "native-workspace"), "--backend", "copy"],
         capture_output=True,

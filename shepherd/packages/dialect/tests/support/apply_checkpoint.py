@@ -8,10 +8,7 @@ import sys
 import time
 import uuid
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from pathlib import Path
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -52,6 +49,17 @@ def copy_closed_workspace(
         else:
             shutil.copytree(source, stage)
             route = "plain"
+        # These test-only standalone stores point to their own scalar
+        # object directory by absolute name. A copy must have no dependency
+        # on the template, even while the template remains available.
+        scalar = Path(".vcscore/objects")
+        substrate_root = stage / ".vcscore/world-vectors/substrates"
+        for alternate in substrate_root.glob("*.git/objects/info/alternates"):
+            if not (stage / scalar).is_dir() or alternate.read_text().splitlines() != [
+                str((source / scalar).resolve())
+            ]:
+                raise ValueError("Unexpected alternate in prepared test template")
+            alternate.write_text(str((destination / scalar).resolve()) + "\n")
         stage.rename(destination)
         published = True
         return CopyObservation(route=route, seconds=time.perf_counter() - started)
