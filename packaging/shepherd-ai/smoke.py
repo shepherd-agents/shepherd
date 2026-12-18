@@ -71,8 +71,29 @@ def main() -> None:
         env = os.environ.copy()
         env["GIT_CEILING_DIRECTORIES"] = str(folder)
         env["VCS_CORE_CACHE_HOME"] = str(folder / "cache")
+        env["VCS_CORE_HOME"] = str(folder / "data")
         project = folder / "project"
         project.mkdir()
+        if args.prepared and sys.platform == "darwin":
+            user = folder / "standalone-user"
+            user.mkdir(mode=0o700)
+            standalone = dict(env, HOME=str(user))
+            standalone.pop("VCS_CORE_HOME")
+            result = subprocess.run(
+                [Path(sys.executable).parent / "shepherd", "doctor", "--json"],
+                cwd=project,
+                env=standalone,
+                capture_output=True,
+                text=True,
+                timeout=90,
+                check=False,
+            )
+            assert result.returncode == 1, result.stderr  # The project still needs setup.
+            checks = json.loads(result.stdout)["checks"]
+            guard = next(item for item in checks if item["name"] == "private-storage-read-guard")
+            assert guard["status"] == "passed", guard
+            assert guard["required"] is False
+            assert not (user / ".vcs-core").exists()
 
         def run(name: str, *argv: str) -> str:
             command = [Path(sys.executable).parent / name, *argv]
@@ -134,6 +155,12 @@ with sp.open(".") as ws:
         assert report["workflow"] == "portable-quickstart"
         result = json.loads(run("python", "demo.py"))
         assert result["output_state"] == "unconsumed"
+        assert Path(result["workspace_path"]).samefile(project)
+        info = json.loads(run("shepherd", "workspace", "info", result["workspace_id"], "--json"))
+        store = Path(info["store_path"])
+        assert store.is_relative_to(folder / "data")
+        assert result["run_ref"] in info["pending_runs"]
+        assert not (project / ".vcscore").exists()
         run("python", "-I", "review.py")
         assert result["run_ref"] in run("shepherd", "run", "list", "--json")
         note = "SHEPHERD_QUICKSTART.txt"
@@ -158,10 +185,10 @@ with sp.open(".") as ws:
             """import shepherd as sp
 with sp.open(".") as ws:
     for path in ("demo.py", "tasks.py", "local.txt"):
-        run = ws.propose_local(repo=ws.git_repo(), path=path)
-        assert run.output().changed_paths == (path,)
-        run.output().select()
-    assert ws.read_text(repo=ws.git_repo(), path="local.txt") == "new local file\\r\\n"
+        run = ws.edit(path, sp.FROM_CHECKOUT)
+        assert run.changed_paths == (path,)
+        run.select()
+    assert ws.read_text("local.txt") == "new local file\\r\\n"
     assert ws.tasks.get("_shepherd_propose").version == "v1"
 """,
         )
@@ -184,7 +211,7 @@ with sp.open(".") as ws:
         run("vcs-core", "push")
         assert "Materialized 0 operations." in run("vcs-core", "push")
         assert not (folder / "absent").exists()
-        assert not (project / ".vcscore/prepared-runtime").exists()
+        assert not (store / "prepared-runtime").exists()
         if args.prepared:
             if "SHEPHERD_INTERPRETER_LAYERS" in os.environ:
                 env["SHEPHERD_INTERPRETER_LAYERS"] = os.environ["SHEPHERD_INTERPRETER_LAYERS"]
@@ -200,8 +227,8 @@ with sp.open(".") as ws:
     task = ws.tasks.register_file("tasks.py", entrypoint="check")
     run = task.run(repo=ws.git_repo())
     assert run.record.enforcement == "jail"
-    assert run.output().read_text("seen.txt") == ws.read_text(repo=ws.git_repo(), path="SHEPHERD_QUICKSTART.txt")
-    run.output().discard()
+    assert run.read_text("seen.txt") == ws.read_text("SHEPHERD_QUICKSTART.txt")
+    run.discard()
 """,
             )
     print(json.dumps({"version": dist.version, "prepared": args.prepared, "extras": args.extras, "status": "passed"}))

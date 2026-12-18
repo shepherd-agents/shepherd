@@ -49,6 +49,7 @@ jobs:
       - run: uv sync --frozen --all-packages --all-groups --all-extras
       - run: make test-portable
       - run: uv run pytest -q -ra integration-tests/test_bundled_distribution.py
+      - run: uv run pytest -q packaging/shepherd-ai/test_qualification.py
       - run: make typecheck-vcs-core
       - run: make release-evidence-beat0
 
@@ -123,12 +124,14 @@ jobs:
         with:
           version: '0.11.7'
           enable-cache: false
+      - name: Verify native architecture and exclusive directory moves on runner filesystems
+        run: uv run --no-project --python 3.12 python -I packaging/shepherd-ai/qualify.py filesystems
       - name: Build and verify both archives
         run: |
           test ! -e dist
           uv run --no-project --python 3.12 python -I packaging/shepherd-ai/build.py
           uv run --no-project --python 3.12 python -I packaging/shepherd-ai/handoff.py inspect
-      - name: Run clean consumers outside the checkout
+      - name: Run clean consumers and restore both archive installations
         env:
           TEST_PYTHON: ${{ matrix.python }}
         run: bash packaging/shepherd-ai/qualify.sh dist "$TEST_PYTHON"

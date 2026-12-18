@@ -43,6 +43,7 @@ jobs:
       - name: Qualify the exact pair on unprivileged Linux x86-64 before handoff
         run: |
           test "$RUNNER_ARCH" = X64
+          python3 -I packaging/shepherd-ai/qualify.py filesystems
           sha256sum dist/shepherd_ai-* > "$RUNNER_TEMP/expected.sha256"
           bash packaging/shepherd-ai/qualify.sh dist 3.11 3.12 3.13 3.14
           sha256sum -c "$RUNNER_TEMP/expected.sha256"
