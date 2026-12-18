@@ -76,8 +76,13 @@ def check_workspace_schema(workspace: Path) -> None:
     from shepherd_dialect.workspace_control.prepared_retention import validate_retained_ledger
     from shepherd_dialect.workspace_control.prepared_task_records import LEDGER_SCHEMA
 
+    repository = workspace_repository(workspace)
     try:
-        selected = read_installed_ground_binding(str(workspace_repository(workspace)), TASK_LEDGER_BINDING)
+        repository.lstat()
+    except FileNotFoundError as exc:
+        raise WorkspaceInitError(f"{workspace} is not a Shepherd workspace. Run `shepherd init` first.") from exc
+    try:
+        selected = read_installed_ground_binding(str(repository), TASK_LEDGER_BINDING)
     except (RuntimeError, ValueError, OSError) as exc:
         raise WorkspaceInitError(str(exc)) from exc
     if selected is not None and selected.get("schema") != LEDGER_SCHEMA:

@@ -205,8 +205,10 @@ def test_four_histories_survive_worktree_slot_reuse(tmp_path: Path, removal: str
     for prefix in prefixes:
         project = linked / prefix
         assert (project / "note").read_text() == f"main/{prefix}"
-        with pytest.raises(InvalidRepositoryStateError, match=identities[project]):
+        with pytest.raises(InvalidRepositoryStateError, match=identities[project]) as missing:
             repository_path(project)
+        assert "--fresh-after" not in str(missing.value)
+        assert "new unused directory" in str(missing.value)
         with pytest.raises(InvalidRepositoryStateError, match=identities[project]):
             _adopt(project)
         assert repository_path(main / prefix) == stores[main / prefix]

@@ -361,10 +361,20 @@ def resolve_installation(project: Path, *, enclosing: bool = False) -> ResolvedI
             if previous := _claim_for(candidate.project):
                 if previous.record.setup_phase != "complete":
                     raise _incomplete(previous.record)
+                prior = previous.record.active_attachment
+                remedy = "Use a new unused directory."
+                if (
+                    prior is not None
+                    and prior.worktree == candidate.worktree == candidate.project
+                    and prior.git_dir == candidate.git_dir == candidate.project / ".git"
+                    and not previous.record.pending_restore
+                ):
+                    remedy = (
+                        f"Only for a verified replacement checkout, repeat init with --fresh-after {previous.workspace_id}. "
+                        "Otherwise use a new unused directory."
+                    )
                 raise InstallationError(
-                    f"workspace {previous.workspace_id} has lost its locator, inspect before reuse. "
-                    f"Only for a verified replacement checkout, repeat init with --fresh-after {previous.workspace_id}. "
-                    "Otherwise use a new unused directory."
+                    f"workspace {previous.workspace_id} has lost its locator, inspect before reuse. {remedy}"
                 )
             continue
         try:

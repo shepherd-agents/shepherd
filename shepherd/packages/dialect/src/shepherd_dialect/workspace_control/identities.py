@@ -7,7 +7,6 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TypeAlias
 
-from commons_vcs.workspace import validate_workspace_id
 from shepherd_runtime.identities import RunRef
 
 WORKSPACE_REF_SCHEMA = "shepherd.workspace_control.workspace_ref.v2"
@@ -47,7 +46,7 @@ class WorkspaceRef:
     id: str
 
     def __post_init__(self) -> None:
-        validate_workspace_id(self.id)
+        _validate_workspace_id(self.id)
 
     def __str__(self) -> str:
         return self.id
@@ -158,12 +157,20 @@ def coerce_optional_run_selector(
     return coerce_run_selector(value, field_name=field_name)
 
 
+def _validate_workspace_id(value: str) -> str:
+    # Pure task-model consumers install only the dialect and runtime wheels.
+    # They use TaskRef without opening a managed workspace.
+    from commons_vcs.workspace import validate_workspace_id
+
+    return validate_workspace_id(value)
+
+
 def coerce_workspace_ref(value: WorkspaceRefInput, *, field_name: str = "workspace_ref") -> str:
     """Return the string identity for a workspace ref boundary value."""
     if isinstance(value, WorkspaceRef):
         return value.id
     if isinstance(value, str):
-        return validate_workspace_id(value)
+        return _validate_workspace_id(value)
     raise TypeError(f"{field_name} must be a WorkspaceRef or full workspace ID")
 
 
