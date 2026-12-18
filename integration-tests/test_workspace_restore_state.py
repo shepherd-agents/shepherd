@@ -230,33 +230,6 @@ TestRestoreHistory = RestoreMachine.TestCase
 TestRestoreHistory.settings = settings(max_examples=2, stateful_step_count=4, deadline=None, derandomize=True)
 
 
-_STOP = """
-import os, sys
-from shepherd.cli import main
-from vcs_core import _restore_protocol as protocol
-from vcs_core.store import Store
-point, *arguments = sys.argv[1:]
-owner, field = {
-    "intent": (protocol, "_prepare"),
-    "staged": (protocol, "rename_exclusive"),
-    "moved": (protocol, "rename_exclusive"),
-    "reserved": (protocol, "_publish"),
-    "files": (protocol, "render_restore"),
-    "checkpoint": (Store, "_advance_materialized_to"),
-    "locator": (protocol, "publish_locator"),
-    "terminal": (protocol, "_finish"),
-    "cleanup": (protocol, "clear_materialization_run"),
-}[point]
-original = getattr(owner, field)
-def die(*args, **kwargs):
-    if point in {"moved", "locator"}:
-        original(*args, **kwargs)
-    os._exit(78)
-setattr(owner, field, die)
-main(arguments)
-"""
-
-
 class PendingRestore:
     """One real installation with two undecided proposals and no selected file delta."""
 
@@ -302,7 +275,11 @@ class PendingRestore:
 
     def restore(self, *args: str | Path, stop: str = "", refuse: bool = False) -> dict:
         command = ["workspace", "restore", self.identifier, *args, "--json"]
-        prefix = [sys.executable, "-I", "-c", _STOP, stop] if stop else [Path(sys.executable).with_name("shepherd")]
+        prefix = (
+            [sys.executable, "-I", Path(__file__).with_name("workspace_restore_interruption.py"), stop]
+            if stop
+            else [Path(sys.executable).with_name("shepherd")]
+        )
         result = subprocess.run(
             [*prefix, *command], cwd=self.root, timeout=90, text=True, capture_output=True, check=False
         )

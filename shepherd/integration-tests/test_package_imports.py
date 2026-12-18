@@ -870,6 +870,7 @@ class TestMetaPackageImports:
         """The facade exposes the supported local, agent and managed task APIs."""
         import shepherd
         from shepherd import (
+            FROM_CHECKOUT,
             AgentSpec,
             AmbientWorldAccessRefused,
             AmbiguousTaskBody,
@@ -890,6 +891,7 @@ class TestMetaPackageImports:
             Subset,
             TaskRepo,
             Workspace,
+            WorkspaceRef,
             agent,
             ask,
             current_binding,
@@ -935,6 +937,8 @@ class TestMetaPackageImports:
             "GitRepo",
             "GitRepoBasis",
             "open",
+            "FROM_CHECKOUT",
+            "WorkspaceRef",
             "ShepherdWorkspace",
             "WorkspaceRun",
             "WorkspaceTask",
@@ -951,6 +955,10 @@ class TestMetaPackageImports:
             "Flow",
             "FlowControlClient",
         ]
+        from shepherd_dialect import workspace_control
+
+        assert FROM_CHECKOUT is workspace_control.FROM_CHECKOUT
+        assert WorkspaceRef is workspace_control.WorkspaceRef
         assert callable(agent)
         assert inspect.isclass(AgentSpec)
         assert inspect.isclass(TaskRepo)
@@ -996,7 +1004,6 @@ class TestMetaPackageImports:
             "TaskAdapter",
             "TaskFailed",
             "TaskMetadata",
-            "WorkspaceRef",
             "configure",
             "get_messages",
             "mock_steps",

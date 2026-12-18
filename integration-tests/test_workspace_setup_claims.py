@@ -16,51 +16,6 @@ from workspace_index_observation import inventory, seed_repository
 SHELL = "shepherd"
 CORE = "vcs-core"
 _EXIT = 78
-_STOP = """
-import os, sys
-from vcs_core import _installation as install, _workspace_association as association
-from vcs_core import _project_storage as project
-point, program, *args = sys.argv[1:]
-if program == "shepherd":
-    from shepherd.cli import main
-else:
-    from vcs_core.cli import main
-
-def stop(*a, **kw):
-    os._exit(78)
-
-if point == "intent":
-    install.prepare_locator = stop
-elif point == "staged":
-    install.publish_locator = stop
-elif point in {"visible", "synced"}:
-    move = association.rename_exclusive
-    def publish(source, target):
-        # Only interrupt the final, exclusive claim move. The prepared
-        # sibling and private identity have already been synchronized.
-        assert source.name.startswith(".claim-")
-        sync = os.fsync
-        def at_directory(fd):
-            assert target.exists() and not source.exists()
-            assert os.path.samestat(os.fstat(fd), target.parent.stat())
-            if point == "synced":
-                sync(fd)
-            stop()
-        os.fsync = at_directory
-        move(source, target)
-    association.rename_exclusive = publish
-elif point == "claimed":
-    project._provision = stop
-elif point == "complete":
-    complete = install.Setup.complete
-    def lost_reply(*a, **kw):
-        complete(*a, **kw)
-        stop()
-    install.Setup.complete = lost_reply
-else:
-    raise AssertionError(point)
-main(["init", *args])
-"""
 
 
 @pytest.fixture
@@ -78,7 +33,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def _init(project: Path, home: Path, program: str, *args: str, stop: str = "", refuse: str = "") -> str:
     argv = [Path(sys.executable).with_name(program), "init", *args]
     if stop:
-        argv = [sys.executable, "-I", "-c", _STOP, stop, program, *args]
+        argv = [sys.executable, "-I", Path(__file__).with_name("workspace_setup_interruption.py"), stop, program, *args]
     result = subprocess.run(
         argv,
         cwd=project,

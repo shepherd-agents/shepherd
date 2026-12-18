@@ -33,28 +33,12 @@ def _retire(identifier: str, attempt: str) -> dict[str, object]:
 
 
 def _stop(identifier: str, dest: Path, at: str) -> str:
-    source = """
-import os,sys
-from pathlib import Path
-from vcs_core import _restore_protocol as protocol
-from vcs_core.store import Store
-key, dest, name = sys.argv[1:]
-obj, field = {
-    "intent": (protocol, "_stage"),
-    "move": (protocol, "rename_exclusive"),
-    "reserved": (protocol, "_publish"),
-    "grant": (protocol, "render_restore"),
-    "files": (protocol, "complete_workspace"),
-    "checkpoint": (Store, "_advance_materialized_to"),
-    "locator": (protocol, "publish_locator"),
-    "cleanup": (protocol, "_finish"),
-}[name]
-def die(*args, **kwargs):
-    os._exit(72)
-setattr(obj,field,die)
-protocol.restore_installation(key,Path(dest),retire_attempt=None,validate=lambda _:None)
-"""
-    result = subprocess.run([sys.executable, "-I", "-c", source, identifier, dest, at], check=False, timeout=60)
+
+    result = subprocess.run(
+        [sys.executable, "-I", Path(__file__).with_name("restore_interruption.py"), identifier, dest, at],
+        check=False,
+        timeout=60,
+    )
     assert result.returncode == 72
     attempt = workspace_info(identifier)["attempt_id"]
     assert isinstance(attempt, str)

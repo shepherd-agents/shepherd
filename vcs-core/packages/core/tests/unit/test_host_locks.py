@@ -34,19 +34,7 @@ def test_rank_inversion_and_private_root(tmp_path: Path) -> None:
 
 def test_namespace_survives_sanitized_child_with_other_home(tmp_path: Path) -> None:
     first, sibling = tmp_path / "first", tmp_path / "sibling"
-    script = """
-from pathlib import Path
-import sys
-from vcs_core import _host_locks as locks
-from vcs_core._host_locks import WorkspaceBusyError, namespace_lock
-locks._NAMESPACE_WAIT = 0.2
-for name in sys.argv[1:]:
-    try:
-        with namespace_lock(Path(name)):
-            print("acquired")
-    except WorkspaceBusyError:
-        print("busy")
-"""
+
     # Sibling concurrency is subject to conservative fixed-table collisions.
     for index in range(20):
         first = tmp_path / f"first-{index}"
@@ -61,7 +49,14 @@ for name in sys.argv[1:]:
     sibling.mkdir()
     with locks.namespace_lock(first):
         result = subprocess.run(
-            [sys.executable, "-c", script, str(first), str(child), str(tmp_path), str(sibling)],
+            [
+                sys.executable,
+                Path(__file__).with_name("namespace_probe.py"),
+                str(first),
+                str(child),
+                str(tmp_path),
+                str(sibling),
+            ],
             timeout=20,
             check=True,
             capture_output=True,
