@@ -1,7 +1,7 @@
 """Run two sibling proposals and continue from their merged bytes before checkout.
 
 Run with ordinary Python and Git. Add --prepared to repeat the story with
-confined Python tasks. This example owns a temporary project and never calls a model. Its second and third phases use new Python interpreters.
+confined Python tasks. This example owns a temporary project and never calls a model. Each review, settlement and continuation starts in a fresh Python interpreter.
 """
 
 # ruff: noqa: INP001, PT017
@@ -79,7 +79,7 @@ def propose(ws: sp.ShepherdWorkspace, label: str, *, prepared: bool) -> sp.Works
         assert descriptor["content"]["basis"]["head"] == repo.basis.head
         assert descriptor["content"]["byte_length"] == len(expected.encode())
         assert descriptor["content"]["changed"]
-    assert run.changed_paths == (path,)
+    assert run.changed_paths == run.changeset().changed_paths == (path,)
     assert run.read_text(path) == expected
     print(
         json.dumps(
@@ -116,6 +116,25 @@ def siblings(ws: sp.ShepherdWorkspace, *, prepared: bool) -> dict[str, str]:
         assert ws.git_repo().basis.head == basis
         outputs[label] = propose(ws, label, prepared=prepared)
     assert checkout() == before
+    assert ws.git_repo().basis.head == basis
+    return {key: run.run_ref for key, run in outputs.items()} | {"basis": basis, "workspace_id": ws.ref.id}
+
+
+def decide(ws: sp.ShepherdWorkspace, records: dict[str, str], *, prepared: bool) -> None:
+    """Resume all four pending proposals by their exact IDs before deciding any of them."""
+    before = checkout()
+    original = ws.git_repo()
+    assert original.basis.head == records["basis"]
+    outputs = {label: ws.runs[records[label]] for label in ("A", "B", "other", "D")}
+    assert len({run.run_ref for run in outputs.values()}) == 4
+    for label, run in outputs.items():
+        path = f"src/data/{'A' if label == 'other' else label}.txt"
+        assert run.output_state == "unconsumed"
+        assert run.run_ref == records[label]
+        assert run.changed_paths == run.changeset().changed_paths == (path,)
+        assert run.read_text(path) == label
+        assert run.trace().run_ref == records[label]
+    print(json.dumps({"pid": os.getpid(), "pending": records}), flush=True)
     outputs["A"].select()
     result = outputs["B"].apply()
     assert result.authority_outcome == "allowed"
@@ -129,12 +148,14 @@ def siblings(ws: sp.ShepherdWorkspace, *, prepared: bool) -> dict[str, str]:
         assert "A.txt" in str(exc)
     else:
         raise AssertionError("Conflicting path was accepted")
+    assert ws.git_repo().basis.head == merged
     assert outputs["other"].output_state == "unconsumed"
     outputs["other"].release()
     outputs["D"].discard()
     assert ws.git_repo().basis.head == merged
     assert outputs["B"].output().read_file("src/data/A.txt") is None
     assert ws.read_text("src/data/A.txt") == "A"
+    assert ws.read_text("src/data/B.txt") == "B"
     if not prepared:
         try:
             ws.edit("src/data/stale.txt", "refuse", repo=original)
@@ -144,7 +165,7 @@ def siblings(ws: sp.ShepherdWorkspace, *, prepared: bool) -> dict[str, str]:
             raise AssertionError("Stale proposal was accepted")
     propose(ws, "C", prepared=prepared).discard()
     assert checkout() == before
-    return {key: run.run_ref for key, run in outputs.items()} | {"merged": merged, "workspace_id": ws.ref.id}
+    records["merged"] = merged
 
 
 def reopen(ws: sp.ShepherdWorkspace, records: dict[str, str], *, prepared: bool) -> None:
@@ -159,13 +180,45 @@ def reopen(ws: sp.ShepherdWorkspace, records: dict[str, str], *, prepared: bool)
         out = run.output()
         assert out.settlement_evidence().settlement_action == action
         print(json.dumps({"run": records[name], "action": action, "receipt": out.settlement_ref}))
-        try:
-            out.select()
-        except WorkspaceControlError as exc:
-            assert "unconsumed" in str(exc)
-        else:
-            raise AssertionError("Settled output was reusable")
+        for select in (out.select, run.select):
+            try:
+                select()
+            except WorkspaceControlError as exc:
+                assert "unconsumed" in str(exc)
+            else:
+                raise AssertionError("Settled output was reusable")
     propose(ws, "C", prepared=prepared).select()
+
+
+def review(phase: str, path: str, backend: str | None, *, prepared: bool) -> None:
+    """Use the saved identities outside the working tree. Each phase has one open session."""
+    handoff = Path(path)
+    records = json.loads(handoff.read_text())
+    with sp.open(".", backend=backend) as ws:
+        assert ws.ref.id == records["workspace_id"]
+        if phase == "decide":
+            decide(ws, records, prepared=prepared)
+            handoff.write_text(json.dumps(records))
+        elif phase == "reopen":
+            reopen(ws, records, prepared=prepared)
+        else:
+            assert phase == "verify"
+            propose(ws, "Z", prepared=prepared).discard()
+
+
+def preview() -> None:
+    """Check both checkout previews without changing the project."""
+    command = [BIN / "vcs-core", "push", "--dry-run"]
+    text = subprocess.check_output(command, text=True)
+    print(text, end="")
+    report = json.loads(subprocess.check_output([*command, "--json"], text=True))
+    expected = {f"src/data/{name}.txt": "create" for name in "ABC"}
+    assert not report["blocked"]
+    assert report["physical_writes"] == len(report["files"]) == len(expected)
+    assert {item["path"]: item["action"] for item in report["files"]} == expected
+    assert "Physical writes: 3" in text
+    for path, action in expected.items():
+        assert f"{path!r}: {action}" in text
 
 
 def main() -> None:
@@ -197,26 +250,21 @@ def main() -> None:
                     [BIN / "shepherd", "workspace", "info", records["workspace_id"], "--json"], text=True
                 )
                 assert json.loads(info)["sizes"]["prepared-runtime"] == 0
-            for phase in ("reopen", "verify"):
+            handoff = project.parent / "pending.json"
+            handoff.write_text(json.dumps(records))
+            for phase in ("decide", "reopen", "verify"):
                 call = (
-                    "import json,runpy,sys,shepherd as sp\n"
-                    "records, backend, prepared = json.loads(sys.argv[2])\n"
-                    "with sp.open('.',backend=backend) as ws:\n"
-                    "    assert ws.ref.id == records['workspace_id']\n"
-                    "    fn = runpy.run_path(sys.argv[1])\n"
-                    + (
-                        "    fn['reopen'](ws,records,prepared=prepared)"
-                        if phase == "reopen"
-                        else "    fn['propose'](ws, 'Z',prepared=prepared).discard()"
-                    )
+                    "import json,runpy,sys\n"
+                    "backend, prepared = json.loads(sys.argv[4])\n"
+                    "runpy.run_path(sys.argv[1])['review'](sys.argv[2], sys.argv[3], backend, prepared=prepared)"
                 )
-                subprocess.run(
-                    [sys.executable, "-I", "-c", call, script, json.dumps([records, args.backend, args.prepared])],
-                    check=True,
-                )
+                options = json.dumps([args.backend, args.prepared])
+                subprocess.run([sys.executable, "-I", "-c", call, script, phase, handoff, options], check=True)
+                if phase == "decide":
+                    assert checkout() == before
                 if phase == "reopen":
                     assert checkout() == before
-                    subprocess.run([BIN / "vcs-core", "push", "--dry-run"], check=True)
+                    preview()
                     assert checkout() == before
                     subprocess.run([BIN / "vcs-core", "push"], check=True)
                     after = before | {"src/data/A.txt": "A", "src/data/B.txt": "B", "src/data/C.txt": "AB"}

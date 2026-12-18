@@ -96,7 +96,7 @@ addopts = "--import-mode=importlib"
 # aggregate `make test` run), so the shared-doubles dir goes on pythonpath
 # declaratively here rather than via an ordering-fragile sys.path.insert in a
 # conftest (the former C4 aggregate-collection race).
-pythonpath = ["shepherd/packages/dialect/tests"]
+pythonpath = ["shepherd/packages/dialect/tests", "integration-tests"]
 markers = [
     "prepared_native: executes real prepared task registration or execution on a qualified host",
     "workspace_smoke: minimal workspace-control checks",

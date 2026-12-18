@@ -13,6 +13,7 @@ from shepherd_dialect import CHILD_LAUNCH_REFUSED, CHILD_RUN_COMPLETED, CHILD_VA
 from shepherd_dialect.nucleus import Failed, Finished, reset_workspace_for_tests
 from shepherd_dialect.workspace_control import (
     ShepherdWorkspace,
+    WorkspaceControlError,
     outputs_for_run,
     read_run_ledger_payload,
     run_vcscore_projection,
@@ -209,6 +210,7 @@ def test_workspace_control_resolves_nucleus_produced_retained_output(
     try:
         (output,) = facade.runs.outputs(run_ref=run.ref.id)
         changeset = facade.runs.changeset(run.ref.id)
+        assert changeset.stat().changed_paths == ("candidate.txt",)
     finally:
         facade.close()
 
@@ -216,7 +218,8 @@ def test_workspace_control_resolves_nucleus_produced_retained_output(
     assert output.state == "unconsumed"
     assert output.changed_paths == ("candidate.txt",)
     assert changeset.output_id == output.output_id
-    assert changeset.stat().changed_paths == ("candidate.txt",)
+    with pytest.raises(WorkspaceControlError, match="closed"):
+        changeset.stat()
 
 
 def test_internal_nucleus_seal_mode_failure_publishes_no_output(

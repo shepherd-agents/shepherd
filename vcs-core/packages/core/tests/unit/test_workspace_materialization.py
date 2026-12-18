@@ -751,6 +751,9 @@ def test_read_only_git_index_checks(tmp_path: Path, split: bool, monkeypatch: py
     index = tmp_path / ".git/index"
     common = list(index.parent.glob("sharedindex.*"))
     assert bool(common) is split
+    if split:
+        # The only shared index in this fixture is the one Git may refresh.
+        assert common == [tmp_path / os.fsdecode(_git(tmp_path, "rev-parse", "--shared-index-path").strip())]
     # Git must re-check contents. Disable timestamp refresh of the main index only.
     os.utime(tracked, (100, 100))
     original = index.read_bytes(), index.stat().st_mtime_ns

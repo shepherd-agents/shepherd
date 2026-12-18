@@ -169,7 +169,8 @@ def test_split_index_and_adoption_preserve_user_index(tmp_path: Path, monkeypatc
     os.utime(tmp_path / "README.md", (100, 100))
     index = tmp_path / ".git/index"
     shared = {path: path.read_bytes() for path in index.parent.glob("sharedindex.*")}
-    assert shared
+    active = subprocess.check_output(["git", "rev-parse", "--shared-index-path"], cwd=tmp_path, text=True).strip()
+    assert list(shared) == [tmp_path / active]
     signature = (index.read_bytes(), index.stat().st_mtime_ns)
     runner = CliRunner()
     for command in (["init", "--adopt", "worktree", "--all"], ["status"], ["push", "--dry-run"], ["push"]):

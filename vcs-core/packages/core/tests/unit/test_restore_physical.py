@@ -58,16 +58,14 @@ def _modes(root: Path, paths: set[str]) -> dict[str, int]:
     return {path: stat.S_IMODE((root / path).stat().st_mode) for path in paths}
 
 
-def _signature(*roots: Path) -> dict[Path, tuple[int, int | None, int, bytes | None]]:
+def _signature(*roots: Path, active: Path) -> dict[Path, tuple[int, int | None, int, bytes | None]]:
     result = {}
     for root in roots:
         for path in sorted(root.rglob("*")):
             info = path.lstat()
-            # Git refreshes the shared index's mtime when reading a split index.
-            refreshed = path.parent == root / ".git" and path.name.startswith("sharedindex.")
             result[path] = (
                 info.st_ino,
-                None if refreshed else info.st_mtime_ns,
+                None if path == active else info.st_mtime_ns,
                 info.st_mode,
                 path.read_bytes() if stat.S_ISREG(info.st_mode) else None,
             )
@@ -117,28 +115,29 @@ def test_committed_ignored_and_partial_first_commit(tmp_path: Path, monkeypatch:
     assert not (dest / ".git/index").exists()
     _preview(dest, monkeypatch)
     assert not (dest / ".git/index").exists()
+    _git(dest, "update-index", "--split-index")
+    inactive = dest / os.fsdecode(_git(dest, "rev-parse", "--shared-index-path").strip())
+    _git(dest, "update-index", "--no-split-index")
     _git(dest, "add", "--", "note")
     _git(dest, "commit", "-qm", "partial")
     _git(dest, "update-index", "--split-index")
     os.utime(dest / "note", (100, 100))
-    index = dest / ".git/index"
-    before = (index.read_bytes(), index.stat().st_mtime_ns)
-    shared = {path: path.read_bytes() for path in index.parent.glob("sharedindex.*")}
-    assert shared
+    active = dest / os.fsdecode(_git(dest, "rev-parse", "--shared-index-path").strip())
+    assert active != inactive
+    assert active.is_file()
+    assert inactive.is_file()
     after_commit = {
         **expected,
         "index_empty": False,
         "tracked": ["note"],
         "untracked": [".gitignore", "dir/exec", "dir/tool"],
     }
-    signature = _signature(dest, result.repository.parent)
+    signature = _signature(dest, result.repository.parent, active=active)
     assert git_visibility(dest, selected) == after_commit
     assert _core(dest).plan_push().git == after_commit
     _preview(dest, monkeypatch)
-    assert _signature(dest, result.repository.parent) == signature
+    assert _signature(dest, result.repository.parent, active=active) == signature
     assert _modes(dest, set(files)) == files
-    assert (index.read_bytes(), index.stat().st_mtime_ns) == before
-    assert {path: path.read_bytes() for path in index.parent.glob("sharedindex.*")} == shared
     unrelated = dest / "dir/unrelated"
     unrelated.write_text("preserve")
     with pytest.raises(RuntimeError, match="unrelated"):

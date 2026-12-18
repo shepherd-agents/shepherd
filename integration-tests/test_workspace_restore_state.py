@@ -3,7 +3,6 @@
 # under-test: vcs_core._restore_protocol
 from __future__ import annotations
 
-import hashlib
 import json
 import shutil
 import subprocess
@@ -25,19 +24,10 @@ from shepherd_dialect.workspace_control.session import execution_core
 from vcs_core import ActivationError
 from vcs_core import _restore_protocol as protocol
 from vcs_core.runtime_api import detached_core, workspace_info
+from workspace_index_observation import inventory as _inventory
+from workspace_index_observation import preserved, seed_repository
 
 import shepherd as sp
-
-
-def _inventory(root: Path) -> dict:
-    """D1 permits Git itself to refresh a split index, without modifying its bytes."""
-    rows = {}
-    for path in root.rglob("*"):
-        info = path.lstat()
-        digest = hashlib.sha256(path.read_bytes()).digest() if path.is_file() else None
-        shared = path.parent.name == ".git" and path.name.startswith("sharedindex.")
-        rows[path.relative_to(root)] = (info.st_ino, info.st_mode, None if shared else info.st_mtime_ns, digest)
-    return rows
 
 
 class RestoreMachine(RuleBasedStateMachine):
@@ -75,14 +65,13 @@ class RestoreMachine(RuleBasedStateMachine):
     def _observe(self, state: str) -> dict:
         # History and independent rights survive loss. Listing and detailed review
         # (including each trace) must leave the checkout, home, cursors and pins alone.
-        before = _inventory(self.root)
-        info = self._command("info")
+        with preserved(self.root, self.project):
+            info = self._command("info")
         assert info["workspace_id"] == self.identifier
         assert info["state"] == state
         assert set(info["runs"]) == set(self.outputs)
         assert set(info["pending_runs"]) == {key for key, value in self.outputs.items() if value == "unconsumed"}
         assert info["attachment_id"] == self.active
-        assert _inventory(self.root) == before
         return info
 
     def _cursor(self) -> tuple[str, str]:
@@ -165,15 +154,9 @@ class RestoreMachine(RuleBasedStateMachine):
         """Always reach a complete interrupted restore and retirement, regardless of generated order."""
         self.project.mkdir()
         (self.project / "note").write_text(self.selected)
-        for args in (
-            ("init", "--quiet", "--template="),
-            ("add", "note"),
-            ("-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "seed"),
-            ("update-index", "--split-index"),
-        ):
-            subprocess.run(["git", *args], cwd=self.project, check=True, timeout=20)
-        assert list((self.project / ".git").glob("sharedindex.*"))
-        setup = initialize_workspace(self.project, adopt="worktree", require_git=True)
+        seed_repository(self.project, split=True)
+        with preserved(self.project, self.project, setup=True):
+            setup = initialize_workspace(self.project, adopt="worktree", require_git=True)
         assert setup.workspace_id
         self.identifier = setup.workspace_id
         info = workspace_info(self.identifier)
@@ -223,7 +206,7 @@ class RestoreMachine(RuleBasedStateMachine):
         assert Path(info["path"]) == self.project
         assert info["attachment_id"] in self.attached
         assert not info["recovery"]
-        with sp.open(self.project, activate=False) as ws:
+        with preserved(self.root, self.project), sp.open(self.project, activate=False) as ws:
             assert ws.ref.id == self.identifier
             assert ws.read_text("note") == self.selected
             for run_id, expected in self.outputs.items():
@@ -500,3 +483,58 @@ def test_unused_attempts_preserve_occupants_and_both_decisions(tmp_path: Path, m
     staging.rename(tmp_path / "lost-reservation")
     fixture.retire(attempt, reason="lost", interrupt=False)
     fixture.finish()
+
+
+@pytest.mark.parametrize("retire_first", [False, True])
+def test_resume_and_retirement_are_exclusive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retire_first: bool
+) -> None:
+    """Race both commands on the same eligible attempt while its owner holds the namespace."""
+    fixture = PendingRestore(tmp_path, monkeypatch)
+    dest = tmp_path / "restored"
+    info = fixture.restore(dest, stop="staged")
+    attempt = info["attempt_id"]
+    assert info["restore"]["eligible_reason"] == "unused"
+    common = ["workspace", "restore", fixture.identifier]
+    resume = [str(dest), "--json"]
+    retire = ["--retire-attempt", attempt, "--json"]
+    winner, contender = (retire, resume) if retire_first else (resume, retire)
+    point = "_retire" if retire_first else "_stage"
+    proceed = getattr(protocol, point)
+    observed = []
+
+    def compete(*args, **kwargs):
+        before = _inventory(tmp_path)
+        peer = subprocess.run(
+            [Path(sys.executable).with_name("shepherd"), *common, *contender],
+            text=True,
+            capture_output=True,
+            cwd=tmp_path,
+            check=False,
+            timeout=40,
+        )
+        assert peer.returncode != 0
+        assert "busy" in (peer.stdout + peer.stderr).lower(), peer
+        assert "Traceback" not in peer.stderr
+        assert _inventory(tmp_path) == before
+        observed.append(attempt)
+        return proceed(*args, **kwargs)
+
+    with patch.object(protocol, point, compete):
+        result = CliRunner().invoke(main, [*common, *winner])
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert observed == [attempt]
+    receipt = json.loads(result.output)
+    assert receipt["attempt_id"] == attempt
+    assert receipt["disposition"] == ("retired" if retire_first else "published")
+    assert fixture.restore(*winner[:-1]) == receipt
+    if retire_first:
+        assert not dest.exists()
+        assert fixture.restore(dest)["attempt_id"] != attempt
+    else:
+        fixture.restore("--retire-attempt", attempt, refuse=True)
+    assert (dest / "note").read_bytes() == b"base"
+    with sp.open(dest, backend="copy", activate=False) as reader:
+        assert reader.ref.id == fixture.identifier
+        for run in (fixture.caller, fixture.local):
+            assert reader.runs[run].output_state == "unconsumed"

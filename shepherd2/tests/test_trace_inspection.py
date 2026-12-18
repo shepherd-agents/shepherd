@@ -62,6 +62,55 @@ def test_idle_trace_writer_does_not_hide_wal(tmp_path: Path) -> None:
         assert inventory(tmp_path) == initial
 
 
+def test_read_pin_excludes_maintenance_before_first_query_through_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deferred BEGIN leaves a window where only the pinned owner can exclude rollback."""
+    path = tmp_path / "review.sqlite"
+    with SQLiteTraceStore(path):
+        pass
+    before = inventory(tmp_path)
+    phases = []
+    connect = sqlite3.connect
+
+    def maintenance_is_busy(phase: str) -> None:
+        with pytest.raises(TraceStoreError, match="live clients"):
+            SQLiteTraceStore.recover_existing(path)
+        phases.append(phase)
+
+    class ObservedConnection(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            result = super().execute(sql, *args, **kwargs)
+            if sql == "BEGIN":
+                assert self.in_transaction
+                maintenance_is_busy("after begin")
+            return result
+
+        def close(self):
+            assert not self.in_transaction
+            maintenance_is_busy("after rollback")
+            super().close()
+            maintenance_is_busy("after close")
+
+    def observe(*args, **kwargs):
+        maintenance_is_busy("before connect")
+        return connect(*args, factory=ObservedConnection, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", observe)
+        with SQLiteTraceStore.open_readonly(path) as reader:
+            assert phases == ["before connect", "after begin"]
+            assert peer(path, "BEGIN EXCLUSIVE") == "5"
+            assert reader.fact_count() == 0
+            digest = reader.snapshot_digest()
+            maintenance_is_busy("between queries")
+            assert reader.snapshot_digest() == digest
+    assert phases == ["before connect", "after begin", "between queries", "after rollback", "after close"]
+    assert inventory(tmp_path) == before
+    SQLiteTraceStore.recover_existing(path)
+    assert peer(path, "BEGIN EXCLUSIVE") == "None"
+
+
 def test_no_create_missing_linked_or_bad_header(tmp_path: Path) -> None:
     path = tmp_path / "trace.sqlite"
     for action in [SQLiteTraceStore.open_readonly, SQLiteTraceStore.recover_existing]:
