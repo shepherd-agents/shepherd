@@ -344,7 +344,7 @@ def test_interrupt_secondary_failures_keep_exact_retry_owners(
         if sealed:
             monkeypatch.setattr(workspace_module, "_nucleus_output_citations_for_sealed_execution", original_citations)
             workspace.runs.publish_retained_workspace_output(recorded.run_ref)
-        next_run = workspace.propose(repo=workspace.git_repo(), path="recovered.txt", text="ok")
+        next_run = workspace.edit("recovered.txt", "ok")
         assert next_run.status == "retained"
     _read_in_another_process(
         tmp_path / "workspace",

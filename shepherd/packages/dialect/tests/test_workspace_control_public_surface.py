@@ -37,7 +37,6 @@ from shepherd_dialect.workspace_control import (
     TaskRef,
     TaskRegistrationError,
     WorkspaceControlError,
-    WorkspaceRef,
     WorkspaceRun,
     WorkspaceTask,
 )
@@ -192,7 +191,9 @@ def test_public_handle_surface_select_reacquire_run_loop(
         task_ref = TaskRef("sample_tasks.fix_bug")
         task = workspace.tasks.task(task_ref)
 
-        assert isinstance(workspace.ref, WorkspaceRef)
+        # This direct core fixture has no managed installation identity.
+        with pytest.raises(WorkspaceControlError, match="verified installation"):
+            _ = workspace.ref
         assert isinstance(task, WorkspaceTask)
         assert task.ref == task_ref
         same_ref_task = workspace.tasks.task(task_ref)

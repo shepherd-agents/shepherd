@@ -211,6 +211,12 @@
     ],
     "module": "vcs_core._ingress_params"
   },
+  "InstallationError": {
+    "bases": [
+      "InvalidRepositoryStateError"
+    ],
+    "module": "vcs_core._workspace_association"
+  },
   "InterruptedLifecycleError": {
     "bases": [
       "ActivationError"
@@ -430,6 +436,12 @@
     ],
     "module": "vcs_core._runtime_substrate_helpers"
   },
+  "UncertainFileAttemptError": {
+    "bases": [
+      "InvalidRepositoryStateError"
+    ],
+    "module": "vcs_core._workspace_staging"
+  },
   "UnhandledAsk": {
     "bases": [
       "VcsCoreError",
@@ -499,6 +511,12 @@
       "VcsCoreError"
     ],
     "module": "vcs_core._errors"
+  },
+  "WorkspaceBusyError": {
+    "bases": [
+      "InvalidRepositoryStateError"
+    ],
+    "module": "vcs_core._host_locks"
   },
   "WorldQuiescenceError": {
     "bases": [

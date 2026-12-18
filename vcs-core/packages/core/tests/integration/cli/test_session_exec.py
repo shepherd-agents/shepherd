@@ -37,6 +37,7 @@ from vcs_core.vcscore import VcsCore
 
 from ...support.builders import make_marker_filesystem_vcscore
 from ...support.cli import init_repo as _init
+from ...support.cli import stub_session_launch
 from ...support.overlays import MockOverlayBackend
 
 
@@ -335,7 +336,7 @@ def test_session_exec_uses_get_state_without_switching(tmp_path: Path, monkeypat
         return subprocess.CompletedProcess(argv, 0)
 
     monkeypatch.setattr("vcs_core._ipc.send_request", fake_send_request)
-    monkeypatch.setattr("subprocess.run", fake_run)
+    stub_session_launch(monkeypatch, fake_run)
 
     result = runner.invoke(main, ["session", "exec", "--", "true"])
 
@@ -457,8 +458,8 @@ def test_session_exec_switches_scope_and_propagates_child_exit_code(
         }
 
     monkeypatch.setattr("vcs_core._ipc.send_request", fake_send_request)
-    monkeypatch.setattr(
-        "subprocess.run",
+    stub_session_launch(
+        monkeypatch,
         lambda argv, cwd, env, check: subprocess.CompletedProcess(argv, 7),
     )
 
@@ -625,7 +626,7 @@ def test_session_exec_warns_when_capture_debug_used_without_capture(
         seen_env.update(env)
         return subprocess.CompletedProcess(["true"], 0)
 
-    monkeypatch.setattr("subprocess.run", fake_run)
+    stub_session_launch(monkeypatch, fake_run)
 
     result = runner.invoke(main, ["session", "exec", "--capture-debug", str(debug_log), "--", "true"])
 
@@ -688,8 +689,8 @@ def test_session_exec_reports_command_not_found(tmp_path: Path, monkeypatch: pyt
         }
 
     monkeypatch.setattr("vcs_core._ipc.send_request", fake_send_request)
-    monkeypatch.setattr(
-        "subprocess.run",
+    stub_session_launch(
+        monkeypatch,
         lambda argv, cwd, env, check: (_ for _ in ()).throw(FileNotFoundError(argv[0])),
     )
 
@@ -738,8 +739,8 @@ def test_session_exec_records_generic_launch_oserror(tmp_path: Path, monkeypatch
         }
 
     monkeypatch.setattr("vcs_core._ipc.send_request", fake_send_request)
-    monkeypatch.setattr(
-        "subprocess.run",
+    stub_session_launch(
+        monkeypatch,
         lambda argv, cwd, env, check: (_ for _ in ()).throw(OSError(8, "Exec format error")),
     )
 

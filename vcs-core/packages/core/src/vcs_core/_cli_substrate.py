@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 import click
 
 from vcs_core._cli_schema import format_schema_type, load_driver_substrate_schema_for_cli
+from vcs_core._project_storage import repository_path
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -48,7 +49,7 @@ def binding() -> None:
 def binding_list() -> None:
     """Show active bindings for this repository."""
     workspace = os.path.abspath(".")
-    repo_path = os.path.join(workspace, ".vcscore")  # noqa: PTH118
+    repo_path = str(repository_path(workspace))
     if not os.path.exists(repo_path):  # noqa: PTH110
         click.echo("Error: not a vcs-core repository. Run `vcs-core init` first.")
         sys.exit(1)
@@ -85,7 +86,7 @@ def binding_add(name: str, substrate_type: str, repo: bool) -> None:
         click.echo(f"Error: unknown substrate type '{substrate_type}'.")
         sys.exit(1)
 
-    config_path = Path(".vcscore") / "config.toml" if repo else Path("vcscore.toml")
+    config_path = repository_path(Path.cwd()) / "config.toml" if repo else Path("vcscore.toml")
 
     existing: dict[str, object] = {}
     if config_path.exists():
@@ -111,7 +112,7 @@ def binding_add(name: str, substrate_type: str, repo: bool) -> None:
 @click.argument("name")
 def binding_remove(name: str) -> None:
     """Remove a binding from configuration."""
-    for config_path in [Path("vcscore.toml"), Path(".vcscore") / "config.toml"]:
+    for config_path in [Path("vcscore.toml"), repository_path(Path.cwd()) / "config.toml"]:
         if config_path.exists():
             import tomli_w
             import tomllib
@@ -132,7 +133,7 @@ def binding_remove(name: str) -> None:
 def binding_show(name: str) -> None:
     """Show binding config, resolved type, and schema."""
     workspace = os.path.abspath(".")
-    repo_path = os.path.join(workspace, ".vcscore")  # noqa: PTH118
+    repo_path = str(repository_path(workspace))
     if not os.path.exists(repo_path):  # noqa: PTH110
         click.echo("Error: not a vcs-core repository. Run `vcs-core init` first.")
         sys.exit(1)
@@ -186,7 +187,7 @@ def binding_show(name: str) -> None:
 def binding_check(name: str | None) -> None:
     """Validate binding config and prerequisites."""
     workspace = os.path.abspath(".")
-    repo_path = os.path.join(workspace, ".vcscore")  # noqa: PTH118
+    repo_path = str(repository_path(workspace))
     if not os.path.exists(repo_path):  # noqa: PTH110
         click.echo("Error: not a vcs-core repository. Run `vcs-core init` first.")
         sys.exit(1)
@@ -226,7 +227,7 @@ def substrate_trace_read(rev: str) -> None:
     substrate CLI group never composes (runtime-call-api.md §2).
     """
     workspace = os.path.abspath(".")
-    repo_path = os.path.join(workspace, ".vcscore")  # noqa: PTH118
+    repo_path = str(repository_path(workspace))
     if not os.path.exists(repo_path):  # noqa: PTH110
         click.echo("Error: not a vcs-core repository. Run `vcs-core init` first.")
         sys.exit(1)
@@ -253,7 +254,7 @@ def substrate_trace_head() -> None:
     ``VcsCore.read_trace_revision(head=None)`` resolves it. Inspection-only.
     """
     workspace = os.path.abspath(".")
-    if not os.path.exists(os.path.join(workspace, ".vcscore")):  # noqa: PTH110, PTH118
+    if not repository_path(workspace).exists():
         click.echo("Error: not a vcs-core repository. Run `vcs-core init` first.")
         sys.exit(1)
 

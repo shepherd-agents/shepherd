@@ -75,7 +75,7 @@ def _run_doctor(*, mode: DoctorMode, json_output: bool, backend: WorkspaceBacken
         from shepherd_dialect.workspace_control.runtime_readiness import prepared_runtime_checks
 
         checks.extend(_check(item.name, item.ok, item.detail) for item in prepared_runtime_checks())
-        if (Path.cwd() / ".vcscore").exists():
+        if any(check["name"] == "vcscore" and check["ok"] for check in checks):
             checks.append(_workspace_image_check(Path.cwd()))
     else:
         checks.append(_check("prepared-python", None, "run shepherd doctor python", required=False))
@@ -107,9 +107,15 @@ def _core_checks(*, backend: WorkspaceBackendOption) -> list[dict[str, object]]:
         _check("git", git_root is not None, git_root or "run `shepherd init` in a Git project"),
     ]
 
-    vcscore = cwd / ".vcscore"
-    checks.append(_check("vcscore", vcscore.exists(), str(vcscore) if vcscore.exists() else "run `sp init`"))
-    if vcscore.exists():
+    from shepherd_dialect.host_bootstrap import WorkspaceInitError, workspace_repository
+
+    try:
+        vcscore = workspace_repository(cwd)
+    except WorkspaceInitError as exc:
+        checks.append(_check("vcscore", False, str(exc)))
+    else:
+        checks.append(_check("vcscore", vcscore.exists(), str(vcscore) if vcscore.exists() else "run `sp init`"))
+    if checks[-1]["ok"]:
         checks.append(_workspace_activation_check(cwd, backend=backend))
     else:
         checks.append(_check("workspace", None, "run `shepherd init` first"))
@@ -178,7 +184,27 @@ def _workspace_activation_check(cwd: Path, *, backend: WorkspaceBackendOption) -
         from shepherd_dialect.workspace_control.runtime_readiness import workspace_run_ready
 
         selected_backend = None if backend == "auto" else backend
-        with ShepherdWorkspace.discover(cwd, activate=True, backend=selected_backend) as workspace:
+        with ShepherdWorkspace.discover(cwd, activate=False, backend=selected_backend) as workspace:
+            from shepherd_dialect.host_bootstrap import workspace_facts
+
+            if identifier := workspace.mg.workspace_id:
+                facts = workspace_facts(identifier)
+                if facts["adoption"] == "none":
+                    return _check(
+                        "workspace",
+                        False,
+                        f"{identifier} has no adopted files. Use a fresh project with shepherd init.",
+                    )
+                if facts.get("active") or facts.get("recovery"):
+                    return _check(
+                        "workspace", False, f"Close active clients and inspect shepherd workspace info {identifier}."
+                    )
+                if blockers := facts.get("index_blockers"):
+                    return _check(
+                        "workspace",
+                        False,
+                        f"Checkout blocked by the Git index. Resolve the entries and retry. {blockers}",
+                    )
             if not workspace_run_ready(workspace):
                 return _check(
                     "workspace",
@@ -188,10 +214,13 @@ def _workspace_activation_check(cwd: Path, *, backend: WorkspaceBackendOption) -
                     "For an interrupted seal, inspect 'shepherd run repair --seal RUN_ID'.",
                 )
             workspace.tasks.list()
-            workspace.git_repo()
+            if identifier:
+                from shepherd_dialect.workspace_commands import validate_history
+
+                validate_history(identifier)
     except Exception as exc:  # noqa: BLE001
         return _check("workspace", False, f"workspace access failed: {exc}")
-    return _check("workspace", True, f"opened and closed with backend={backend}")
+    return _check("workspace", True, f"inspected existing store without starting backend={backend}")
 
 
 def _workspace_image_check(cwd: Path) -> dict[str, object]:
@@ -220,7 +249,7 @@ def _git_root(cwd: Path) -> str | None:
     if shutil.which("git") is None:
         return None
     result = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"],
+        ["git", "--no-optional-locks", "rev-parse", "--show-toplevel"],
         cwd=cwd,
         capture_output=True,
         text=True,

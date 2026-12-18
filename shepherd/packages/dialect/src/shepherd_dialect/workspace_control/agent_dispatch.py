@@ -62,9 +62,7 @@ def check_dispatch(task: PreparedTaskVersion, plan: WorkspaceRunRuntimePlan, *, 
     _single_gitrepo_grant_param_contract(task.contract)
     if plan.provider_kind == "static":
         if task.contract != writer_spec().contract:
-            raise RunStartError(
-                "static requires the exact text writer contract. Use ws.propose(repo=..., path=..., text=...)."
-            )
+            raise RunStartError("static requires the exact text writer contract. Use ws.edit(path, text, repo=...).")
     elif task.task_id == writer_spec().name:
         raise RunStartError("the built-in proposal writer only accepts the static provider")
 

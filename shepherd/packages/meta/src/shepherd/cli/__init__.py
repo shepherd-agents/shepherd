@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import click
 from shepherd_dialect.cli import run, task
+from shepherd_dialect.workspace_commands import workspace
 
 from shepherd import __version__
 from shepherd.cli.demo import demo
@@ -20,6 +21,7 @@ def main() -> None:
 
 
 main.add_command(init)
+main.add_command(workspace)
 main.add_command(package)
 main.add_command(doctor)
 main.add_command(runtime)

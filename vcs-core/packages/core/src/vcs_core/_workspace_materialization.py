@@ -9,17 +9,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import stat
-import uuid
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import pygit2
 
+from vcs_core import _physical_files as physical
 from vcs_core._errors import InvalidRepositoryStateError
+from vcs_core._materialization_run import materialization_run_directory
 from vcs_core._pygit2_helpers import require_blob, require_commit, require_tree
 from vcs_core._workspace_checkout import CheckoutRequirement, pending_checkout
 from vcs_core._workspace_external import ExternalWorkspace, validate_relative_path
+from vcs_core._workspace_staging import FileAttempt, Staging, UncertainFileAttemptError
 from vcs_core.git_store import (
     build_dual_tree,
     build_effect_meta_tree,
@@ -28,16 +32,14 @@ from vcs_core.git_store import (
     create_signature,
     read_effect_json,
 )
-from vcs_core.types import FileChange
+from vcs_core.types import FileChange, posix_to_git_mode
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from vcs_core._workspace_snapshot import SelectedWorkspaceTree
     from vcs_core.store import Store
 
 WORKSPACE_CHECKPOINT_REF = "refs/vcscore/materialized-workspace"
-_SCHEMA = 1
+_SCHEMA = 2
 _TYPE = "WorkspaceMaterializationCheckpoint"
 _SUPPORTED_MODES = (pygit2.GIT_FILEMODE_BLOB, pygit2.GIT_FILEMODE_BLOB_EXECUTABLE)
 FileState = tuple[bytes, int, str]
@@ -142,7 +144,7 @@ def initialize_workspace_checkpoint(repo: pygit2.Repository, *, tree_oid: str, s
         raise InvalidRepositoryStateError("Workspace completion checkpoint already exists.")
     if read_tree_files(repo, tree_oid):
         raise InvalidRepositoryStateError("Clean initialization requires an empty workspace baseline.")
-    identity = {
+    identity: dict[str, object] = {
         "source_kind": "initialized-baseline",
         "binding": "workspace",
         "store_id": "coordination",
@@ -150,6 +152,9 @@ def initialize_workspace_checkpoint(repo: pygit2.Repository, *, tree_oid: str, s
         "head": scalar_oid,
         "tree_oid": tree_oid,
         "world_oid": None,
+        "attachment_id": None,
+        "physical_modes": {},
+        "verified_absent": {},
     }
     oid = _write_checkpoint(
         repo,
@@ -162,7 +167,11 @@ def initialize_workspace_checkpoint(repo: pygit2.Repository, *, tree_oid: str, s
 def read_checkpoint(repo: pygit2.Repository, oid: str | None = None) -> tuple[str, dict[str, object]]:
     """Validate an exact checkpoint and all retained file contents before materialization."""
     checkpoint, metadata = read_checkpoint_identity(repo, oid)
-    read_tree_files(repo, _string(_mapping(metadata["identity"]), "tree_oid"))
+    identity = _mapping(metadata["identity"])
+    files = read_tree_files(repo, _string(identity, "tree_oid"))
+    _physical_modes(identity, files)
+    if set(files) & _mapping(identity["verified_absent"]).keys():
+        raise InvalidRepositoryStateError("Workspace completion records contradictory absence.")
     return checkpoint, metadata
 
 
@@ -188,6 +197,12 @@ def read_checkpoint_identity(repo: pygit2.Repository, oid: str | None = None) ->
         entry = commit.tree["workspace"]
         if entry.filemode != pygit2.GIT_FILEMODE_TREE or str(entry.id) != identity["tree_oid"]:
             raise InvalidRepositoryStateError("Workspace checkpoint tree disagrees with its exact input.")
+        _mapping(identity.get("physical_modes"))
+        _mapping(identity.get("verified_absent"))
+        if "attachment_id" not in identity or (
+            identity["attachment_id"] is not None and not isinstance(identity["attachment_id"], str)
+        ):
+            raise InvalidRepositoryStateError("Workspace checkpoint has no valid attachment identity.")
         _string(metadata, "scalar_baseline_oid")
         _string(metadata, "scalar_target_oid")
         return oid, metadata
@@ -206,6 +221,7 @@ class FrozenWorkspaceInput:
     source_repo: pygit2.Repository
     baseline_oid: str
     descriptor: dict[str, object]
+    run_id: str | None = None
 
     @property
     def identity(self) -> dict[str, object]:
@@ -228,8 +244,59 @@ class FrozenWorkspaceInput:
             requirement = CheckoutRequirement.parse(value)
             if requirement.path != path:
                 raise InvalidRepositoryStateError("Frozen local checkout requirement names a different path.")
-            pending[path] = requirement
+            if requirement.attachment_id == self.identity["attachment_id"]:
+                pending[path] = requirement
         return pending
+
+    def staging(self) -> Staging:
+        directory = materialization_run_directory(self.repo.path, self.run_id) if self.run_id is not None else None
+        return Staging(directory, self.unit_id, required=directory is not None)
+
+    def prepare_attempts(self, directory: Path, workspace: Path) -> None:
+        """Seed every mutable path before granting any file effect authority."""
+        staging = self.staging()
+        if staging.directory != directory:
+            raise InvalidRepositoryStateError("Workspace attempt directory does not match the original run.")
+        _, target = self.files()
+        modes = _physical_modes(self.identity, target)
+        if self.identity.get("restore"):
+            _restore_inventory(workspace, set())
+            paths = set(target)
+        else:
+            paths = set(self.checkout()) | {change.path for change in self.changes()}
+        for path in sorted(paths):
+            before = physical.observe(workspace, path)
+            new = target[path][:2] if path in target else None
+            matched = not before.is_unsupported and before.file_tuple == new and before.permissions == modes.get(path)
+            staging.persist(
+                FileAttempt(self.unit_id, path, "complete" if matched else "prepared", None, before.identity)
+            )
+
+    def owned_staging(self, workspace: Path) -> frozenset[Path]:
+        if self.run_id is None:
+            return frozenset()
+        staging = self.staging()
+        _, target = self.files()
+        modes = _physical_modes(self.identity, target)
+        owned = set()
+        for change in self.changes():
+            path = change.path
+            exact = physical.observe(workspace, path)
+            new = target[path][:2] if path in target else None
+            staged = staging.check(
+                workspace,
+                path,
+                observed=exact,
+                matched=not exact.is_unsupported and exact.file_tuple == new and exact.permissions == modes.get(path),
+                data=new[0] if new is not None else None,
+                mode=modes.get(path),
+            )
+            if staged is not None:
+                owned.add(staged)
+        return frozenset(owned)
+
+    def target_modes(self) -> dict[str, int]:
+        return _physical_modes(self.identity, self.files()[1])
 
     def changes(self) -> tuple[FileChange, ...]:
         baseline, target = self.files()
@@ -266,7 +333,67 @@ class FrozenWorkspaceInput:
         }
 
 
-def plan_workspace_input(store: Store, selected: SelectedWorkspaceTree | None) -> FrozenWorkspaceInput:
+def _physical_modes(identity: dict[str, object], files: dict[str, FileState]) -> dict[str, int]:
+    raw = _mapping(identity.get("physical_modes"))
+    if raw.keys() != files.keys():
+        raise InvalidRepositoryStateError("Workspace permission inventory differs from the selected files.")
+    result: dict[str, int] = {}
+    for path, mode in raw.items():
+        if type(mode) is not int or mode not in physical.PERMISSIONS or posix_to_git_mode(mode) != files[path][1]:
+            raise InvalidRepositoryStateError(f"Invalid saved physical permissions for {path!r}.")
+        result[path] = mode
+    return result
+
+
+def _planned_modes(
+    previous: dict[str, object],
+    new: dict[str, object],
+    target: dict[str, FileState],
+    adoption: dict[str, int] | None,
+    lineage: tuple[str, ...],
+    mask: int | None,
+) -> dict[str, int]:
+    original = _mapping(previous["physical_modes"])
+    captures = _mapping(new.get("checkout", {}))
+    modes: dict[str, int] = {}
+    for path, value in captures.items():
+        capture = CheckoutRequirement.parse(value)
+        if capture.path != path:
+            raise InvalidRepositoryStateError("Checkout requirement names a different path.")
+        capture.verify_attachment(cast("str | None", new["attachment_id"]), lineage)
+    for path, (_, logical, _) in target.items():
+        mode = original.get(path)
+        if adoption is not None:
+            mode = adoption.get(path)
+            if mode is None:
+                raise InvalidRepositoryStateError(f"Adoption source missing file {path!r}.")
+        elif path in captures:
+            mode = CheckoutRequirement.parse(captures[path]).permissions
+        if mode is None:
+            if mask is None:
+                mask = physical.creation_mask()
+            mode = stat.S_IMODE(logical) & ~mask
+        elif isinstance(mode, int) and posix_to_git_mode(mode) != logical:
+            # A logical executable change retains the file's private/ordinary class.
+            mode = stat.S_IMODE(logical) & (0o700 if mode in (0o600, 0o700) else 0o755)
+        if type(mode) is not int:
+            raise InvalidRepositoryStateError(f"Invalid source permissions at {path!r}.")
+        try:
+            modes[path] = physical.check_permissions(path, mode)
+        except ValueError as exc:
+            raise InvalidRepositoryStateError(str(exc)) from exc
+    return modes
+
+
+def plan_workspace_input(
+    store: Store,
+    selected: SelectedWorkspaceTree | None,
+    *,
+    workspace: Path | None = None,
+    adoption: bool = False,
+    restore_attachment_id: str | None = None,
+    restore_mask: int | None = None,
+) -> FrozenWorkspaceInput:
     """Freeze desired state and its independent completed baseline at planning time."""
     baseline_oid, baseline = read_checkpoint(store._repo)
     ground = store._repo.references[store.GROUND_REF].peel(pygit2.Commit)
@@ -301,6 +428,36 @@ def plan_workspace_input(store: Store, selected: SelectedWorkspaceTree | None) -
         raise InvalidRepositoryStateError("Selected workspace resource differs from its completed physical baseline.")
     if selected is not None and (pending := pending_checkout(selected, previous.get("world_oid"))):
         identity["checkout"] = pending
+    original_attachment = getattr(store, "_attachment_id", None)
+    identity["attachment_id"] = restore_attachment_id or original_attachment
+    lineage = tuple(getattr(store, "_attachment_lineage", ()))
+    if original_attachment is not None:
+        lineage += (original_attachment,)
+    if previous.get("attachment_id") not in (*lineage, None) and previous["source_kind"] != "initialized-baseline":
+        raise InvalidRepositoryStateError("Unverified workspace completion attachment.")
+    target = read_tree_files(source_repo, _string(identity, "tree_oid"))
+    adopted_modes: dict[str, int] | None = None
+    absent = _mapping(previous["verified_absent"]).copy()
+    removed = set(_mapping(previous["physical_modes"])) - set(target)
+    if restore_attachment_id is not None:
+        identity["restore"] = True
+        absent = {}
+    elif workspace is not None and (adoption or removed):
+        external = ExternalWorkspace(workspace)
+        tracked = external.tracked_files()
+        if adoption:
+            adopted_modes = {}
+            for path in target:
+                observed = external.read_exact_physical(path)
+                if observed.permissions is None:
+                    raise InvalidRepositoryStateError(f"Missing permissions for adopted file {path!r}.")
+                adopted_modes[path] = observed.permissions
+            removed.update(set(tracked) - set(target))
+        for path in removed:
+            if path in tracked:
+                absent[path] = tracked[path]
+    identity["verified_absent"] = {path: value for path, value in absent.items() if path not in target}
+    identity["physical_modes"] = _planned_modes(previous, identity, target, adopted_modes, lineage, restore_mask)
     return FrozenWorkspaceInput(
         store._repo,
         source_repo,
@@ -319,7 +476,9 @@ def restore_workspace_input(repo: pygit2.Repository, state: dict[str, object]) -
     if metadata.get("predecessor") != baseline_oid:
         raise InvalidRepositoryStateError("Frozen workspace predecessor disagrees with its run.")
     descriptor = {key: metadata[key] for key in ("identity", "scalar_baseline_oid", "scalar_target_oid")}
-    frozen = FrozenWorkspaceInput(repo, repo, baseline_oid, descriptor)
+    frozen = FrozenWorkspaceInput(
+        repo, repo, baseline_oid, descriptor, _string(state, "retention_prefix").split("/")[-1]
+    )
     for key in ("scalar_baseline_oid", "scalar_target_oid"):
         if _string(state, key) != descriptor[key]:
             raise InvalidRepositoryStateError("Frozen scalar cursor disagrees with its workspace input.")
@@ -352,41 +511,77 @@ def restore_workspace_input(repo: pygit2.Repository, state: dict[str, object]) -
     return frozen
 
 
-def classify_physical(workspace: Path, frozen: FrozenWorkspaceInput) -> dict[str, str]:
+def checkpoint_published(repo: pygit2.Repository, state: dict[str, object]) -> bool:
+    """Validate the exact retained input before trusting a published checkpoint."""
+    restore_workspace_input(repo, state)
+    return str(repo.references[WORKSPACE_CHECKPOINT_REF].target) == _string(state, "checkpoint_oid")
+
+
+def classify_physical(
+    workspace: Path,
+    frozen: FrozenWorkspaceInput,
+    *,
+    observed: dict[str, physical.ExactPhysicalState] | None = None,
+    issues: dict[str, str] | None = None,
+    published: bool = False,
+) -> dict[str, str]:
     """Distinguish exact baseline/target paths; ambiguous physical progress refuses."""
     _validate_scalar_cursor(frozen.repo, frozen.descriptor)
     baseline, target = frozen.files()
     external = ExternalWorkspace(workspace)
     blockers = external.git_index_blockers()
     if blockers:
-        raise InvalidRepositoryStateError(f"Refusing to materialize with dirty Git index paths: {blockers[0].path!r}.")
-    states = {}
+        message = (
+            f"Refusing to materialize with dirty Git index paths: {blockers[0].path!r} "
+            f"({blockers[0].reason}). Resolve the index entry before retrying."
+        )
+        if issues is None:
+            raise InvalidRepositoryStateError(message)
+        issues[""] = message
+    states: dict[str, str] = {}
     pending = frozen.checkout()
-    for path in sorted(set(baseline) | set(target) | set(pending)):
-        destination = workspace / path
-        for parent in destination.parents:
-            if parent == workspace:
-                break
-            if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
-                raise InvalidRepositoryStateError(f"Refusing to materialize {path!r}: unsupported physical ancestor.")
+    _, checkpoint = read_checkpoint(frozen.repo, frozen.baseline_oid)
+    original_modes = _physical_modes(_mapping(checkpoint["identity"]), baseline)
+    modes = _physical_modes(frozen.identity, target)
+    paths = set(baseline) | set(target) | set(pending)
+    staging = frozen.staging()
+    try:
+        physical.validate_names(workspace, sorted(paths))
+    except (OSError, ValueError) as exc:
+        raise InvalidRepositoryStateError(f"Cannot represent checkout names: {exc}") from exc
+
+    def classify_path(path: str) -> None:
         exact = external.read_exact_physical(path)
+        if observed is not None:
+            observed[path] = exact
         if exact.is_unsupported:
             raise InvalidRepositoryStateError(
-                f"Refusing to materialize {path!r}: physical path is an unsupported {exact.kind}."
+                f"Refusing to materialize {path!r}: physical path is an unsupported {exact.kind}. {exact.detail or ''}"
             )
         old = baseline[path][:2] if path in baseline else None
         new = target[path][:2] if path in target else None
-        if exact.file_tuple == new:
+        matched = exact.file_tuple == new and exact.permissions == modes.get(path)
+        if published and issues is not None:
+            if not matched:
+                issues[path] = f"Checkout drift at {path!r} after verified file completion. Preserve the later edit."
+            states[path] = "completed"
+            return
+        if matched:
             states[path] = "target"
         elif path in pending:
-            if not pending[path].matches(exact.file_tuple):
+            if not pending[path].matches(exact.file_tuple) or pending[path].permissions != exact.permissions:
                 raise InvalidRepositoryStateError(
                     f"Refusing to materialize {path!r}: local file changed after its reviewed checkout observation. "
                     "Preserve subsequent edits and restore the reviewed file before retrying."
                 )
             states[path] = "baseline"
-        elif exact.file_tuple == old:
+        elif exact.file_tuple == old and exact.permissions == original_modes.get(path):
             states[path] = "baseline"
+        elif exact.file_tuple in (old, new) and exact.permissions is not None:
+            raise InvalidRepositoryStateError(
+                f"Refusing to materialize {path!r}: permissions {exact.permissions:04o} differ from the saved mode. "
+                "Preserve your changes and verify the file permissions before retrying."
+            )
         else:
             if old is None:
                 raise InvalidRepositoryStateError(
@@ -399,40 +594,50 @@ def classify_physical(workspace: Path, frozen: FrozenWorkspaceInput) -> dict[str
                 f"({kind}). Review the local change before retrying. Preserve your edits outside the project "
                 "before restoring any original file and mode."
             )
+        if path in pending or old != new:
+            staging.check(
+                workspace,
+                path,
+                observed=exact,
+                matched=matched,
+                data=new[0] if new is not None else None,
+                mode=modes.get(path),
+            )
+
+    for path in sorted(paths):
+        try:
+            classify_path(path)
+        except InvalidRepositoryStateError as exc:
+            if issues is None:
+                raise
+            states[path] = "unknown" if isinstance(exc, UncertainFileAttemptError) else "blocked"
+            issues[path] = str(exc)
     return states
 
 
-def apply_workspace(workspace: Path, frozen: FrozenWorkspaceInput) -> None:
+def apply_workspace(workspace: Path, frozen: FrozenWorkspaceInput, *, run_directory: Path | None = None) -> None:
     """Replay remaining baseline paths using atomic content-and-mode replacement."""
-    states = classify_physical(workspace, frozen)
+    if frozen.identity.get("restore") is True:
+        raise InvalidRepositoryStateError("Restore requires a verified exclusive destination and render grant.")
+    observed: dict[str, physical.ExactPhysicalState] = {}
+    states = classify_physical(workspace, frozen, observed=observed)
     _, target = frozen.files()
+    modes = _physical_modes(frozen.identity, target)
+    staging = frozen.staging()
+    if run_directory is not None and run_directory != staging.directory:
+        raise InvalidRepositoryStateError("Frozen workspace run directory disagrees with its operation.")
     for change in frozen.changes():
         if states[change.path] == "target":
             continue
-        destination = workspace / change.path
-        if change.path not in target:
-            destination.unlink()
-            parent = destination.parent
-            while parent != workspace:
-                try:
-                    parent.rmdir()
-                except OSError:
-                    break
-                parent = parent.parent
-            continue
-        content, mode, _oid = target[change.path]
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        temporary = destination.with_name(f".vcscore-materializing-{uuid.uuid4().hex}")
-        try:
-            temporary.write_bytes(content)
-            temporary.chmod(stat.S_IMODE(mode))
-            temporary.replace(destination)
-        finally:
-            temporary.unlink(missing_ok=True)
+        value = target.get(change.path)
+        staging.write(workspace, observed[change.path], value[0] if value is not None else None, modes.get(change.path))
 
 
 def verify_workspace(workspace: Path, frozen: FrozenWorkspaceInput) -> None:
     """Verify the entire frozen workspace target before declaring completion."""
+    if frozen.identity.get("restore") is True:
+        verify_restore(workspace, frozen)
+        return
     if any(state != "target" for state in classify_physical(workspace, frozen).values()):
         raise InvalidRepositoryStateError(
             "Original workspace materialization target is physically incomplete. "
@@ -450,13 +655,11 @@ def complete_workspace(repo: pygit2.Repository, state: dict[str, object], worksp
 
 def verify_completed_workspace(repo: pygit2.Repository, state: dict[str, object], workspace: Path) -> bool:
     """Prove completion after partial artifact cleanup; never infer missing input before publication."""
-    frozen = restore_workspace_input(repo, state)
-    if str(repo.references[WORKSPACE_CHECKPOINT_REF].target) != _string(state, "checkpoint_oid") or str(
+    del workspace
+    restore_workspace_input(repo, state)
+    return str(repo.references[WORKSPACE_CHECKPOINT_REF].target) == _string(state, "checkpoint_oid") and str(
         repo.references["refs/vcscore/materialized"].target
-    ) != _string(state, "scalar_target_oid"):
-        return False
-    verify_workspace(workspace, frozen)
-    return True
+    ) == _string(state, "scalar_target_oid")
 
 
 def release_run_retention(repo_path: str, run_id: str) -> None:
@@ -465,7 +668,7 @@ def release_run_retention(repo_path: str, run_id: str) -> None:
     read_checkpoint(repo)
     prefix = f"refs/vcscore/materialization-runs/{run_id}/"
     for ref in tuple(repo.references):
-        if ref.startswith(prefix):
+        if ref in {prefix + "workspace", prefix + "scalar_baseline_oid", prefix + "scalar_target_oid"}:
             repo.references[ref].delete()
 
 
@@ -476,7 +679,7 @@ def acknowledge_initial_adoption(store: Store, workspace: Path) -> None:
     _, checkpoint = read_checkpoint(store._repo)
     identity = _mapping(checkpoint["identity"])
     selected = VcsCore(str(workspace), store=store)._selected_workspace_tree()
-    frozen = plan_workspace_input(store, selected)
+    frozen = plan_workspace_input(store, selected, workspace=workspace, adoption=True)
     if identity["source_kind"] != "initialized-baseline":
         # A retry may observe the exact checkpoint before or after the
         # independent scalar cursor update. Reverify all adopted files.
@@ -488,3 +691,119 @@ def acknowledge_initial_adoption(store: Store, workspace: Path) -> None:
     _copy_tree(frozen.source_repo, frozen.repo, _string(frozen.identity, "tree_oid"))
     oid = _write_checkpoint(frozen.repo, frozen.descriptor, predecessor=frozen.baseline_oid)
     create_or_update_reference(frozen.repo, WORKSPACE_CHECKPOINT_REF, pygit2.Oid(hex=oid), force=True)
+
+
+def preflight_restore(destination: Path, frozen: FrozenWorkspaceInput) -> None:
+    """Check destination capabilities before the restore owner reserves a name."""
+    if frozen.identity.get("restore") is not True or not frozen.identity.get("attachment_id"):
+        raise InvalidRepositoryStateError("A restore needs frozen successor attachment evidence.")
+    _validate_scalar_cursor(frozen.repo, frozen.descriptor)
+    targets = frozen.target_modes()
+    try:
+        root = destination.parent
+        name_limit = os.pathconf(root, "PC_NAME_MAX")
+        path_limit = os.pathconf(root, "PC_PATH_MAX")
+        physical.validate_names(root, (destination.name + "/" + path for path in sorted(targets)))
+        staging = root / (".vcs-core-restore-restore-" + "0" * 32)
+        # Git and the control plane use absolute names for directory discovery
+        # and readback. File replacement itself uses a short relative sibling.
+        candidates = [
+            *(destination / target for target in targets),
+            destination / ".git/vcs-core/projects" / ("0" * 64),
+            destination / ".git/vcs-core/pending-restore",
+            staging / ".git/vcs-core/pending-restore",
+        ]
+        for candidate in candidates:
+            relative = candidate.relative_to(root)
+            if name_limit > 0 and any(len(os.fsencode(part)) > name_limit for part in relative.parts):
+                raise ValueError(f"{relative!s} exceeds the {name_limit}-byte component limit")
+            if path_limit > 0 and len(os.fsencode(candidate)) >= path_limit:
+                raise ValueError(f"{relative!s} exceeds the {path_limit}-byte path limit at this destination")
+    except (OSError, ValueError) as exc:
+        raise InvalidRepositoryStateError(f"Cannot represent the full restore at {destination}. {exc}") from exc
+
+
+def _restore_inventory(destination: Path, expected: set[str]) -> None:
+    """Reject additional occupants, including empty directories and ignored names."""
+    dirs = {parent.as_posix() for name in expected for parent in Path(name).parents if parent.parts}
+
+    def walk(parent: int, prefix: str) -> None:
+        for name in os.listdir(parent):
+            path = prefix + name
+            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if path == ".git" and stat.S_ISDIR(info.st_mode):
+                continue
+            if path in dirs and stat.S_ISDIR(info.st_mode):
+                child = os.open(name, physical.DIRECTORY, dir_fd=parent)
+                try:
+                    walk(child, path + "/")
+                finally:
+                    os.close(child)
+            elif path not in expected or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise InvalidRepositoryStateError(f"Unexpected restore occupant {path!r}. Preserve it before retrying.")
+
+    root = os.open(destination, physical.DIRECTORY)
+    try:
+        walk(root, "")
+    finally:
+        os.close(root)
+
+
+def _restore_assessment(destination: Path, frozen: FrozenWorkspaceInput) -> dict[str, physical.ExactPhysicalState]:
+    preflight_restore(destination, frozen)
+    external = ExternalWorkspace(destination)
+    if external.git_workspace is None or external.git_workspace.root != destination.resolve():
+        raise InvalidRepositoryStateError("Missing fresh Git worktree at the restore destination.")
+    if not pygit2.Repository(str(destination)).head_is_unborn or external.git_index_blockers():
+        raise InvalidRepositoryStateError(
+            "Restore requires an unborn HEAD and empty Git index. Preserve any Git edits."
+        )
+    _, target = frozen.files()
+    modes = _physical_modes(frozen.identity, target)
+    missing: dict[str, physical.ExactPhysicalState] = {}
+    staging = frozen.staging()
+    expected = set(target)
+    for path, (data, logical, _) in target.items():
+        exact = external.read_exact_physical(path)
+        matched = exact.file_tuple == (data, logical) and exact.permissions == modes[path]
+        if not matched and exact.kind != "absent":
+            raise InvalidRepositoryStateError(
+                f"Unexpected restore file or permissions at {path!r}. Preserve later work before retrying."
+            )
+        attempt = staging.read(path)
+        if matched and (
+            attempt is None
+            or attempt.phase not in {"ready", "complete"}
+            or exact.identity is None
+            or exact.identity[:2] != attempt.staging
+        ):
+            raise InvalidRepositoryStateError(f"Cannot prove this restore wrote {path!r}. Preserve the occupant.")
+        temporary = staging.check(destination, path, observed=exact, matched=matched, data=data, mode=modes[path])
+        if temporary is not None:
+            expected.add(temporary.relative_to(destination).as_posix())
+        if not matched:
+            missing[path] = exact
+    _restore_inventory(destination, expected)
+    return missing
+
+
+def render_restore(destination: Path, frozen: FrozenWorkspaceInput, *, run_directory: Path) -> None:
+    """Render the whole selection after the caller's durable exclusive grant."""
+    staging = frozen.staging()
+    if run_directory != staging.directory:
+        raise InvalidRepositoryStateError("Restore staging must belong to the original frozen operation.")
+    missing = _restore_assessment(destination, frozen)
+    if missing and read_checkpoint_identity(frozen.repo)[0] != frozen.baseline_oid:
+        raise InvalidRepositoryStateError("Restore completion ended file-writing authority.")
+    _, target = frozen.files()
+    modes = _physical_modes(frozen.identity, target)
+    for path in sorted(missing):
+        staging.write(destination, missing[path], target[path][0], modes[path])
+    verify_restore(destination, frozen)
+
+
+def verify_restore(destination: Path, frozen: FrozenWorkspaceInput) -> None:
+    """Verify the exact restored tree without inferring completion from the delta."""
+    missing = _restore_assessment(destination, frozen)
+    if missing:
+        raise InvalidRepositoryStateError(f"Restore is incomplete. Missing {next(iter(missing))!r}.")

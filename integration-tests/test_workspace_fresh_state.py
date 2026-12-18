@@ -52,27 +52,33 @@ def test_unknown_schema_preserves_store_and_project(
     monkeypatch.chdir(root)
     monkeypatch.setenv("SHEPHERD_INTERPRETER_LAYERS", str(tmp_path / "missing"))
     (root / "keep.txt").write_text("keep\n")
-    initialize_workspace(root, adopt="worktree")
+    setup = initialize_workspace(root, adopt="worktree", require_git=True, init_git=True)
+    assert setup.location
     if schema == "task ledger":
         _select_unknown_task_schema(root, monkeypatch)
     else:
-        path = root / ".vcscore/world-vectors/world-stores.json"
+        path = setup.location / "world-vectors/world-stores.json"
         config = json.loads(path.read_bytes())
         config["schema"] = "test/unknown-installation"
         path.write_text(json.dumps(config))
-    before = _inventory(root)
-    assert ".git" not in before
+
+    def snapshot():
+        return _inventory(root), _inventory(setup.location.parent)
+
+    before = snapshot()
+    assert ".git" in before[0]
+    assert ".vcscore" not in before[0]
     message = f"unsupported {schema} schema"
     for activate in (False, True):
         with pytest.raises(WorkspaceInitError, match=message + ".*fresh directory"):
             sp.open(root, activate=activate)
-        assert _inventory(root) == before
+        assert snapshot() == before
     with pytest.raises(WorkspaceInitError, match=message):
         initialize_workspace(root)
-    assert _inventory(root) == before
+    assert snapshot() == before
     for args in (["init"], ["doctor", "--json"], ["task", "list"], ["run", "list"]):
         result = CliRunner().invoke(main, args)
         assert result.exit_code == 1, (args, result.output, result.exception)
         assert message in result.output, result.output
         assert "fresh directory" in result.output, result.output
-        assert _inventory(root) == before
+        assert snapshot() == before

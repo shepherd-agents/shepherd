@@ -175,6 +175,7 @@ def _workspace(blocker=None):
         tasks=SimpleNamespace(list=lambda: ()),
         git_repo=lambda: object(),
         mg=SimpleNamespace(
+            workspace_id=None,
             query_readiness=lambda request: SimpleNamespace(
                 allowed=request.command == "shepherd.run" and blocker != "journal"
             ),

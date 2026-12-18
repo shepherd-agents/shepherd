@@ -45,9 +45,12 @@ def _validated_retained_run_output_settlement_request(
         raise WorkspaceControlError("run-output settlement currently requires a tree materialization")
     identity = ref.identity
     parent = _live_parent_scope_for_run_output(workspace.mg, ref)
+    current = output._validated_current_output("settlement")
+    if current.state != "unconsumed":
+        raise WorkspaceControlError(f"run-output settlement requires an unconsumed output; got {current.state!r}")
     return _RetainedRunOutputSettlementRequest(
-        output=ref,
-        handle=_retained_workspace_handle_for_run_output(ref),
+        output=current.ref,
+        handle=_retained_workspace_handle_for_run_output(current.ref),
         parent=parent,
         binding=identity.binding,
     )

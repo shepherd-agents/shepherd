@@ -32,6 +32,8 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
+import threading
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -39,11 +41,11 @@ from typing import Any, cast
 
 import pygit2
 
+from vcs_core._errors import InvalidRepositoryStateError
 from vcs_core._pygit2_helpers import (
     lookup_path,
     require_object,
     require_tree,
-    topological_commits,
     tree_entry_id,
 )
 from vcs_core.types import FileChange, WorkspaceChange, normalize_git_filemode
@@ -267,18 +269,30 @@ def create_signature(scope_name: str = "init") -> pygit2.Signature:
     return pygit2.Signature("vcscore", f"vcscore@{scope_name}", int(time.time()), 0)
 
 
+def causal_interval(
+    repo: pygit2.Repository,
+    ancestor: pygit2.Commit,
+    descendant: pygit2.Commit,
+) -> tuple[pygit2.Commit, ...]:
+    """All commits in target ^baseline, with each parent before its children."""
+    from vcs_core._errors import InvalidRepositoryStateError
+
+    if ancestor.id == descendant.id:
+        return ()
+    if not repo.descendant_of(descendant.id, ancestor.id):
+        raise InvalidRepositoryStateError("Materialized baseline is not reachable from the selected target.")
+    walk = repo.walk(descendant.id, cast("Any", pygit2.GIT_SORT_TOPOLOGICAL | pygit2.GIT_SORT_REVERSE))
+    walk.hide(ancestor.id)
+    return tuple(walk)
+
+
 def count_between(
     repo: pygit2.Repository,
     ancestor: pygit2.Commit,
     descendant: pygit2.Commit,
 ) -> int:
-    """Count commits between ancestor and descendant (exclusive of ancestor)."""
-    count = 0
-    for commit in topological_commits(repo, descendant.id):
-        if commit.id == ancestor.id:
-            break
-        count += 1
-    return count
+    """Count the same complete interval consumed by planning and verification."""
+    return len(causal_interval(repo, ancestor, descendant))
 
 
 def diff_workspace_trees(
@@ -334,3 +348,64 @@ def read_effect_json(
         return cast("dict[str, Any]", json.loads(meta_blob.data.decode()))
     except (KeyError, json.JSONDecodeError):
         return {}
+
+
+_REPO_MUTATION_LOCKS_GUARD = threading.Lock()
+_REPO_MUTATION_LOCKS: dict[str, threading.RLock] = {}
+
+
+def repo_mutation_lock(repo_path: str) -> threading.RLock:
+    """Serialize in-process mutation across all handles of the same repository."""
+    canonical_path = os.path.realpath(os.path.abspath(repo_path))
+    with _REPO_MUTATION_LOCKS_GUARD:
+        lock = _REPO_MUTATION_LOCKS.get(canonical_path)
+        if lock is None:
+            lock = threading.RLock()
+            _REPO_MUTATION_LOCKS[canonical_path] = lock
+        return lock
+
+
+def ensure_alternates(repo: pygit2.Repository, repo_path: Path, source_repo_path: Path) -> pygit2.Repository:
+    """Configure ``objects/info/alternates`` so ``repo`` can read source ODB.
+
+    libgit2 caches the alternates list at first object access, so this function
+    writes the alternates entry idempotently and returns a freshly-opened
+    repository handle that will discover the new alternate on its next ODB
+    lookup. The original ``repo`` handle remains valid for the caller's
+    bookkeeping but should not be used for object reads that depend on the
+    alternate.
+    """
+    source_objects = (source_repo_path / "objects").resolve()
+    if not source_objects.is_dir():
+        raise InvalidRepositoryStateError(
+            f"shared object repo does not contain an objects directory: {source_repo_path}"
+        )
+    alternates_path = Path(repo.path) / "objects" / "info" / "alternates"
+    alternates_path.parent.mkdir(parents=True, exist_ok=True)
+    desired_line = str(source_objects)
+    existing_lines: list[str] = []
+    if alternates_path.exists():
+        existing_lines = [
+            line.strip() for line in alternates_path.read_text(encoding="utf-8").splitlines() if line.strip()
+        ]
+        if desired_line in existing_lines:
+            return repo
+    new_lines = [*existing_lines, desired_line]
+    alternates_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    # Re-open so libgit2 discovers the new alternate entry on its next lookup.
+    return pygit2.Repository(str(repo_path))
+
+
+def open_existing_bare(repo_path: str) -> pygit2.Repository:
+    """Require an existing bare repository without initializing it."""
+    if not os.path.exists(repo_path):  # noqa: PTH110
+        raise FileNotFoundError(f"{repo_path} is not a vcs-core repository. Run `vcs-core init` first.")
+    try:
+        repo = pygit2.Repository(repo_path)
+    except (pygit2.GitError, KeyError, ValueError) as exc:
+        raise InvalidRepositoryStateError(
+            f"{repo_path} is not an initialized vcs-core repository. Run `vcs-core init` first."
+        ) from exc
+    if not repo.is_bare:
+        raise InvalidRepositoryStateError(f"{repo_path} is not a bare vcs-core repository. Run `vcs-core init` first.")
+    return repo

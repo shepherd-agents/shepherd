@@ -23,30 +23,58 @@ from __future__ import annotations
 
 import contextlib
 import os
-import tempfile
+import re
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
 from vcs_core._errors import ActivationError
+from vcs_core._host_locks import WorkspaceBusyError, publication_lock
+from vcs_core._posix_primitives import process_identity, publish_bytes, read_owned_file
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-try:  # psutil is not a declared dependency; the lock degrades safely without it.
-    import psutil
-except ImportError:  # pragma: no cover - exercised only where psutil is absent
-    psutil = None
+    from vcs_core.vcscore import VcsCore
 
 
 class _LockHolder(NamedTuple):
     pid: int
-    start_time: str | None  # recorded process create-time; None for a legacy/psutil-less writer
+    start_time: str | None  # None means the holder cannot be reclaimed by PID reuse.
     age: float
 
 
+def claim_execution_session(owner: VcsCore) -> None:
+    """Prove the current attachment immediately before taking runtime ownership."""
+    from vcs_core._host_locks import installation_lock
+    from vcs_core._installation import open_installation, verify_attachment
+    from vcs_core._workspace_association import discover_workspace
+
+    item = owner.store._installation
+    if item is None:
+        acquire_session_lock(owner._repo_path, owner._session_id)
+        return
+    with installation_lock(item.root):
+        current = open_installation(item.workspace_id)
+        if (
+            current.root != item.root
+            or item.attachment is None
+            or current.record.active_attachment != item.record.active_attachment
+            or current.record.pending_restore is not None
+            or current.record.pending_disposal is not None
+        ):
+            raise ActivationError("Workspace is detached or has moved. Reopen it before activating.")
+        try:
+            location = discover_workspace(item.attachment.project)
+            if location is None or verify_attachment(current, location).attachment != item.attachment:
+                raise ActivationError("Workspace attachment changed. Reopen it before activating.")
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise ActivationError("Cannot verify workspace attachment. Reopen it before activating.") from exc
+        acquire_session_lock(owner._repo_path, owner._session_id)
+
+
 def acquire_session_lock(repo_path: str, session_id: str) -> None:
-    """Acquire the cross-process lock on the ``.vcscore/`` repository.
+    """Acquire the cross-process lock on the resolved repository.
 
     Uses a short exclusive guard and complete atomic claim. The record contains the session
     id, PID, timestamp, and (best-effort) process start time. A pre-existing lock is
@@ -60,7 +88,7 @@ def acquire_session_lock(repo_path: str, session_id: str) -> None:
             if not _holder_is_gone(holder):
                 raise ActivationError(
                     f"Repository locked by session (PID {holder.pid}, held {holder.age:.0f}s). "
-                    f"Another session is active. If you are certain that process is gone, remove {lock_path}."
+                    "Another session is active or ownership is uncertain. Inspect it before retrying."
                 )
             lock_path.unlink()
         _claim_lock(lock_path, session_id)
@@ -71,7 +99,7 @@ def release_session_lock(repo_path: str, session_id: str) -> None:
     with _session_lock_guard(repo_path, blocking=True):
         lock = Path(repo_path) / "session.lock"
         with contextlib.suppress(FileNotFoundError):
-            held_session_id = lock.read_text().split("\n", 1)[0]
+            held_session_id = read_owned_file(lock, maximum=8192).decode().split("\n", 1)[0]
             if held_session_id == session_id:
                 lock.unlink()
 
@@ -79,32 +107,16 @@ def release_session_lock(repo_path: str, session_id: str) -> None:
 @contextlib.contextmanager
 def _session_lock_guard(repo_path: str, *, blocking: bool) -> Iterator[None]:
     """Serialize ownership updates on one stable inode, including foreign release."""
-    import fcntl
-
-    path = Path(repo_path) / "session.lock.guard"
-    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-    with os.fdopen(fd, "a+b") as stream:
-        try:
-            fcntl.flock(stream, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
-        except BlockingIOError:
-            raise ActivationError("Repository session ownership is being updated. Retry activation.") from None
-        try:
+    try:
+        with publication_lock(Path(repo_path) / "session.lock.guard", blocking=blocking):
             yield
-        finally:
-            fcntl.flock(stream, fcntl.LOCK_UN)
+    except WorkspaceBusyError:
+        raise ActivationError("Repository session ownership is being updated. Retry activation.") from None
 
 
 def _claim_lock(path: Path, session_id: str) -> None:
     """Expose only complete ownership bytes; abandoned temporary files grant nothing."""
-    fd, temporary = tempfile.mkstemp(prefix=".session-claim-", dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(_lock_payload(session_id))
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.link(temporary, path)
-    finally:
-        Path(temporary).unlink()
+    publish_bytes(path, _lock_payload(session_id), exclusive=True)
 
 
 def _lock_payload(session_id: str) -> bytes:
@@ -119,9 +131,14 @@ def _lock_payload(session_id: str) -> bytes:
 
 def _read_lock(lock_path: str) -> _LockHolder:
     """Read a lock file into a holder record (tolerant of the legacy 3-line format)."""
-    lines = Path(lock_path).read_text().strip().split("\n")
-    pid = int(lines[1])
-    age = time.time() - float(lines[2])
+    try:
+        lines = read_owned_file(Path(lock_path), maximum=8192).decode().strip().split("\n")
+        if len(lines) not in (3, 4) or not lines[0] or not 0 < int(lines[1]) < 2**31:
+            raise ValueError("invalid lock fields")
+        pid = int(lines[1])
+        age = time.time() - float(lines[2])
+    except (OSError, ValueError) as exc:
+        raise ActivationError("Cannot verify the existing session record. Preserve it and inspect ownership.") from exc
     start_time = lines[3] if len(lines) > 3 and lines[3] else None
     return _LockHolder(pid=pid, start_time=start_time, age=age)
 
@@ -136,22 +153,21 @@ def _holder_is_gone(holder: _LockHolder) -> bool:
     """
     if not _pid_alive(holder.pid):
         return True
-    if holder.start_time is None:
-        return False  # no recorded identity to check against -> assume live (never steal)
+    if holder.start_time is None or not re.fullmatch(
+        r"(?:[0-9]+\.[0-9]{6}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9]+)",
+        holder.start_time,
+    ):
+        return False  # Malformed or missing start evidence cannot authorize reclamation.
     current = _process_start_time(holder.pid)
-    if current is None:
+    if current is None or (":" in current) != (":" in holder.start_time):
         return False  # cannot verify the identity now -> assume live
     return current != holder.start_time  # start-time mismatch -> PID reused -> holder gone
 
 
 def _process_start_time(pid: int) -> str | None:
     """Best-effort, stable process creation-time string; ``None`` if unknowable."""
-    if psutil is None:
-        return None
-    try:
-        return repr(psutil.Process(pid).create_time())
-    except Exception:  # noqa: BLE001 - a process we cannot inspect -> identity unknowable
-        return None
+    identity = process_identity(pid)
+    return identity.started if identity else None
 
 
 def _pid_alive(pid: int) -> bool:
@@ -162,4 +178,5 @@ def _pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True  # Process exists but we can't signal it
-    return True
+    identity = process_identity(pid)
+    return identity is None or not identity.zombie

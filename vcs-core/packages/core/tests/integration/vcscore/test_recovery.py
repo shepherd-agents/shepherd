@@ -974,7 +974,9 @@ def test_archive_orphaned_scopes(workspace: Path) -> None:
     m1 = VcsCore(str(workspace))
     m1.activate()
     task = m1.fork(m1.ground, "task-archive-cleanup")
-    m1._pipeline.record_one(EffectRecord(effect_type="Test", metadata={}), substrate="agent")
+    m1._pipeline.record_one(
+        EffectRecord(effect_type="Marker", metadata={"label": "archive-cleanup"}), substrate="marker"
+    )
     m1.merge(task, m1.ground)
     m1.fork(m1.ground, "task-orphan-cleanup")
     m1.deactivate()
@@ -988,7 +990,8 @@ def test_archive_orphaned_scopes(workspace: Path) -> None:
     assert len(m2._orphaned_refs) == 0
 
     plan = m2.push()
-    assert plan.commits_ahead >= 0
+    assert plan.commits_ahead > 0
+    assert m2.push().total_operations == 0
     m2.deactivate()
 
 

@@ -32,22 +32,48 @@ class CheckoutRequirement:
 
     path: str
     digest: str
+    permissions: int
+    attachment_id: str | None
 
     def to_json(self) -> dict[str, object]:
-        return {"path": self.path, "digest": self.digest, "mode": int(pygit2.GIT_FILEMODE_BLOB)}
+        return {
+            "path": self.path,
+            "digest": self.digest,
+            "mode": int(pygit2.GIT_FILEMODE_BLOB),
+            "permissions": self.permissions,
+            "attachment_id": self.attachment_id,
+        }
 
     @classmethod
     def parse(cls, value: object) -> CheckoutRequirement:
         if isinstance(value, dict):
             path, digest = value.get("path"), value.get("digest")
-            if isinstance(path, str) and isinstance(digest, str):
+            permissions = value.get("permissions")
+            attachment = value.get("attachment_id")
+            if (
+                isinstance(path, str)
+                and isinstance(digest, str)
+                and type(permissions) is int
+                and permissions in {0o600, 0o644}
+                and (
+                    attachment is None or (isinstance(attachment, str) and re.fullmatch("att-[0-9a-f]{32}", attachment))
+                )
+            ):
                 try:
                     _regular_file.validate_path(path)
-                    if value == cls(path, digest).to_json() and re.fullmatch("sha256:[0-9a-f]{64}", digest):
-                        return cls(path, digest)
+                    if value == cls(path, digest, permissions, attachment).to_json() and re.fullmatch(
+                        "sha256:[0-9a-f]{64}", digest
+                    ):
+                        return cls(path, digest, permissions, attachment)
                 except ValueError:
                     pass
         raise InvalidRepositoryStateError("Invalid local workspace checkout requirement.")
+
+    def verify_attachment(self, current: str | None, lineage: tuple[str, ...]) -> None:
+        if self.attachment_id != current and (
+            current is None or self.attachment_id is None or self.attachment_id not in lineage
+        ):
+            raise InvalidRepositoryStateError("Local checkout observation belongs to an unverified attachment.")
 
     def matches(self, file: tuple[bytes, int] | None) -> bool:
         return file is not None and file[1] == pygit2.GIT_FILEMODE_BLOB and _regular_file.digest(file[0]) == self.digest
@@ -78,6 +104,7 @@ def checkout_transition(
     if not isinstance(request, dict) or "checkout" not in request:
         return {}
     requirement = CheckoutRequirement.parse(request["checkout"])
+    requirement.verify_attachment(getattr(store, "_attachment_id", None), getattr(store, "_attachment_lineage", ()))
     if (
         request.get("creation") != scope.creation_oid
         or request.get("parent") != retained.loaded.handoff.parent_ref

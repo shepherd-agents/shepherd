@@ -104,7 +104,12 @@ def _locate_config_files(workspace: str) -> list[tuple[str, Path]]:
     files.append(("project", project_config))
 
     # Repo config (local, gitignored)
-    repo_config = Path(workspace) / ".vcscore" / "config.toml"
+    from vcs_core._project_storage import repository_path
+
+    try:
+        repo_config = repository_path(workspace) / "config.toml"
+    except FileNotFoundError:
+        return files
     files.append(("repo", repo_config))
 
     return files

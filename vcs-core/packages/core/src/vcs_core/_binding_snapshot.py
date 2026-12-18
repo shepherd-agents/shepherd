@@ -2,20 +2,23 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import re
 import shutil
 import tempfile
 import threading
 import uuid
+from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Literal, Self, overload
 
 import pygit2
 
 from vcs_core._errors import VcsCoreError
 from vcs_core._patch_manager import trusted_host_file_io
+from vcs_core.store import GROUND_REF
 from vcs_core.types import SelectedBindingRevision
 
 if TYPE_CHECKING:
@@ -24,8 +27,10 @@ if TYPE_CHECKING:
     from vcs_core._file_image import FileImageManifest
     from vcs_core._image_request import StoredFileImage
     from vcs_core._shared_runtime_cache import SharedRuntimeLease
+    from vcs_core._substrate_store import SubstrateStore
     from vcs_core._world_storage_manager import WorldStorageManager
     from vcs_core._world_types import SubstrateHead
+    from vcs_core.types import ScopeInfo
 
 
 class BindingSnapshotCleanupError(VcsCoreError, RuntimeError):
@@ -36,12 +41,11 @@ class BindingSnapshotCleanupError(VcsCoreError, RuntimeError):
         self.snapshot = snapshot
 
 
-class BindingSnapshot:
-    """Read ownership bound to one world; no publication or preparation authority.
+class ReadOnlyBindingSnapshot:
+    """Selected facts from one captured world without pins, publication or materialization.
 
-    Values returned by reads are fresh trees. Closing releases only this reader's
-    pins; durable world/artifact retention is unchanged. Lost readers leave pins
-    retained until an explicit retention policy can reconcile them.
+    The caller must keep installation read ownership through close. An unavailable
+    revision is a failed read. Never fall back to a newer selection.
     """
 
     def __init__(self, manager: WorldStorageManager, world_oid: str | None, bindings: tuple[str, ...]) -> None:
@@ -58,11 +62,102 @@ class BindingSnapshot:
         self._heads: dict[str, SubstrateHead] = (
             {} if world_oid is None else manager.read_world(world_oid).snapshot.by_binding()
         )
+        self._closed = False
+        self._lock = threading.RLock()
+
+    @property
+    def world_oid(self) -> str | None:
+        """The authority resolved at construction, including the empty-world case."""
+        return self._world_oid
+
+    @property
+    def revisions(self) -> Mapping[str, SelectedBindingRevision | None]:
+        """Return a fresh selected revision tree for every requested binding."""
+        return {binding: self.read_selected(binding) for binding in self._bindings}
+
+    def _require_open(self, binding: str) -> SubstrateHead | None:
+        if self._closed:
+            raise ValueError("binding snapshot is closed")
+        if binding not in self._bindings:
+            raise ValueError("binding was not requested by this snapshot")
+        return self._heads.get(binding)
+
+    def read_selected(self, binding: str) -> SelectedBindingRevision | None:
+        """Read the captured selected head without consulting current authority."""
+        with self._lock:
+            selected = self._require_open(binding)
+            if selected is None:
+                return None
+            return SelectedBindingRevision(
+                binding,
+                selected.store_id,
+                selected.resource_id,
+                selected.head,
+                self._verified_store(selected.store_id, selected.resource_id, selected.head).read_revision_payload(
+                    selected.head
+                ),
+            )
+
+    def read_json_entry(self, binding: str, path: str) -> dict[str, object] | None:
+        """Read an addressable fact under this snapshot's retained selected revision."""
+        with self._lock:
+            selected = self.read_selected(binding)
+            if selected is None:
+                return None
+            return self._manager.store(selected.store_id).read_revision_json_entry(selected.head, path)
+
+    def read_raw_entry(self, binding: str, path: str, *, maximum: int) -> bytes:
+        """Read a bounded regular Git blob from the selected structured revision."""
+        from vcs_core._raw_file_content import MAX_RAW_FILE_BYTES, file_path
+        from vcs_core._stored_file_image import _bounded_blob
+
+        file_path(path)
+        if not path.startswith("data/") or type(maximum) is not int or not 0 <= maximum <= MAX_RAW_FILE_BYTES:
+            raise ValueError("raw entry requires a bounded data path")
+        with self._lock:
+            selected = self._require_open(binding)
+            if selected is None:
+                raise ValueError("raw entry has no selected binding")
+            store = self._manager.store(selected.store_id)
+            if store.read_revision_metadata(selected.head).byte_authority != "structured-tree":
+                raise ValueError("raw entry requires a structured revision")
+            return _bounded_blob(store, selected.head, path, maximum)
+
+    def _verified_store(self, store_id: str, resource_id: str, head: str) -> SubstrateStore:
+        store = self._manager.store(store_id)
+        if store.identity.resource_id != resource_id:
+            raise ValueError("snapshot store identity changed")
+        if store.read_revision_metadata(head).resource_id != resource_id:
+            raise ValueError("revision belongs to another resource")
+        return store
+
+    def close(self) -> None:
+        """Drop read access without touching the store."""
+        with self._lock:
+            self._closed = True
+
+    def __enter__(self) -> Self:
+        if self._closed:
+            raise ValueError("binding snapshot is closed")
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+
+class BindingSnapshot(ReadOnlyBindingSnapshot):
+    """Read ownership bound to one world; no publication or preparation authority.
+
+    Values returned by reads are fresh trees. Closing releases only this reader's
+    pins; durable world/artifact retention is unchanged. Lost readers leave pins
+    retained until an explicit retention policy can reconcile them.
+    """
+
+    def __init__(self, manager: WorldStorageManager, world_oid: str | None, bindings: tuple[str, ...]) -> None:
+        super().__init__(manager, world_oid, bindings)
         self._prefix = "refs/vcscore/readers/" + uuid.uuid4().hex
         self._pins: dict[tuple[str, str], str] = {}
         self._materializations: set[Path] = set()
-        self._closed = False
-        self._lock = threading.RLock()
         try:
             for binding in bindings:
                 selected = self._heads.get(binding)
@@ -92,23 +187,6 @@ class BindingSnapshot:
                     raise primary from cleanup
                 raise cleanup from primary
             raise
-
-    @property
-    def world_oid(self) -> str | None:
-        """The authority resolved at construction, including the empty-world case."""
-        return self._world_oid
-
-    @property
-    def revisions(self) -> Mapping[str, SelectedBindingRevision | None]:
-        """Return a fresh selected revision tree for every requested binding."""
-        return {binding: self.read_selected(binding) for binding in self._bindings}
-
-    def _require_open(self, binding: str) -> SubstrateHead | None:
-        if self._closed:
-            raise ValueError("binding snapshot is closed")
-        if binding not in self._bindings:
-            raise ValueError("binding was not requested by this snapshot")
-        return self._heads.get(binding)
 
     def _retain(self, store_id: str, head: str) -> None:
         key = store_id, head
@@ -143,45 +221,6 @@ class BindingSnapshot:
                 raise primary from observed
             raise
 
-    def read_selected(self, binding: str) -> SelectedBindingRevision | None:
-        """Read the captured selected head without consulting current authority."""
-        with self._lock:
-            selected = self._require_open(binding)
-            if selected is None:
-                return None
-            return SelectedBindingRevision(
-                binding,
-                selected.store_id,
-                selected.resource_id,
-                selected.head,
-                self.read_revision(binding, selected.head, selected.store_id, selected.resource_id),
-            )
-
-    def read_json_entry(self, binding: str, path: str) -> dict[str, object] | None:
-        """Read an addressable fact under this snapshot's retained selected revision."""
-        with self._lock:
-            selected = self.read_selected(binding)
-            if selected is None:
-                return None
-            return self._manager.store(selected.store_id).read_revision_json_entry(selected.head, path)
-
-    def read_raw_entry(self, binding: str, path: str, *, maximum: int) -> bytes:
-        """Read a bounded regular Git blob from the selected structured revision."""
-        from vcs_core._raw_file_content import MAX_RAW_FILE_BYTES, file_path
-        from vcs_core._stored_file_image import _bounded_blob
-
-        file_path(path)
-        if not path.startswith("data/") or type(maximum) is not int or not 0 <= maximum <= MAX_RAW_FILE_BYTES:
-            raise ValueError("raw entry requires a bounded data path")
-        with self._lock:
-            selected = self._require_open(binding)
-            if selected is None:
-                raise ValueError("raw entry has no selected binding")
-            store = self._manager.store(selected.store_id)
-            if store.read_revision_metadata(selected.head).byte_authority != "structured-tree":
-                raise ValueError("raw entry requires a structured revision")
-            return _bounded_blob(store, selected.head, path, maximum)
-
     def read_revision(self, binding: str, head: str, store_id: str, resource_id: str) -> dict[str, object]:
         """Read an exact historical revision under the captured binding identity."""
         with self._lock:
@@ -190,14 +229,12 @@ class BindingSnapshot:
             selected = self._require_open(binding)
             if selected is None or (selected.store_id, selected.resource_id) != (store_id, resource_id):
                 raise ValueError("revision identity disagrees with the captured binding")
-            store = self._manager.store(store_id)
-            if store.identity.resource_id != resource_id:
-                raise ValueError("snapshot store identity changed")
-            metadata = store.read_revision_metadata(head)
-            if metadata.resource_id != resource_id:
-                raise ValueError("revision belongs to another resource")
-            self._retain(store_id, head)
-            return store.read_revision_payload(head)
+            return self._verified_store(store_id, resource_id, head).read_revision_payload(head)
+
+    def _verified_store(self, store_id: str, resource_id: str, head: str) -> SubstrateStore:
+        store = super()._verified_store(store_id, resource_id, head)
+        self._retain(store_id, head)
+        return store
 
     def read_images(self, binding: str, images: tuple[StoredFileImage, ...]) -> tuple[FileImageManifest, ...]:
         """Verify images carried by the selected revision's retained history.
@@ -339,14 +376,79 @@ class BindingSnapshot:
                             if str(current.target) != head:
                                 raise ValueError("snapshot pin changed; refusing foreign cleanup")
                             transaction.remove(ref)
+                    # libgit2 leaves the UUID directory behind on deletion.
+                    # Never remove siblings, the shared readers root or unrelated files.
+                    try:
+                        with trusted_host_file_io():
+                            (Path(repo.path) / self._prefix).rmdir()
+                    except OSError as exc:
+                        if exc.errno not in (errno.ENOENT, errno.ENOTEMPTY):
+                            raise
                     del self._pins[store_id, head]
             except Exception as exc:
                 raise BindingSnapshotCleanupError(self) from exc
 
-    def __enter__(self) -> Self:
-        if self._closed:
-            raise ValueError("binding snapshot is closed")
-        return self
 
-    def __exit__(self, *_exc: object) -> None:
-        self.close()
+class BindingSnapshotReader(ABC):
+    """Read a coherent set of binding heads from a single published world."""
+
+    @abstractmethod
+    def _world_storage(self) -> WorldStorageManager: ...
+
+    @staticmethod
+    def _current_v2_world_oid(manager: WorldStorageManager, ref: str) -> str | None:
+        if ref not in manager.world_store.repo.references:
+            return None
+        return str(manager.world_store.repo.references[ref].target)
+
+    @staticmethod
+    def _current_v2_workspace_heads(manager: WorldStorageManager, ref: str) -> tuple[str, ...]:
+        return BindingSnapshotReader._current_v2_binding_heads(manager, ref, "workspace")
+
+    @staticmethod
+    def _current_v2_binding_heads(manager: WorldStorageManager, ref: str, binding: str) -> tuple[str, ...]:
+        world_oid = BindingSnapshotReader._current_v2_world_oid(manager, ref)
+        if world_oid is None:
+            return ()
+        world = manager.read_world(world_oid)
+        try:
+            return (world.snapshot.head_for(binding).head,)
+        except KeyError:
+            return ()
+
+    def world_oid(self, scope: ScopeInfo | None = None) -> str | None:
+        """Durable v2 world-commit OID for ``scope`` (ground when ``None``).
+
+        The run-identity readback ("``run`` returns identity" —
+        containment-and-carriers.md §5 step 12): read before a run for the
+        input/rewind handle, after for the output identity. ``None`` before the
+        first world publication on the ref. Identity *composition* stays
+        run-internal (runtime-call-api.md §2 Group E).
+
+        Ground reads are intentionally available before activation so
+        query-only facades can inspect selected-world state without taking the
+        session lock. Non-ground scope reads still require the caller to supply
+        an explicit scope value.
+        """
+        target_ref = GROUND_REF if scope is None else scope.ref
+        return BindingSnapshotReader._current_v2_world_oid(self._world_storage(), target_ref)
+
+    @overload
+    def read_binding_snapshot(
+        self, bindings: tuple[str, ...], *, scope: ScopeInfo | None = None, retain: Literal[True] = True
+    ) -> BindingSnapshot: ...
+
+    @overload
+    def read_binding_snapshot(
+        self, bindings: tuple[str, ...], *, scope: ScopeInfo | None = None, retain: Literal[False]
+    ) -> ReadOnlyBindingSnapshot: ...
+
+    def read_binding_snapshot(
+        self, bindings: tuple[str, ...], *, scope: ScopeInfo | None = None, retain: bool = True
+    ) -> ReadOnlyBindingSnapshot:
+        """Capture selected heads, pinning revisions unless inspecting under existing ownership."""
+        access = getattr(self, "_access", None)
+        if retain and access is not None:
+            access.require_write()
+        snapshot = BindingSnapshot if retain else ReadOnlyBindingSnapshot
+        return snapshot(self._world_storage(), self.world_oid(scope), bindings)

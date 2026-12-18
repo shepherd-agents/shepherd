@@ -61,11 +61,7 @@ def _branch_commits_until_frontier(
 ) -> list[CommitInfo]:
     """Return branch-local commits in causal order, optionally bounded by a visible frontier."""
     if scope.name == "ground":
-        commits = [
-            commit
-            for commit in pipeline.store.walk_pending(max_count=10_000)
-            if commit.metadata.get("substrate") == substrate
-        ]
+        commits = [commit for commit in pipeline.store.walk_pending() if commit.metadata.get("substrate") == substrate]
         return _bounded_commits(
             commits,
             visible_frontier=visible_frontier,

@@ -133,7 +133,7 @@ def verified_staging(mg: VcsCore, current: RunRecord, args: Mapping[str, object]
     from shepherd_dialect.workspace_control.text_edits import MAX_TEXT_BYTES, staging_path
 
     path = staging_path(current.run_ref)
-    with mg.read_binding_snapshot((RUN_LEDGER_BINDING,)) as snapshot:
+    with mg.read_binding_snapshot((RUN_LEDGER_BINDING,), retain=False) as snapshot:
         data = snapshot.read_raw_entry(RUN_LEDGER_BINDING, "data/" + path, maximum=MAX_TEXT_BYTES)
     _validated_staging(current, args, RawFilePut(path, data), existing=False)
     return data
@@ -202,6 +202,8 @@ class RunLedgerStore:
 
         raw = _read_run_record_json(self._mg, run_ref, scope=self._scope)
         if raw is not None:
+            if raw.get("run_ref") != run_ref:
+                raise ValueError(f"run ledger record disagrees with exact key {run_ref!r}")
             return RunRecord.from_json(raw)
         _manifest, _head, legacy_payload = selected_run_ledger_manifest_with_head(self._mg, scope=self._scope)
         raw = _legacy_run_json(legacy_payload, run_ref)

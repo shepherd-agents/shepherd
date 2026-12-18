@@ -36,6 +36,7 @@ class FlowControlClient:
 
     def open(self, *, name: str, metadata: Mapping[str, object] | None = None) -> Flow:
         """Open a durable workflow metadata record."""
+        self._workspace._require_execution("create a flow")
         _require_name(name, field_name="flow name")
         flow_id = f"flow-{uuid.uuid4().hex[:12]}"
         record: JsonObject = {
@@ -101,6 +102,7 @@ class Flow:
         metadata: Mapping[str, object] | None = None,
     ) -> WorkspaceRun:
         """Run one task through the workspace-control spine and record flow metadata."""
+        self._workspace._require_execution("fork a flow")
         _require_name(name, field_name="flow run name")
         after_refs = tuple(_coerce_after_ref(item) for item in after)
         flow_context = FlowRunContext(

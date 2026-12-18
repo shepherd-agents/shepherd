@@ -63,8 +63,10 @@ class SessionDaemon:
     """Long-running process that holds an overlay mount and serves IPC requests."""
 
     def __init__(self, workspace: str) -> None:
+        from vcs_core._project_storage import repository_path
+
         self._workspace = os.path.abspath(workspace)
-        self._repo_path = os.path.join(self._workspace, ".vcscore")  # noqa: PTH118
+        self._repo_path = str(repository_path(self._workspace))
         self._running = False
         self._current_scope_name = "ground"
         self._started_at: float | None = None
@@ -109,7 +111,11 @@ class SessionDaemon:
 
         # Redirect stdio to session log
         log_path = os.path.join(self._repo_path, SESSION_LOG)  # noqa: PTH118
-        log_fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644)
+        log_fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_APPEND, 0o600)
+        info = os.fstat(log_fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            os.close(log_fd)
+            raise RuntimeError(f"Unsafe session log at {log_path}")
         os.dup2(log_fd, sys.stdout.fileno())
         os.dup2(log_fd, sys.stderr.fileno())
         os.close(log_fd)
@@ -127,12 +133,24 @@ class SessionDaemon:
 
     def _run(self) -> None:
         """Activate VcsCore, bind socket, serve requests."""
+        from vcs_core._posix_primitives import process_identity
         from vcs_core._workspace_external_state import assert_workspace_admissible
         from vcs_core.vcscore import VcsCore
 
+        identity = process_identity(os.getpid())
+        if identity is None or identity.zombie:
+            raise RuntimeError("Cannot establish the daemon's process identity.")
         self._mg = VcsCore.from_config(self._workspace)
+        if self._mg.store.repo_path != self._repo_path:
+            raise RuntimeError("Workspace changed during daemon startup. Reopen it.")
         assert_workspace_admissible(self._mg.store, Path(self._workspace))
         self._mg.activate()
+        try:
+            self._serve(identity.started)
+        finally:
+            self._cleanup(session_socket_path(self._repo_path), self._hook_socket_path)
+
+    def _serve(self, process_start: str) -> None:
         self._recover_abandoned_session_operations()
 
         socket_path = session_socket_path(self._repo_path)
@@ -162,18 +180,20 @@ class SessionDaemon:
         )
         self._hook_manager.install_bindings(self._mg.bindings)
 
+        from vcs_core._lock import _session_lock_guard
+
         self._started_at = time.time()
-        write_session_info(
-            self._repo_path,
-            SessionInfo(
-                pid=os.getpid(),
-                socket_path=socket_path,
-                mount_path=self._current_scope_mount_path(),
-                workspace=self._workspace,
-                started_at=self._started_at,
-                daemon_instance_id=self._daemon_instance_id,
-            ),
+        metadata = SessionInfo(
+            pid=os.getpid(),
+            socket_path=socket_path,
+            mount_path=self._current_scope_mount_path(),
+            workspace=self._workspace,
+            started_at=self._started_at,
+            daemon_instance_id=self._daemon_instance_id,
+            process_start=process_start,
         )
+        with _session_lock_guard(self._repo_path, blocking=True):
+            write_session_info(self._repo_path, metadata)
 
         self._running = True
         hook_thread = threading.Thread(target=self._run_hook_server, args=(hook_srv,), daemon=True)
@@ -194,7 +214,6 @@ class SessionDaemon:
             hook_srv.close()
             hook_thread.join(timeout=1.0)
             self._shutdown_managed_execs()
-            self._cleanup(socket_path, self._hook_socket_path)
 
     def _handle_connection(self, conn: socket.socket) -> None:
         """Read one JSON request, dispatch, write JSON response."""
@@ -212,6 +231,11 @@ class SessionDaemon:
                 return
 
             try:
+                expected = request["params"].pop("_expected_daemon", self._daemon_instance_id)
+                if expected != self._daemon_instance_id:
+                    raise RuntimeError("Session changed before dispatch. Reconnect to the current daemon.")
+                if request["method"] != "stop":
+                    self._verify_session()
                 if request["method"] == "exec_managed":
                     self._handle_managed_exec_connection(conn, request["params"])
                     return
@@ -223,6 +247,16 @@ class SessionDaemon:
                 error = app_error_message(exc) if isinstance(exc, AppError) else str(exc)
                 send_response(conn, ok=False, error=error)
             return
+
+    def _verify_session(self) -> None:
+        """Reject a borrowed socket after checkout loss or replacement."""
+        from vcs_core._installation import resolve_installation
+
+        item = getattr(getattr(self._mg, "store", None), "_installation", None)
+        if item is not None:
+            current = resolve_installation(Path(self._workspace))
+            if current is None or current.root != item.root or current.attachment != item.attachment:
+                raise RuntimeError("Workspace attachment changed. Stop the daemon and reopen the workspace.")
 
     def _handle_connection_thread(self, conn: socket.socket) -> None:
         with conn:
@@ -515,45 +549,57 @@ class SessionDaemon:
 
     def _cleanup(self, socket_path: str, hook_socket_path: str) -> None:
         """Clean up session state on shutdown."""
+        # Retire the sockets before deactivation releases session.lock. Never
+        # remove a successor's socket, directory or session.json on a late exit.
         try:
+            if self._started_at is not None:
+                for endpoint in (socket_path, hook_socket_path):
+                    with suppress(OSError):
+                        self._cleanup_stale_socket(endpoint)
+                with suppress(OSError):
+                    Path(socket_path).parent.rmdir()
+        finally:
             self._mg.deactivate()
             if self._hook_manager is not None:
                 self._hook_manager.shutdown()
-        except Exception:
-            logger.exception("Error during deactivation")
-        remove_session_info(self._repo_path)
-        with suppress(FileNotFoundError):
-            Path(socket_path).unlink()
-        with suppress(FileNotFoundError):
-            Path(hook_socket_path).unlink()
-        with suppress(OSError):
-            Path(socket_path).parent.rmdir()
-        with suppress(OSError):
-            Path(socket_path).parent.parent.rmdir()
+        from vcs_core._lock import _session_lock_guard
+
+        with _session_lock_guard(self._repo_path, blocking=True):
+            info = read_session_info(self._repo_path)
+            if info is not None and info.daemon_instance_id == self._daemon_instance_id:
+                remove_session_info(self._repo_path)
         logger.info("Session daemon stopped")
 
     @staticmethod
     def _cleanup_stale_socket(socket_path: str) -> None:
         """Remove a stale socket file if it exists."""
-        if os.path.exists(socket_path):  # noqa: PTH110
-            with suppress(OSError):
-                Path(socket_path).unlink()
+        path = Path(socket_path)
+        with suppress(FileNotFoundError):
+            info = path.lstat()
+            if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+                raise RuntimeError(f"unverified session socket at {path}")
+            path.unlink()
 
     def _prepare_runtime_root(self) -> None:
         """Create owner-only runtime directories before binding privileged IPC sockets."""
         for path in (self._runtime_root.parent, self._runtime_root):
-            path.mkdir(mode=0o700, parents=True, exist_ok=True)
+            path.mkdir(mode=0o700, exist_ok=True)
             self._assert_owner_only_directory(path)
 
     @staticmethod
     def _assert_owner_only_directory(path: Path) -> None:
-        path_stat = path.stat()
+        from vcs_core._posix_primitives import directory_fd
+
+        path_stat = path.lstat()
         if not stat.S_ISDIR(path_stat.st_mode):
             raise RuntimeError(f"Session runtime path is not a directory: {path}")
         if path_stat.st_uid != os.getuid():
             raise RuntimeError(f"Session runtime path is not owned by the current user: {path}")
-        if stat.S_IMODE(path_stat.st_mode) & 0o077:
-            path.chmod(0o700)
+        if stat.S_IMODE(path_stat.st_mode) != 0o700:
+            raise RuntimeError(f"Session runtime directory must be owner-only: {path}")
+        with directory_fd(path) as fd:
+            if not os.path.samestat(path_stat, os.fstat(fd)):
+                raise RuntimeError(f"Session runtime directory was replaced: {path}")
 
     @staticmethod
     def _secure_socket_path(socket_path: str) -> None:
@@ -600,11 +646,12 @@ def _prepare_session_start(workspace: str | Path) -> tuple[str, str]:
     on repository validation and double-start refusal.
     """
     from vcs_core._errors import InvalidRepositoryStateError
+    from vcs_core._project_storage import repository_path
     from vcs_core._workspace_external_state import assert_workspace_admissible
     from vcs_core.store import Store
 
     workspace_path = Path(os.path.abspath(os.fspath(workspace)))
-    repo_path = str(workspace_path / ".vcscore")
+    repo_path = str(repository_path(workspace_path))
     if not os.path.exists(repo_path):  # noqa: PTH110
         raise RuntimeError("not a vcs-core repository. Run `vcs-core init` first.")
     try:
@@ -636,11 +683,15 @@ def daemonize(workspace: str, *, foreground: bool = False) -> int:
     deadline = time.time() + 5.0
     while time.time() < deadline:
         info = read_session_info(repo_path)
-        if info is None or not is_session_alive(repo_path):
+        if (
+            info is None
+            or (info.process_start is not None and info.daemon_instance_id != daemon._daemon_instance_id)
+            or not is_session_alive(repo_path)
+        ):
             time.sleep(0.1)
             continue
         try:
-            resp = send_request(info.socket_path, "get_state", {"hook_capabilities": []})
+            resp = send_request(info.socket_path, "get_state", info.parameters({"hook_capabilities": []}))
         except (ConnectionError, OSError):
             time.sleep(0.1)
             continue
@@ -648,33 +699,33 @@ def daemonize(workspace: str, *, foreground: bool = False) -> int:
             return info.pid
         time.sleep(0.1)
 
-    msg = "Session daemon did not start within 5 seconds. Check .vcscore/session.log."
+    msg = f"Session daemon did not start within 5 seconds. Check {Path(repo_path) / SESSION_LOG}."
     raise RuntimeError(msg)
 
 
 def stop_session(workspace: str) -> None:
     """Stop a running session daemon."""
-    repo_path = os.path.join(os.path.abspath(workspace), ".vcscore")  # noqa: PTH118
+    from vcs_core._project_storage import repository_path
+
+    repo_path = str(repository_path(workspace))
     info = read_session_info(repo_path)
 
     if info is None or not is_session_alive(repo_path):
-        # Clean up stale files
-        remove_session_info(repo_path)
-        msg = "No session is running."
-        raise RuntimeError(msg)
+        raise RuntimeError("No session is running.")
+    if info.process_start is None or not info.daemon_instance_id or info.socket_path != session_socket_path(repo_path):
+        raise RuntimeError("Cannot establish daemon ownership. Inspect the session before retrying.")
+    try:
+        response = send_request(info.socket_path, "stop", info.parameters())
+    except (ConnectionError, OSError) as exc:
+        raise RuntimeError("Cannot reach the recorded daemon. Inspect the session before retrying.") from exc
+    if not response["ok"]:
+        raise RuntimeError(response["error"])
 
-    with suppress(ConnectionError, OSError):
-        send_request(info.socket_path, "stop")
-
-    # Wait for process to exit
-    deadline = time.time() + 5.0
-    while time.time() < deadline:
-        if not is_session_alive(repo_path):
-            remove_session_info(repo_path)
+    # A live PID may now identify another process or a host that continues
+    # running after the daemon thread exits. Only stop through confirmed IPC.
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if read_session_info(repo_path) != info or not is_session_alive(repo_path):
             return
         time.sleep(0.1)
-
-    # Force kill if still alive
-    with suppress(ProcessLookupError):
-        os.kill(info.pid, signal.SIGKILL)
-    remove_session_info(repo_path)
+    raise RuntimeError("Session still running. Inspect the daemon and retry once shutdown completes.")

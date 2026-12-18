@@ -118,6 +118,64 @@ def test_is_session_alive_current_pid(tmp_path: Path) -> None:
     assert is_session_alive(str(tmp_path)) is True
 
 
+def test_ipc_rejects_recycled_pid_but_preserves_uncertain_owner(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    repo = str(tmp_path)
+    earlier = "00000000-0000-0000-0000-000000000000:7" if os.uname().sysname == "Linux" else "1.000001"
+    info = SessionInfo(
+        pid=os.getpid(),
+        socket_path="/tmp/stale.sock",
+        mount_path="",
+        workspace="",
+        started_at=1,
+        daemon_instance_id="old",
+        process_start=earlier,
+    )
+    write_session_info(repo, info)
+    assert not is_session_alive(repo)
+    assert info.parameters({"key": 1}) == {"key": 1, "_expected_daemon": "old"}
+    write_session_info(repo, replace(info, process_start="unknown"))
+    assert is_session_alive(repo)
+
+
+def test_detached_restore_ignores_only_proven_dead_session_metadata(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+    import sys
+    from dataclasses import replace
+
+    from vcs_core.runtime_api import initialize_project, restore_installation, workspace_info
+
+    project = tmp_path / "before"
+    project.mkdir()
+    (project / "note").write_text("saved")
+    setup = initialize_project(project, adoption="worktree", require_git=True, init_git=True)
+    identifier = setup.workspace_id
+    assert identifier
+    shutil.rmtree(project)
+    stale = setup.repository / SESSION_INFO_FILE
+    stale.write_bytes(b"not JSON")
+    assert SESSION_INFO_FILE in workspace_info(identifier)["recovery"]
+    metadata = SessionInfo(
+        pid=os.getpid(), socket_path="/tmp/test.sock", mount_path="", workspace=str(project), started_at=1
+    )
+    write_session_info(str(setup.repository), metadata)
+    assert SESSION_INFO_FILE in workspace_info(identifier)["recovery"]
+    target = tmp_path / "after"
+    with pytest.raises(RuntimeError, match=r"session\.json"):
+        restore_installation(identifier, target, retire_attempt=None, validate=lambda _: None)
+    assert not target.exists()
+    with subprocess.Popen([sys.executable, "-I", "-c", "pass"]) as process:
+        assert process.wait(timeout=10) == 0
+    write_session_info(str(setup.repository), replace(metadata, pid=process.pid))
+    before = stale.read_bytes()
+    assert SESSION_INFO_FILE not in workspace_info(identifier)["recovery"]
+    assert stale.read_bytes() == before
+    restore_installation(identifier, target, retire_attempt=None, validate=lambda _: None)
+    assert (target / "note").read_text() == "saved"
+
+
 # --- IPC send/receive ---
 
 

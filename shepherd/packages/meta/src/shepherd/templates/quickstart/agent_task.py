@@ -61,9 +61,9 @@ def main() -> None:
             placement="jail",
             runtime={"provider": "claude"},
         )
-        output = run.output()
-        changed = ", ".join(output.changeset().changed_paths)
-        print(f"retained: {run.run_ref} wrote {changed} (nothing applied to your files)")
+        changed = ", ".join(run.changed_paths)
+        print(f"Workspace {workspace.ref.id} at {workspace.workspace_path}")
+        print(f"Run {run.run_ref} ({run.status}, {run.output_state}) proposes changes to {changed}")
         print()
         print("Review the proposed program before running any generated code.")
         print(f"  shepherd run changeset {run.run_ref} --read donut.py")

@@ -148,6 +148,7 @@ if TYPE_CHECKING:
 
     from vcs_core._capture_reducer import CaptureJournalEvent
     from vcs_core._patch_manager import PatchManager
+    from vcs_core._snapshot_cache import SnapshotPin
     from vcs_core._workspace_materialization import FrozenWorkspaceInput
     from vcs_core._workspace_snapshot import SelectedWorkspaceTree
     from vcs_core.materialization import InternalMaterializer
@@ -435,6 +436,7 @@ class FilesystemSubstrate:
         self._workspace = workspace
         self._backend = backend
         self._owns_backend = backend is None
+        self._snapshot_pin: SnapshotPin | None = None
         self._overlay_scopes: set[str] = set()
 
     def _resolve_overlay_state_root(self, ctx: BuiltInSubstrateContext) -> Path:
@@ -443,6 +445,11 @@ class FilesystemSubstrate:
             or os.environ.get("VCS_CORE_OVERLAY_STATE_ROOT")
             or os.environ.get("VCS_CORE_KERNEL_OVERLAY_STATE_ROOT")
         )
+        if (installation := getattr(ctx.store, "_installation", None)) is not None:
+            from vcs_core._carrier_storage import create_carrier_scratch
+
+            base = ctx.workspace / str(configured) if configured else None
+            return create_carrier_scratch(installation, base)
         if configured:
             path = Path(str(configured))
             if not path.is_absolute():
@@ -482,6 +489,7 @@ class FilesystemSubstrate:
             ctx.store, GROUND_REF, selected_source=self._runtime.selected_workspace_tree()
         )
         base_lowerdir = snapshot.root
+        self._snapshot_pin = snapshot.pin
         if backend_name == "kernel":
             from vcs_core._kernel_overlay import KernelOverlayBackend
 
@@ -536,7 +544,14 @@ class FilesystemSubstrate:
         if self._backend is not None:
             self._backend.deactivate()
             if self._owns_backend:
+                if (installation := getattr(self._ctx.store, "_installation", None)) is not None:
+                    from vcs_core._carrier_storage import release_carrier_scratch
+
+                    release_carrier_scratch(installation)
                 self._backend = None
+        if self._snapshot_pin is not None:
+            self._snapshot_pin.close()
+            self._snapshot_pin = None
         self._overlay_scopes.clear()
 
     def has_overlay_layer(self, scope_name: str) -> bool:
@@ -603,7 +618,7 @@ class FilesystemSubstrate:
     def _materialization_input(self) -> FrozenWorkspaceInput:
         from vcs_core._workspace_materialization import plan_workspace_input
 
-        return plan_workspace_input(self._store, self._runtime.selected_workspace_tree())
+        return plan_workspace_input(self._store, self._runtime.selected_workspace_tree(), workspace=self._workspace)
 
     def materialize_workspace(self, scope_id: str | None = None) -> None:
         """Apply an admitted workspace target; durable completion belongs to the coordinator."""

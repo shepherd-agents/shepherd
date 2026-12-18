@@ -63,17 +63,17 @@ def main() -> None:
             placement="jail",
             runtime={"provider": "claude"},
         )
-        output = run.output()
-        changeset = output.changeset()
         sys.stdout.write(
             json.dumps(
                 {
+                    "workspace_id": workspace.ref.id,
+                    "workspace_path": str(workspace.workspace_path),
                     "run_ref": run.run_ref,
                     "status": run.status,
-                    "changed_paths": list(changeset.changed_paths),
-                    "state": output.state,
+                    "changed_paths": list(run.changed_paths),
+                    "state": run.output_state,
                     "next": [
-                        "shepherd run changeset --latest",
+                        f"shepherd run changeset {run.run_ref}",
                         f"shepherd run select {run.run_ref}",
                     ],
                 },

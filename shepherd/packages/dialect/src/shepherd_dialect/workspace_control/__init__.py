@@ -25,6 +25,7 @@ if TYPE_CHECKING:
         ShepherdTaskArtifactDriver,
         ShepherdTaskLedgerDriver,
     )
+    from shepherd_dialect.workspace_control.edit_source import FROM_CHECKOUT
     from shepherd_dialect.workspace_control.errors import (
         RunStartError,
         TaskNotFoundError,
@@ -136,6 +137,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "FLOW_RUN_SCHEMA": ("shepherd_dialect.workspace_control.flow_context", "FLOW_RUN_SCHEMA"),
     "FLOW_SCHEMA": ("shepherd_dialect.workspace_control.flow_context", "FLOW_SCHEMA"),
     "FLOW_TRACE_SCHEMA": ("shepherd_dialect.workspace_control.flow_context", "FLOW_TRACE_SCHEMA"),
+    "FROM_CHECKOUT": ("shepherd_dialect.workspace_control.edit_source", "FROM_CHECKOUT"),
     "Flow": ("shepherd_dialect.workspace_control.flows", "Flow"),
     "FlowControlClient": ("shepherd_dialect.workspace_control.flows", "FlowControlClient"),
     "GitRepoGrant": ("shepherd_dialect.workspace_control.authority", "GitRepoGrant"),
@@ -250,6 +252,7 @@ __all__ = [
     "FLOW_RUN_SCHEMA",
     "FLOW_SCHEMA",
     "FLOW_TRACE_SCHEMA",
+    "FROM_CHECKOUT",
     "RUN_ARGS_SCHEMA",
     "RUN_ARTIFACT_INPUT_SCHEMA",
     "RUN_LEDGER_BINDING",

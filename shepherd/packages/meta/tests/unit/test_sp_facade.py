@@ -51,6 +51,8 @@ EXPECTED_MANIFEST = [
     "GitRepo",
     "GitRepoBasis",
     "open",
+    "FROM_CHECKOUT",
+    "WorkspaceRef",
     "ShepherdWorkspace",
     "WorkspaceRun",
     "WorkspaceTask",
@@ -70,6 +72,8 @@ EXPECTED_MANIFEST = [
 
 # The substrate-pulling names that resolve lazily via module ``__getattr__``.
 LAZY_NAMES = [
+    "FROM_CHECKOUT",
+    "WorkspaceRef",
     "ShepherdWorkspace",
     "RunOutput",
     "WorkspaceRun",
@@ -173,3 +177,16 @@ def test_touching_a_handle_symbol_loads_the_substrate() -> None:
     )
     result = subprocess.run([sys.executable, "-c", code], check=False)
     assert result.returncode == 0, "touching a handle symbol did not load vcs_core"
+
+
+def test_edit_source_and_workspace_identity_stay_engine_free() -> None:
+    code = """
+import shepherd as sp
+import sys
+from shepherd_dialect.workspace_control import FROM_CHECKOUT, WorkspaceRef
+assert sp.FROM_CHECKOUT is FROM_CHECKOUT
+assert sp.FROM_CHECKOUT != 'checkout'
+assert sp.WorkspaceRef is WorkspaceRef
+assert 'vcs_core' not in sys.modules and 'pygit2' not in sys.modules
+"""
+    subprocess.run([sys.executable, "-I", "-c", code], check=True)

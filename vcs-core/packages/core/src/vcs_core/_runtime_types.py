@@ -29,7 +29,11 @@ class SealRequest:
             from vcs_core._regular_file import digest
             from vcs_core._workspace_checkout import CheckoutRequirement
 
-            result["checkout"] = CheckoutRequirement(self.checkout.path, digest(self.checkout.local)).to_json()
+            if self.checkout.permissions is None or self.checkout.local is None:
+                raise ValueError("Missing local checkout permissions or bytes")
+            result["checkout"] = CheckoutRequirement(
+                self.checkout.path, digest(self.checkout.local), self.checkout.permissions, self.checkout.attachment_id
+            ).to_json()
         return result
 
 

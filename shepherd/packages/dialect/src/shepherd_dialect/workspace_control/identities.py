@@ -5,12 +5,12 @@ from __future__ import annotations
 import inspect
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TypeAlias
 
+from commons_vcs.workspace import validate_workspace_id
 from shepherd_runtime.identities import RunRef
 
-WORKSPACE_REF_SCHEMA = "shepherd.workspace_control.workspace_ref.v1"
+WORKSPACE_REF_SCHEMA = "shepherd.workspace_control.workspace_ref.v2"
 TASK_REF_SCHEMA = "shepherd.workspace_control.task_ref.v1"
 
 # Callable lookup retains the synthetic default identity for a function defined
@@ -47,7 +47,7 @@ class WorkspaceRef:
     id: str
 
     def __post_init__(self) -> None:
-        _validate_non_empty_identity(self.id, "WorkspaceRef id")
+        validate_workspace_id(self.id)
 
     def __str__(self) -> str:
         return self.id
@@ -59,12 +59,10 @@ class WorkspaceRef:
     @classmethod
     def from_payload(cls, payload: Mapping[str, object]) -> WorkspaceRef:
         """Rehydrate a workspace identity from its JSON-shaped representation."""
-        return cls(id=_id_from_payload(payload, schema=WORKSPACE_REF_SCHEMA, noun="WorkspaceRef"))
-
-    @classmethod
-    def from_path(cls, path: str | Path) -> WorkspaceRef:
-        """Build a workspace identity from a filesystem path."""
-        return cls(str(Path(path).resolve()))
+        identity = _id_from_payload(payload, schema=WORKSPACE_REF_SCHEMA, noun="WorkspaceRef")
+        if set(payload) != {"schema", "id"}:
+            raise ValueError("WorkspaceRef payload must contain exactly schema and id")
+        return cls(id=identity)
 
 
 @dataclass(frozen=True)
@@ -165,9 +163,8 @@ def coerce_workspace_ref(value: WorkspaceRefInput, *, field_name: str = "workspa
     if isinstance(value, WorkspaceRef):
         return value.id
     if isinstance(value, str):
-        _validate_non_empty_identity(value, field_name)
-        return value
-    raise TypeError(f"{field_name} must be a WorkspaceRef or non-empty string")
+        return validate_workspace_id(value)
+    raise TypeError(f"{field_name} must be a WorkspaceRef or full workspace ID")
 
 
 def _id_from_payload(payload: Mapping[str, object], *, schema: str, noun: str) -> str:

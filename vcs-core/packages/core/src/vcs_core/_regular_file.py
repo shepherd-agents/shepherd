@@ -39,7 +39,7 @@ def validate_path(path: str) -> None:
     for part in path.split("/"):
         if part in ("", ".", "..") or len(part.encode()) > _MAX_NAME or part.endswith((" ", ".")):
             raise ValueError("expected a canonical relative file path without aliases")
-        if alias_key(part) in _PROTECTED:
+        if alias_key(part) in _PROTECTED or alias_key(part).startswith(".vcs-core-restore-"):
             raise ValueError(f"protected metadata path {path!r}")
 
 
@@ -51,8 +51,9 @@ def alias_key(part: str) -> str:
 def reject_alias(part: str, entries: Iterator[str]) -> None:
     """An alternate spelling is neither a new name nor an exact match."""
     key = alias_key(part)
-    if any(name != part and alias_key(name) == key for name in entries):
-        raise ValueError(f"ambiguous file name {part!r}")
+    aliases = [name for name in entries if alias_key(name) == key]
+    if aliases and part not in aliases:
+        raise ValueError(f"ambiguous file name {part!r} aliases {aliases[0]!r}")
 
 
 @contextmanager
@@ -75,8 +76,10 @@ def _identity(info: os.stat_result) -> tuple[int, ...]:
         raise IsADirectoryError("expected a regular file, found a directory")
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise ValueError("links and non-regular files are unsupported")
-    if info.st_mode & 0o7111:
+    if info.st_mode & 0o111:
         raise ValueError("expected a non-executable regular file")
+    if stat.S_IMODE(info.st_mode) not in {0o600, 0o644}:
+        raise ValueError(f"unsupported regular file permissions {stat.S_IMODE(info.st_mode):04o}")
     return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
@@ -122,14 +125,21 @@ def replace_regular(root: Path | str, path: str, maximum: int, previous: str, ex
             raise ValueError("file differs from the selected input")
         if previous == expected:
             return
+        original = None if previous == "absent" else os.stat(leaf, dir_fd=parent, follow_symlinks=False)
         temporary = ".vcscore-write-" + uuid.uuid4().hex
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+        mode = 0o644 if original is None else stat.S_IMODE(original.st_mode)
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=parent)
         try:
             with os.fdopen(fd, "wb") as output:
                 output.write(data)
                 output.flush()
-                os.fchmod(fd, 0o644)
+                if original is not None:
+                    os.fchmod(fd, mode)
             if digest(_read(parent, leaf, maximum)) != previous or _read(parent, temporary, maximum) != data:
+                raise ValueError("candidate changed before atomic replacement")
+            if original is not None and _identity(os.stat(leaf, dir_fd=parent, follow_symlinks=False)) != _identity(
+                original
+            ):
                 raise ValueError("candidate changed before atomic replacement")
             os.replace(temporary, leaf, src_dir_fd=parent, dst_dir_fd=parent)
         finally:

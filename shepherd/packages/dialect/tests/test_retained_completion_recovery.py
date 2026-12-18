@@ -61,12 +61,22 @@ def _stop(point: str, run_id: str) -> None:
                     os._exit(EXIT)
 
                 setattr(target, attr, after)
+            elif point == "preseal":
+                ws.mg.seal = lambda *args, **kwargs: os._exit(EXIT)
+            elif point == "stage":
+                publish = ws.runs._publish_record
+
+                def staged(*args, **kwargs):
+                    publish(*args, **kwargs)
+                    os._exit(EXIT)
+
+                ws.runs._publish_record = staged
             elif point == "descriptor":
                 ws.runs._append_run_trace = lambda *args, **kwargs: os._exit(EXIT)
             if point == "trace":
-                ws.propose_local(repo=ws.git_repo(), path="note")
+                ws.edit("note", sp.FROM_CHECKOUT)
             else:
-                ws.propose(repo=ws.git_repo(), path="note", text=BASE if point == "descriptor" else EDIT)
+                ws.edit("note", BASE if point == "descriptor" else EDIT)
 
 
 def _interrupt(project: Path, point: str, run_id: str = "") -> None:
@@ -139,7 +149,7 @@ def test_resume_retained_proposal_after_hard_exit(tmp_path: Path, point: str) ->
             assert not ws.runs.outputs(run_ref=run_id)
         selected = ws.git_repo().basis.head
         # Identical path, bytes and basis cannot identify which child needs repair.
-        successor = ws.propose(repo=ws.git_repo(), path="note", text=text)
+        successor = ws.edit("note", text)
         latest = successor.run_ref
         sibling = successor.output().output_id
         before_repair = ws.mg.world_oid()
@@ -343,3 +353,134 @@ def test_matching_descriptor_under_another_intent_is_reused(tmp_path: Path) -> N
         with SQLiteTraceStore(ws.trace_store_path) as store:
             path = store.read_owner_prefix(TRUSTED_READ_CONTEXT, owner, through=100).owner_paths[owner]
             assert path.count(receipt.fact_ids[0]) == 1
+
+
+@pytest.mark.parametrize("point", ["seal", "handoff"])
+def test_detached_repair_by_exact_workspace_and_run(tmp_path: Path, point: str) -> None:
+    """Finish publication in the original store after losing every checkout file."""
+    _repair_and_continue(tmp_path, point)
+
+
+def _repair_and_continue(tmp_path: Path, point: str) -> None:
+    import shutil
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "note").write_bytes(BASE.encode())
+    initialize_workspace(project, adopt="worktree", init_git=True, require_git=True)
+    with sp.open(project, backend="copy") as ws:
+        identity = ws.ref
+        twin = ws.edit("note", EDIT)
+        sibling = twin.output().output_id
+    _interrupt(project, point)
+    with sp.open(project, activate=False) as ws:
+        pending = ws.runs.show("@latest")
+        assert pending.status == "running"
+        assert pending.run_ref != twin.run_ref
+        run_id = pending.run_ref
+    shutil.rmtree(project)
+
+    args = ("--workspace", identity.id)
+    _repair(tmp_path, run_id, "--workspace", identity.id[:-1], refuse=True)
+    _repair(tmp_path, run_id[:-1], *args, "--resume", refuse=True)
+    _repair(tmp_path, "@latest", *args, "--resume", refuse=True)
+    _repair(tmp_path, run_id, *args, "--cancel", refuse=True)
+    inspected = _repair(tmp_path, run_id, *args)
+    assert inspected["status"] == "running"
+    assert inspected["seal"]["phase"] == ("handoff" if point == "handoff" else "retained")
+    receipt = _repair(tmp_path, run_id, *args, "--resume")
+    assert receipt["status"] == "retained"
+    for key in ("scope_ref", "scope_instance_id", "runtime_operation"):
+        assert receipt["seal"][key] == inspected["seal"][key]
+    assert _repair(tmp_path, run_id, *args, "--resume") == receipt
+    assert _repair(tmp_path, run_id, *args) == receipt
+    assert not project.exists()
+
+    restored = tmp_path / "restored"
+    result = subprocess.run(
+        [Path(sys.executable).with_name("shepherd"), "workspace", "restore", identity.id, restored],
+        cwd=tmp_path,
+        timeout=120,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    with sp.open(restored, backend="copy") as ws:
+        assert identity == ws.ref
+        repaired = ws.runs[run_id]
+        assert repaired.trace().run_ref == run_id
+        assert repaired.read_text("note") == EDIT
+        assert repaired.output().output_id != sibling
+        repaired.select()
+        with pytest.raises(WorkspaceControlError, match=r"unconsumed|already settled"):
+            repaired.select()
+        other = ws.runs[twin.run_ref]
+        assert other.output().output_id == sibling
+        assert other.output_state == "unconsumed"
+        other.discard()
+        ws.mg.push()
+        assert (restored / "note").read_bytes() == EDIT.encode()
+        ws.edit("later", "ok").select()
+        assert ws.read_text("later") == "ok"
+
+
+@pytest.mark.parametrize("point", ["stage", "preseal"])
+def test_detached_cancellation_requires_exact_idle_owner(tmp_path: Path, point: str) -> None:
+    """Refuse a live claim, then explicitly cancel the verified pre-publication attempt twice."""
+    import shutil
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "note").write_bytes(BASE.encode())
+    initialize_workspace(project, adopt="worktree", init_git=True, require_git=True)
+    _interrupt(project, point)
+    with sp.open(project, activate=False) as ws:
+        run_id = ws.runs.show("@latest").run_ref
+        args = ("--workspace", ws.ref.id)
+    with sp.open(project, backend="copy") as ws:
+        _repair(tmp_path, run_id, *args, "--cancel", refuse=True)
+        assert ws.runs[run_id].status == "running"
+    shutil.rmtree(project)
+    observed = _repair(tmp_path, run_id, *args)
+    assert observed["status"] == "running"
+    assert (observed["seal"]["scope_ref"] is None) is (point == "stage")
+    _repair(tmp_path, run_id, *args, "--resume", refuse=True)
+    cancelled = _repair(tmp_path, run_id, *args, "--cancel")
+    assert cancelled["status"] == "cancelled"
+    assert _repair(tmp_path, run_id, *args, "--cancel") == cancelled
+    assert not project.exists()
+
+
+@pytest.mark.prepared_native
+def test_prepared_worker_after_detached_publication_repair(tmp_path: Path) -> None:
+    """Reconcile a lost checkout, then add the first native task to the recovered installation."""
+    from vcs_core.testing import local_preparation_available
+
+    if not local_preparation_available():
+        if os.environ.get("PREPARATION_REQUIRE_NATIVE") == "1":
+            pytest.fail("requires the native runtime")
+        pytest.skip("requires the native runtime")
+    _repair_and_continue(tmp_path, "seal")
+    restored = tmp_path / "restored"
+    with sp.open(restored, backend="copy") as ws:
+        identity = ws.ref
+        task = ws.tasks.register_source(
+            task_id="continue_review",
+            module="review_task",
+            entrypoint="review",
+            source_text=(
+                "from shepherd import May, ReadWrite, TaskRepo\n"
+                "def review(repo: May[TaskRepo, ReadWrite]) -> None:\n"
+                "    repo.write('reviewed', repo.read('note'))\n"
+            ),
+        )
+        saved = task.task_ref
+    with sp.open(restored, backend="copy") as ws:
+        assert ws.ref == identity
+        run = ws.run(saved, repo=ws.git_repo(), placement="jail")
+        assert run.record.enforcement == "jail"
+        assert run.read_text("reviewed") == EDIT
+        run.select()
+        ws.mg.push()
+        assert (restored / "reviewed").read_bytes() == EDIT.encode()

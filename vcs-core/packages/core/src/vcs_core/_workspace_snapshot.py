@@ -14,7 +14,9 @@ from typing import TYPE_CHECKING
 import pygit2
 
 from vcs_core._errors import InvalidRepositoryStateError
+from vcs_core._posix_primitives import contains_mount, rename_exclusive
 from vcs_core._pygit2_helpers import require_blob, require_commit, require_tree, sorted_tree_entries
+from vcs_core._snapshot_cache import SnapshotPin, pin_snapshot, record_snapshot
 from vcs_core._workspace_paths import normalize_workspace_relative_path
 
 if TYPE_CHECKING:
@@ -33,6 +35,7 @@ class WorkspaceSnapshot:
     metadata_path: Path
     tree_oid: str
     file_count: int
+    pin: SnapshotPin | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -237,23 +240,60 @@ def render_workspace_snapshot(
     snapshots_root: Path | None = None,
     selected_source: SelectedWorkspaceTree | None = None,
 ) -> WorkspaceSnapshot:
-    """Render the workspace tree at ref into `.vcscore/runtime/snapshots`.
+    """Own publication and pruning together, then hand the pin to the carrier."""
+    if snapshots_root is None and (installation := store._installation) is not None:
+        from vcs_core._installation import maintain_installation
 
-    The metadata sidecar intentionally lives beside `root/`, not under it, so
-    overlay lowerdirs expose only workspace files.
-    """
+        with maintain_installation(installation.workspace_id) as owner:
+            current = owner.installation
+            if (
+                current.root != installation.root
+                or current.record.operation_id != installation.record.operation_id
+                or current.record.pending_disposal is not None
+                or current.record.pending_restore is not None
+                or current.record.active_attachment is None
+                or current.record.active_attachment != installation.record.active_attachment
+                or installation.attachment is None
+            ):
+                raise InvalidRepositoryStateError("Workspace changed before rendering. Reopen the current checkout.")
+            return _render_snapshot(store, ref, snapshots_root, selected_source)
+    return _render_snapshot(store, ref, snapshots_root, selected_source)
+
+
+def _render_snapshot(
+    store: Store,
+    ref: str,
+    snapshots_root: Path | None,
+    selected_source: SelectedWorkspaceTree | None,
+) -> WorkspaceSnapshot:
+    """Keep control sidecars beside root so the carrier sees only workspace files."""
     tree_oid = selected_source.tree_oid if selected_source is not None else store._get_workspace_tree_oid(ref)
     if tree_oid is None:
         raise ValueError(f"Cannot resolve workspace tree for {ref!r}.")
 
     root_parent = (snapshots_root or _default_snapshots_root(store)) / str(tree_oid)
+    installation = store._installation if snapshots_root is None else None
     root = root_parent / "root"
     metadata_path = root_parent / "metadata.json"
+    if installation is not None:
+        if contains_mount(root_parent.parent.parent):
+            raise InvalidRepositoryStateError("Workspace snapshot cache contains a mounted directory.")
+        for path in (root_parent.parent.parent, root_parent.parent, root_parent, root, metadata_path):
+            if path.is_symlink():
+                raise InvalidRepositoryStateError(f"Refusing linked workspace snapshot path {path}")
     if root_parent.exists():
-        file_count = _validate_snapshot(
-            store, ref, root=root, metadata_path=metadata_path, tree_oid=str(tree_oid), source=selected_source
+        pin = None if installation is None else pin_snapshot(installation, root_parent, str(tree_oid))
+        try:
+            file_count = _validate_snapshot(
+                store, ref, root=root, metadata_path=metadata_path, tree_oid=str(tree_oid), source=selected_source
+            )
+        except BaseException:
+            if pin is not None:
+                pin.close()
+            raise
+        return WorkspaceSnapshot(
+            root=root, metadata_path=metadata_path, tree_oid=str(tree_oid), file_count=file_count, pin=pin
         )
-        return WorkspaceSnapshot(root=root, metadata_path=metadata_path, tree_oid=str(tree_oid), file_count=file_count)
 
     snapshots_base = root_parent.parent
     snapshots_base.mkdir(parents=True, exist_ok=True)
@@ -262,13 +302,20 @@ def render_workspace_snapshot(
     temp_metadata = temp_parent / "metadata.json"
     temp_root.mkdir(parents=True, exist_ok=False)
     try:
+        if installation is not None:
+            record_snapshot(installation, temp_parent, str(tree_oid))
         file_count = _write_snapshot_contents(store, ref, temp_root, selected_source)
         temp_metadata.write_text(
             json.dumps(_metadata_payload(ref=ref, tree_oid=str(tree_oid), file_count=file_count), sort_keys=True)
         )
         try:
-            temp_parent.rename(root_parent)
+            if installation is None:
+                temp_parent.rename(root_parent)
+            else:
+                rename_exclusive(temp_parent, root_parent)
         except FileExistsError:
+            if installation is not None:
+                raise InvalidRepositoryStateError("Unexpected occupant at the selected snapshot path.") from None
             shutil.rmtree(temp_parent, ignore_errors=True)
             file_count = _validate_snapshot(
                 store, ref, root=root, metadata_path=metadata_path, tree_oid=str(tree_oid), source=selected_source
@@ -282,4 +329,5 @@ def render_workspace_snapshot(
         metadata_path=metadata_path,
         tree_oid=str(tree_oid),
         file_count=file_count,
+        pin=None if installation is None else pin_snapshot(installation, root_parent, str(tree_oid)),
     )

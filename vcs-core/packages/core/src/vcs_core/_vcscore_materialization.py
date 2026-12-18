@@ -69,8 +69,16 @@ class MaterializationController:
         with self._owner._lock:
             return MaterializationCoordinator(self._dependencies()).assess_push()
 
-    def push(self, *, dry_run: bool = False, up_to: str | None = None) -> MaterializationPlan:
+    def inspect_interrupted_push(self) -> MaterializationPlan | None:
         with self._owner._lock:
+            return MaterializationCoordinator(self._dependencies()).inspect_interrupted_push()
+
+    def push(self, *, dry_run: bool = False, up_to: str | None = None) -> MaterializationPlan:
+        from contextlib import nullcontext
+
+        from vcs_core._project_storage import physical_ownership
+
+        with self._owner._lock, nullcontext() if dry_run else physical_ownership(self._owner._store):
             return MaterializationCoordinator(self._dependencies()).push(dry_run=dry_run, up_to=up_to)
 
     def reset_to_materialized(self) -> int:
@@ -85,7 +93,9 @@ class MaterializationController:
                 attempted="recover materialization",
                 targets=recovery_targets_for_kinds(owner, "dirty_push", "materialization_run"),
             )
-            with self._recovery_session_lock():
+            from vcs_core._project_storage import physical_ownership
+
+            with physical_ownership(owner._store), self._recovery_session_lock():
                 return MaterializationCoordinator(self._dependencies()).recover_materialization(mode=mode)
 
     def recover_dirty_push(self, mode: str = "repair") -> None:
@@ -96,8 +106,11 @@ class MaterializationController:
             MaterializationCoordinator(self._dependencies()).clear_materialization_state()
 
     def _dependencies(self) -> MaterializationDependencies:
+        from vcs_core._substrate_runtime import builtin_workspace
+
         owner = self._owner
-        workspace = Path(getattr(owner, "_workspace", Path(owner._repo_path).parent)).resolve()
+        explicit = getattr(owner, "_workspace", None)
+        workspace = builtin_workspace(owner._store, Path(explicit) if explicit else None)
 
         def coordination_cursors() -> tuple[str, str] | None:
             from vcs_core.store import Store

@@ -23,7 +23,9 @@ from vcs_core._materialization_coordinator import (
 from vcs_core._query_inventory import InventorySnapshot
 from vcs_core._workspace_authority import WorkspaceAuthorityPending, write_pending_workspace_authority
 from vcs_core.materialization import build_materializers, plan_materialization
-from vcs_core.store import GROUND_REF
+from vcs_core.runtime_api import initialize_project
+from vcs_core.store import GROUND_REF, Store
+from vcs_core.substrates import FilesystemSubstrate
 from vcs_core.testing import MaterializationRun, write_dirty_flag, write_materialization_run
 from vcs_core.types import DiffSummary, ScopeInfo, Status
 from vcs_core.vcscore import VcsCore
@@ -255,16 +257,17 @@ def test_vcscore_materialization_apis_block_pending_workspace_authority(mg: VcsC
             call()
 
 
-def test_materialization_coordinator_repair_recovery_advances_and_clears_flag(tmp_path: Path) -> None:
+def test_materialization_coordinator_repair_recovery_rejects_unverified_dirty_flag(tmp_path: Path) -> None:
     store = _FakeMaterializationStore()
     write_dirty_flag(str(tmp_path), "crashed-session")
     write_materialization_run(str(tmp_path), MaterializationRun("crashed-session", "empty-run", 1.0, ()))
     coordinator = MaterializationCoordinator(_coordinator_deps(tmp_path, store))
 
-    coordinator.recover_dirty_push(mode="repair")
+    with pytest.raises(RuntimeError, match="intent conflicts"):
+        coordinator.recover_dirty_push(mode="repair")
 
-    assert store.advance_materialized_calls == 1
-    assert read_dirty_flag(str(tmp_path)) is None
+    assert store.advance_materialized_calls == 0
+    assert read_dirty_flag(str(tmp_path)) is not None
 
 
 def test_recover_dirty_push_wrapper_holds_owner_lock(tmp_path: Path) -> None:
@@ -275,10 +278,11 @@ def test_recover_dirty_push_wrapper_holds_owner_lock(tmp_path: Path) -> None:
     write_dirty_flag(str(tmp_path), "crashed-session")
     write_materialization_run(str(tmp_path), MaterializationRun("crashed-session", "empty-run", 1.0, ()))
 
-    _vcscore_materialization.MaterializationController(owner).recover_dirty_push()  # type: ignore[arg-type]
+    with pytest.raises(RuntimeError, match="intent conflicts"):
+        _vcscore_materialization.MaterializationController(owner).recover_dirty_push()  # type: ignore[arg-type]
 
     assert owner._lock.events == ["enter", "exit"]
-    assert store.advance_materialized_calls == 1
+    assert store.advance_materialized_calls == 0
 
 
 def test_plan_push_wrapper_holds_owner_lock(tmp_path: Path) -> None:
@@ -317,11 +321,11 @@ def test_recover_dirty_push_wrapper_is_safe_when_lock_already_held(tmp_path: Pat
     write_dirty_flag(str(tmp_path), "crashed-session")
     write_materialization_run(str(tmp_path), MaterializationRun("crashed-session", "empty-run", 1.0, ()))
 
-    with owner._lock:
+    with owner._lock, pytest.raises(RuntimeError, match="intent conflicts"):
         _vcscore_materialization.MaterializationController(owner).recover_dirty_push()  # type: ignore[arg-type]
 
     assert owner._lock.events == ["enter", "enter", "exit", "exit"]
-    assert store.advance_materialized_calls == 1
+    assert store.advance_materialized_calls == 0
 
 
 def test_plan_materialization_preserves_filesystem_summary(mg: VcsCore) -> None:
@@ -515,12 +519,20 @@ def test_push_noop_refuses_unrelated_plain_directory_file(workspace: Path) -> No
         vcscore.deactivate()
 
 
+def _managed_filesystem(workspace: Path) -> tuple[VcsCore, FilesystemSubstrate]:
+    setup = initialize_project(workspace, adoption=None)
+    assert setup.workspace_id is not None
+    assert not (workspace / ".vcscore").exists()
+    store = Store.open_existing(str(setup.repository))
+    marker, filesystem = make_marker_filesystem_substrates(store, workspace=workspace, declarative=False)
+    assert isinstance(filesystem, FilesystemSubstrate)
+    return VcsCore(str(workspace), substrates=[marker, filesystem], store=store), filesystem
+
+
 def test_push_refuses_unrelated_git_worktree_file_before_side_effects(workspace: Path) -> None:
     subprocess.run(["git", "-C", str(workspace), "init", "-q"], check=True)
 
-    store = make_store(workspace)
-    marker, filesystem = make_marker_filesystem_substrates(store, declarative=False)
-    vcscore = VcsCore(str(workspace), substrates=[marker, filesystem], store=store)
+    vcscore, filesystem = _managed_filesystem(workspace)
     vcscore.activate()
     try:
         task = vcscore.fork(vcscore.ground, "task-baseline")
@@ -573,9 +585,7 @@ def test_push_refuses_git_index_drift_before_side_effects(workspace: Path) -> No
     subprocess.run(["git", "-C", str(workspace), "config", "user.name", "Meta Git Test"], check=True)
     subprocess.run(["git", "-C", str(workspace), "config", "user.email", "vcs-core-test@example.invalid"], check=True)
 
-    store = make_store(workspace)
-    marker, filesystem = make_marker_filesystem_substrates(store, declarative=False)
-    vcscore = VcsCore(str(workspace), substrates=[marker, filesystem], store=store)
+    vcscore, filesystem = _managed_filesystem(workspace)
     vcscore.activate()
     try:
         task = vcscore.fork(vcscore.ground, "task-baseline")
@@ -609,9 +619,7 @@ def test_push_ignores_gitignored_unsupported_path(workspace: Path) -> None:
     subprocess.run(["git", "-C", str(workspace), "config", "user.email", "vcs-core-test@example.invalid"], check=True)
     (workspace / ".git" / "info" / "exclude").write_text("ignored-link\n")
 
-    store = make_store(workspace)
-    marker, filesystem = make_marker_filesystem_substrates(store, declarative=False)
-    vcscore = VcsCore(str(workspace), substrates=[marker, filesystem], store=store)
+    vcscore, filesystem = _managed_filesystem(workspace)
     vcscore.activate()
     try:
         with vcscore._patch_manager.guard():
@@ -634,9 +642,7 @@ def test_push_refuses_to_overwrite_ignored_exact_target(workspace: Path) -> None
     subprocess.run(["git", "-C", str(workspace), "init", "-q"], check=True)
     (workspace / ".git" / "info" / "exclude").write_text("debug.log\n")
 
-    store = make_store(workspace)
-    marker, filesystem = make_marker_filesystem_substrates(store, declarative=False)
-    vcscore = VcsCore(str(workspace), substrates=[marker, filesystem], store=store)
+    vcscore, filesystem = _managed_filesystem(workspace)
     vcscore.activate()
     try:
         with vcscore._patch_manager.guard():
@@ -659,9 +665,7 @@ def test_push_refuses_ignored_unsupported_exact_target(workspace: Path) -> None:
     subprocess.run(["git", "-C", str(workspace), "init", "-q"], check=True)
     (workspace / ".git" / "info" / "exclude").write_text("ignored-dir\n")
 
-    store = make_store(workspace)
-    marker, filesystem = make_marker_filesystem_substrates(store, declarative=False)
-    vcscore = VcsCore(str(workspace), substrates=[marker, filesystem], store=store)
+    vcscore, filesystem = _managed_filesystem(workspace)
     vcscore.activate()
     try:
         with vcscore._patch_manager.guard():
@@ -678,3 +682,42 @@ def test_push_refuses_ignored_unsupported_exact_target(workspace: Path) -> None:
         assert vcscore.status().commits_ahead > 0
     finally:
         vcscore.deactivate()
+
+
+@pytest.mark.parametrize("fault", ["missing", "duplicate", "foreign", "other-resource", "other-commit", "none"])
+def test_materializer_must_cover_exact_commit_and_resource(fault: str) -> None:
+    from vcs_core.materialization import MaterializationUnit, _validate_coverage
+    from vcs_core.types import CommitInfo
+
+    pending = [
+        CommitInfo(
+            "c" + str(i),
+            "effect",
+            0,
+            {
+                "substrate": "sqlite",
+                "type": "SqlStatementBuffered",
+                "materializer_key": "sqlite-test",
+                "target_id": "resource-a",
+            },
+            [],
+        )
+        for i in range(2)
+    ]
+    ids = {"missing": ["c0"], "duplicate": ["c0", "c0"], "foreign": ["c0", "c2"], "other-commit": ["c1", "c1"]}.get(
+        fault, ["c0", "c1"]
+    )
+    unit = MaterializationUnit(
+        "unit",
+        "sqlite-test",
+        "sqlite",
+        "resource-b" if fault == "other-resource" else "resource-a",
+        "auto",
+        0,
+        intents=tuple({"commit_oid": oid} for oid in ids),
+    )
+    if fault == "none":
+        _validate_coverage(pending, [unit])
+    else:
+        with pytest.raises(RuntimeError, match="coverage"):
+            _validate_coverage(pending, [unit])

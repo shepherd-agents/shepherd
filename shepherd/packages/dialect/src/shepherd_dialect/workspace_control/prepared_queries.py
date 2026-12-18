@@ -16,8 +16,8 @@ if TYPE_CHECKING:
 def list_prepared_tasks(
     core: VcsCore, *, status: str | None = None, prefix: str | None = None
 ) -> tuple[PreparedTaskVersion, ...]:
-    """Read every selected prepared version through one retained snapshot."""
-    with core.read_binding_snapshot((TASK_LEDGER_BINDING,)) as snapshot:
+    """Read the selected prepared versions without publishing transient reader refs."""
+    with core.read_binding_snapshot((TASK_LEDGER_BINDING,), retain=False) as snapshot:
         selected = snapshot.read_selected(TASK_LEDGER_BINDING)
         if selected is None:
             return ()

@@ -18,7 +18,7 @@ def _record_pending_replay(store: Store, *, materializer_key: str) -> None:
     store._emit_effect(
         task,
         "CustomReplay",
-        {"materializer_key": materializer_key},
+        {"materializer_key": materializer_key, "target_id": "sqlite:main"},
         substrate="custom",
     )
     store.merge(task, store.GROUND_REF)
@@ -38,7 +38,10 @@ class _FakeUpstreamMaterializer:
         self.apply_calls = 0
 
     def collect_units(self, *, pending_commits, diff, status):  # type: ignore[no-untyped-def]
-        del pending_commits, diff, status
+        from dataclasses import replace
+
+        oid = next(commit.oid for commit in pending_commits if commit.metadata.get("type") == "CustomReplay")
+        self._units = (replace(self._units[0], intents=({"commit_oid": oid},)), *self._units[1:])
         return self._units
 
     def preflight_units(self, units, *, mode="pure"):  # type: ignore[no-untyped-def]
@@ -58,7 +61,10 @@ class _FakeNonPreflightMaterializer:
         self._units = units
 
     def collect_units(self, *, pending_commits, diff, status):  # type: ignore[no-untyped-def]
-        del pending_commits, diff, status
+        from dataclasses import replace
+
+        oid = next(commit.oid for commit in pending_commits if commit.metadata.get("type") == "CustomReplay")
+        self._units = (replace(self._units[0], intents=({"commit_oid": oid},)), *self._units[1:])
         return self._units
 
     def apply_units(self, units):  # type: ignore[no-untyped-def]

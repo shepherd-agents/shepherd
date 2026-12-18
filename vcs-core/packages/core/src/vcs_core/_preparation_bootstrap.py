@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 from vcs_core._file_image import FileImageManifest, FileImageRef, combine_file_images
 from vcs_core._image_request import PreparationImageRequest
 from vcs_core._preparation import _ISSUER, PreparationCapability
-from vcs_core._preparation_io import context_identity
+from vcs_core._preparation_io import context_identity, existing_context_identity
 from vcs_core._preparation_records import (
     PREPARATION_PROFILE,
     PREPARATION_PROFILES,
@@ -20,8 +20,35 @@ from vcs_core._preparation_records import (
 from vcs_core._preparation_request import PreparationRequest, validate_preparation_launch
 
 if TYPE_CHECKING:
+    from contextlib import AbstractContextManager
+
     from vcs_core._binding_publication import BindingPublicationPolicy
     from vcs_core.vcscore import VcsCore
+
+
+@dataclass(frozen=True)
+class RegistrationControl:
+    """Bounded host operations on registration configuration inside a resolved store."""
+
+    repository: Path
+
+    def hold(self) -> AbstractContextManager[None]:
+        """Serialize independent provisioners on the permanent publication lock."""
+        from vcs_core._host_locks import publication_lock
+
+        return publication_lock(self.repository / ".prepared-registration.lock", blocking=True)
+
+    def read(self) -> bytes:
+        """Read existing configuration without following links or provisioning state."""
+        from vcs_core._posix_primitives import read_owned_file
+
+        return read_owned_file(self.repository / "prepared-registration.json", maximum=1_048_576)
+
+    def publish(self, configuration: bytes) -> None:
+        """Sync a complete first configuration, then its containing directory."""
+        from vcs_core._posix_primitives import publish_bytes
+
+        publish_bytes(self.repository / "prepared-registration.json", configuration, exclusive=True)
 
 
 @dataclass(frozen=True)
@@ -53,9 +80,12 @@ class PreparationBootstrapPolicy:
 
     def to_json(self) -> dict[str, Any]:
         """Freeze host authority with admission; physical roots are administrative."""
+        return self._record(context_identity(self.control_root))
+
+    def _record(self, identity: str) -> dict[str, Any]:
         return {
             "schema": "vcs_core.preparation_bootstrap.v1",
-            "context_id": context_identity(self.control_root),
+            "context_id": identity,
             "runtime_image": self.runtime_image.to_json(),
             "artifact_binding": self.artifact_binding,
             "profile": self.profile,
@@ -167,7 +197,7 @@ def validate_bootstrap_record(value: Any, control_root: Path) -> None:
             PreparationLimits(**value["limits"]),
             value["profile"],
         )
-        if canonical(value) != canonical(policy.to_json()):
+        if canonical(value) != canonical(policy._record(existing_context_identity(control_root))):
             raise ValueError("bootstrap record fields disagree with their exact schema")
     except (KeyError, TypeError) as exc:
         raise ValueError("invalid recorded bootstrap policy") from exc

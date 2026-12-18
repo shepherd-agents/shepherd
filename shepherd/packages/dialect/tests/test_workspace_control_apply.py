@@ -410,3 +410,71 @@ def test_workspace_module_settlement_kind_map_matches_authority_routes() -> None
     assert kinds <= set(AUTHORITY_ROUTE_BY_TRANSACTION_KIND)
     for kind in kinds:
         assert AUTHORITY_ROUTE_BY_TRANSACTION_KIND[kind] == kind
+
+
+def test_direct_quote_retains_original_input_after_disjoint_application(tmp_path: Path) -> None:
+    """A decision may combine disjoint paths without changing the run's snapshot."""
+    import shepherd as sp
+    from vcs_core import InvalidRepositoryStateError
+
+    from shepherd_dialect.host_bootstrap import initialize_workspace
+
+    (tmp_path / "price").write_text("100")
+    initialize_workspace(tmp_path, adopt="worktree", init_git=True, require_git=True)
+    with sp.open(tmp_path, backend="copy") as ws:
+        source = ws.git_repo()
+        price = ws.edit("price", "120", repo=source)
+        quote = ws.edit("quote", ws.read_text("price", repo=source), repo=source)
+        original = quote.output()
+        assert price.select().settlement.action == "selected"
+        with pytest.raises(ValueError, match="current selected"):
+            ws.edit("late", "100", repo=source)
+        with pytest.raises(InvalidRepositoryStateError, match="advanced since child fork"):
+            quote.select()
+        assert quote.output_state == "unconsumed"
+        assert quote.read_text("price") == "100"
+        assert ws.read_text("price") == "120"
+        receipt = quote.apply()
+        assert receipt.settlement.action == "applied"
+        assert original.refresh().settlement_ref == quote.output().settlement_ref
+        assert quote.output_state == "applied"
+        with pytest.raises(WorkspaceControlError, match="unconsumed"):
+            original.refresh().select()
+    assert (tmp_path / "price").read_text() == "100"
+    assert not (tmp_path / "quote").exists()
+    with sp.open(tmp_path, backend="copy") as ws:
+        reopened = ws.runs[quote.ref]
+        assert reopened.read_text("price") == reopened.read_text("quote") == "100"
+        assert reopened.changed_paths == ("quote",)
+        assert ws.read_text("price") == "120"
+        assert ws.read_text("quote") == "100"
+        current = ws.git_repo()
+        ws.edit("new-quote", ws.read_text("price", repo=current), repo=current).select()
+        ws.mg.push()
+        assert reopened.read_text("price") == "100"
+    assert (tmp_path / "price").read_text() == (tmp_path / "new-quote").read_text() == "120"
+    assert (tmp_path / "quote").read_text() == "100"
+
+
+@pytest.mark.parametrize("alias_content", ["a", "b"])
+def test_alias_siblings_preserve_second_decision(tmp_path: Path, alias_content: str) -> None:
+    """Two retained spellings cannot be combined, even with identical bytes."""
+    import shepherd as sp
+
+    from shepherd_dialect.host_bootstrap import initialize_workspace
+
+    initialize_workspace(tmp_path, adopt="worktree", init_git=True, require_git=True)
+    with sp.open(tmp_path, backend="copy") as ws:
+        source = ws.git_repo()
+        a = ws.edit("Data", "a", repo=source)
+        b = ws.edit("data", alias_content, repo=source)
+        a.select()
+        with pytest.raises(WorkspaceControlError, match="overlap"):
+            b.apply()
+        assert b.output_state == "unconsumed"
+    with sp.open(tmp_path, backend="copy") as ws:
+        result = ws.runs[b.ref]
+        assert result.output_state == "unconsumed"
+        assert result.output().discard().settlement.action == "discarded"
+        with pytest.raises(WorkspaceControlError, match="unconsumed"):
+            result.discard()

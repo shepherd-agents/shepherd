@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import uuid
@@ -14,7 +15,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NoReturn, Proto
 
 from vcs_core import InvalidRepositoryStateError, terminate_as_interrupt
 from vcs_core.runtime_api import VcsCore, native_jail_available
-from vcs_core.runtime_substrate import TaskTraceSubstrateDriver
 
 from shepherd_dialect.confinement import BindingRootGrant
 from shepherd_dialect.workspace_control._confined_task_executor import (
@@ -38,12 +38,7 @@ from shepherd_dialect.workspace_control.completion import (
     run_trace_payload,
     workspace_control_trace_ref,
 )
-from shepherd_dialect.workspace_control.drivers import (
-    ShepherdRunLedgerDriver,
-    ShepherdTaskArtifactDriver,
-    ShepherdTaskLedgerDriver,
-    mint_ledger_write_authority,
-)
+from shepherd_dialect.workspace_control.drivers import mint_ledger_write_authority
 from shepherd_dialect.workspace_control.errors import (
     RunStartError,
     TaskNotFoundError,
@@ -137,6 +132,14 @@ from shepherd_dialect.workspace_control.schemas import (
     TraceRef,
     run_trace_terminal_status,
 )
+from shepherd_dialect.workspace_control.session import (
+    Execution,
+    Inspection,
+    Maintenance,
+    SessionOwner,
+    control_core,
+    execution_core,
+)
 from shepherd_dialect.workspace_control.task_resolution import resolve_task_graph, select_task
 from shepherd_dialect.workspace_control.task_sources import (
     _default_task_id,
@@ -165,6 +168,7 @@ if TYPE_CHECKING:
     from shepherd_dialect.runtime_options import RuntimeOptions
     from shepherd_dialect.workspace_control.agent_spec import AgentSpec
     from shepherd_dialect.workspace_control.changesets import Changeset
+    from shepherd_dialect.workspace_control.edit_source import EditSource
     from shepherd_dialect.workspace_control.flow_context import FlowRunContext
     from shepherd_dialect.workspace_control.prepared_task_records import PreparedTaskLock, PreparedTaskVersion
     from shepherd_dialect.workspace_control.registration import RegistrationPreparationOwner
@@ -335,7 +339,7 @@ class _WorkspaceRunPlacementDecision:
         )
 
 
-class ShepherdWorkspace:
+class ShepherdWorkspace(SessionOwner):
     """Shepherd workspace-control facade over a vcs-core workspace."""
 
     def __init__(
@@ -346,16 +350,12 @@ class ShepherdWorkspace:
         workspace_path: str | Path | None = None,
         registration_host: RegistrationHost | None = None,
     ) -> None:
-        self.mg = mg
+        super().__init__(Execution(mg))
         self._registration_host = registration_host
         self.workspace_path = None if workspace_path is None else Path(workspace_path)
-        self.trace_store_path = (
-            Path(trace_store_path) if trace_store_path is not None else _default_trace_store_path(self.workspace_path)
-        )
+        self._trace_store_path = Path(trace_store_path) if trace_store_path is not None else None
         self.tasks = TaskLibraryClient(self)
         self.runs = RunControlClient(self)
-        self._closed = False
-        self._close_pending = False
         from shepherd_dialect.workspace_control.flows import FlowControlClient
 
         self.flows = FlowControlClient(self)
@@ -366,9 +366,14 @@ class ShepherdWorkspace:
         # check and a handle-acquisition callable over `mg`, never the facade itself.
         self._named_bindings = NamedBindings(
             workspace_path=self.workspace_path,
-            ensure_open=self._ensure_open,
+            ensure_open=self._require_execution,
             acquire_handle=partial(named_subroot_git_repo, mg),
         )
+
+    @property
+    def trace_store_path(self) -> Path:
+        self._live_session("resolve trace storage")
+        return self._trace_store_path or _default_trace_store_path(self.workspace_path)
 
     @classmethod
     def discover(
@@ -378,11 +383,7 @@ class ShepherdWorkspace:
         activate: bool = True,
         backend: WorkspaceBackend | None = None,
     ) -> ShepherdWorkspace:
-        """Open an activated Shepherd workspace-control facade at ``cwd``.
-
-        The workspace-control read APIs are selected-world queries, so the
-        facade is readable by default. ``activate=False`` is reserved for
-        callers that only need an inert VcsCore handle.
+        """Open the initialized project root at ``cwd``. Use ``activate=False`` for read-only inspection.
 
         ``backend`` selects the filesystem carrier. The default ``None`` resolves
         per platform (APFS clonefile on macOS, kernel/FUSE overlay on Linux, and
@@ -390,56 +391,50 @@ class ShepherdWorkspace:
         ``"fuse"``, ``"kernel"``, or ``"copy"`` to force one explicitly.
         """
         workspace = Path(cwd).resolve()
-        repo_path = workspace / ".vcscore"
-        if not repo_path.exists():
-            raise WorkspaceControlError("not a Shepherd workspace. Run `sp init` first.")
-        from vcs_core import FilesystemSubstrate, MarkerSubstrate, Store, VcsCore, build_builtin_substrate_context
-
-        from shepherd_dialect.host_bootstrap import check_workspace_schema
-        from shepherd_dialect.run_driver import ShepherdRunDriver
-        from shepherd_dialect.workspace_control.registration_host import load_registration_host
-
-        check_workspace_schema(workspace)
-        store = Store(str(repo_path))
-        config = {} if backend is None else {"backend": backend}
-        context = build_builtin_substrate_context(store=store, workspace=workspace, config=config)
-        registration_host = load_registration_host(workspace)
-        mg = VcsCore(
-            str(workspace),
-            substrates=[
-                MarkerSubstrate(context),
-                FilesystemSubstrate(context),
-                TaskTraceSubstrateDriver(),
-                ShepherdTaskLedgerDriver(),
-                ShepherdTaskArtifactDriver(),
-                ShepherdRunLedgerDriver(),
-                ShepherdRunDriver(),
-            ],
-            store=store,
-            publication_policy=None if registration_host is None else registration_host.publication,
-            preparation_bootstrap_policy=None if registration_host is None else registration_host.bootstrap,
-        )
-        if activate:
-            mg.activate()
-        return cls(mg, workspace_path=workspace, registration_host=registration_host)
-
-    def close(self) -> None:
-        """Refuse new work immediately. Retry failed deactivation on the next close."""
-        if self._closed and not self._close_pending:
-            return
-        self._closed = True
-        self._close_pending = False
+        if not activate:
+            return cls._control_workspace(workspace)
+        mg, host = execution_core(workspace, backend)
+        mg.activate()
         try:
-            deactivate = getattr(self.mg, "deactivate", None)
-            if callable(deactivate):
-                deactivate()
+            trace = Path(mg.store.repo_path) / "shepherd" / "trace.sqlite"
+            return cls(mg, workspace_path=workspace, registration_host=host, trace_store_path=trace)
         except BaseException:
-            self._close_pending = True
+            mg.deactivate()
+            raise
+
+    @classmethod
+    def _control_workspace(cls, workspace: Path, *, maintenance: bool = False) -> ShepherdWorkspace:
+        mg = control_core(workspace, maintenance=maintenance)
+        opener = cls._maintenance if maintenance else cls._inspection
+        return opener(mg, workspace_path=workspace)
+
+    @classmethod
+    def _inspection(cls, mg: VcsCore, *, workspace_path: Path | None = None) -> ShepherdWorkspace:
+        mg.begin_inspection()
+        return cls._control_view(Inspection(mg), workspace_path)
+
+    @classmethod
+    def _maintenance(
+        cls, mg: VcsCore, *, workspace_path: Path | None = None, registration: bool = False
+    ) -> ShepherdWorkspace:
+        commands = frozenset({("trace", "append"), ("shepherd.runs", "publish")})
+        mg.begin_maintenance(commands=frozenset() if registration else commands)
+        return cls._control_view(Maintenance(mg), workspace_path)
+
+    @classmethod
+    def _control_view(cls, session: Inspection, workspace_path: Path | None) -> ShepherdWorkspace:
+        try:
+            trace = Path(session.core.store.repo_path) / "shepherd" / "trace.sqlite"
+            facade = cls(session.core, workspace_path=workspace_path, trace_store_path=trace)
+            facade._session = session
+            return facade
+        except BaseException:
+            session.close()
             raise
 
     def __enter__(self) -> Self:
         """Return this workspace for ``with sp.open(...) as workspace`` blocks."""
-        self._ensure_open("enter workspace context")
+        self._live_session("enter workspace context")
         return self
 
     def __exit__(
@@ -447,7 +442,7 @@ class ShepherdWorkspace:
         exc_type: type[BaseException] | None,
         exc: BaseException | None,
         tb: TracebackType | None,
-    ) -> bool:
+    ) -> Literal[False]:
         """Close the facade while preserving a body exception as the primary failure."""
         if exc_type is None:
             self.close()
@@ -465,51 +460,43 @@ class ShepherdWorkspace:
         return False
 
     @property
-    def closed(self) -> bool:
-        """Whether this facade has been closed."""
-        return self._closed
-
-    def _ensure_open(self, operation: str) -> None:
-        if self._closed:
-            raise WorkspaceControlError(
-                f"cannot {operation}: this Shepherd workspace facade is closed. "
-                "Open the workspace again with sp.open(...) and reacquire live handles before retrying."
-            )
-
-    @property
     def ref(self) -> WorkspaceRef:
-        """Return this facade's typed workspace identity value."""
-        if self.workspace_path is None:
-            raise WorkspaceControlError("workspace identity requires a workspace path")
-        return WorkspaceRef.from_path(self.workspace_path)
+        """Identify the verified installation independently of its checkout path."""
+        identifier = self._live_session("read workspace identity").workspace_id
+        if identifier is None:
+            raise WorkspaceControlError("workspace identity requires a verified installation")
+        return WorkspaceRef(identifier)
 
     def git_repo(self) -> GitRepo:
         """Return the current selected workspace binding as a GitRepo value noun."""
         from shepherd_dialect.workspace_control.gitrepo_handles import selected_workspace_git_repo
 
-        self._ensure_open("acquire workspace GitRepo")
+        self._live_session("acquire workspace GitRepo")
         return selected_workspace_git_repo(self.mg)
 
-    def read_text(self, *, repo: GitRepo, path: str) -> str:
+    def read_text(self, path: str, *, repo: GitRepo | None = None) -> str:
         """Read up to 1 MiB of selected UTF-8 text, preserving all line endings."""
         from shepherd_dialect.workspace_control.text_edits import read_text
 
-        self._ensure_open("read a selected file")
-        return read_text(self.mg, repo=repo, path=path)
+        self._live_session("read a selected file")
+        return read_text(self.mg, repo=self.git_repo() if repo is None else repo, path=path)
 
-    def propose(self, *, repo: GitRepo, path: str, text: str) -> WorkspaceRun:
-        """Retain a caller-supplied UTF-8 edit without writing to the checkout."""
-        from shepherd_dialect.workspace_control.text_edits import propose
+    def read_json(self, path: str, *, repo: GitRepo | None = None) -> object:
+        """Read one selected UTF-8 file and parse it as JSON."""
+        return json.loads(self.read_text(path, repo=repo))
 
-        self._ensure_open("propose a file")
-        return propose(self, repo=repo, path=path, text=text)
+    def edit(self, path: str, value: str | EditSource, *, repo: GitRepo | None = None) -> WorkspaceRun:
+        """Retain complete text or a local ``sp.FROM_CHECKOUT`` edit for review.
 
-    def propose_local(self, *, repo: GitRepo, path: str) -> WorkspaceRun:
-        """Propose one disjoint local text edit after comparing it with the last checkout."""
-        from shepherd_dialect.workspace_control.text_edits import propose
+        Edit one non-executable regular file in an existing selected directory
+        with up to 1 MiB of UTF-8 without NUL bytes. No deletion or mode changes.
+        Use the same ``repo`` as an earlier read to reject stale input. Selection
+        is a separate decision. Run ``vcs-core push`` after close to update disk.
+        """
+        from shepherd_dialect.workspace_control.text_edits import edit
 
-        self._ensure_open("propose a local file")
-        return propose(self, repo=repo, path=path, local=True)
+        self._require_execution("edit a file")
+        return edit(self, repo=self.git_repo() if repo is None else repo, path=path, value=value)
 
     def bind(self, *, root: str | Path, name: str) -> GitRepo:
         """Bind a named, disjoint sub-root ``GitRepo`` handle (Lane C, LC-1).
@@ -563,7 +550,7 @@ class ShepherdWorkspace:
         should reacquire ``workspace.git_repo()`` after selecting an output before
         starting the next run.
         """
-        self._ensure_open("start a run")
+        self._require_execution("start a run")
         resolved_args = self._resolve_run_task_args(
             task_ref,
             repo=repo,
@@ -802,7 +789,7 @@ class ShepherdWorkspace:
 
     def select(self, output: RunOutput) -> RetainedOutputSelectionResult:
         """Select a resolved retained run output into its live parent world."""
-        self._ensure_open("select a retained output")
+        self._require_execution("select a retained output")
         return self._settle_retained_run_output(output, method_name="select_retained_output")
 
     def apply(self, output: RunOutput) -> RetainedOutputSettlementResult:
@@ -815,17 +802,17 @@ class ShepherdWorkspace:
         Whole-output only: per-binding / sub-root apply stays gated on the ``commit_prepared``
         keystone. Consume-once, like every settlement verb.
         """
-        self._ensure_open("apply a retained output")
+        self._require_execution("apply a retained output")
         return self._settle_retained_run_output(output, method_name="apply_retained_output")
 
     def release(self, output: RunOutput) -> RetainedOutputSettlementResult:
         """Consume a resolved retained run output without selecting it."""
-        self._ensure_open("release a retained output")
+        self._require_execution("release a retained output")
         return self._settle_retained_run_output(output, method_name="release_retained_output")
 
     def discard(self, output: RunOutput) -> RetainedOutputSettlementResult:
         """Consume a resolved retained run output as discarded."""
-        self._ensure_open("discard a retained output")
+        self._require_execution("discard a retained output")
         return self._settle_retained_run_output(output, method_name="discard_retained_output")
 
     def _refuse_readonly_multi_binding_mutation(self, output: RunOutput, *, verb: str) -> None:
@@ -959,17 +946,21 @@ class TaskLibraryClient:
 
     def inspect_registration(self, operation_ref: str) -> RegistrationReceipt:
         """Read the exact durable outcome without acquiring a worker."""
-        self._workspace._ensure_open("inspect registration")
+        self._workspace._live_session("inspect registration")
+        if not isinstance(self._workspace._session, Execution):
+            from shepherd_dialect.workspace_control.registration_host import inspect_registration
+
+            return inspect_registration(self.mg, operation_ref)
         return self._prepared_owner(require_runtime=False).inspect(operation_ref)
 
     def cancel_registration(self, operation_ref: str) -> RegistrationReceipt:
         """Cancel an owned registration before finalization and report any cleanup debt."""
-        self._workspace._ensure_open("cancel registration")
+        self._workspace._require_maintenance("cancel registration")
         return self._prepared_owner(require_runtime=False).cancel(operation_ref)
 
     def resume_registration(self, operation_ref: str) -> RegistrationReceipt:
         """Resume one interrupted registration, never replaying a consumed preparation attempt."""
-        self._workspace._ensure_open("resume registration")
+        self._workspace._require_maintenance("resume registration")
         with self._registration_writes:
             owner = self._prepared_owner(require_runtime=False)
             receipt = owner.resume(operation_ref)
@@ -1037,7 +1028,7 @@ class TaskLibraryClient:
         source_identity: str | None = None,
     ) -> WorkspaceTask:
         """Return the exact registered task, reusing an identical active definition."""
-        self._workspace._ensure_open("register a task")
+        self._workspace._require_execution("register a task")
         return self._register_definition(
             source,
             task_id=task_id,
@@ -1104,7 +1095,7 @@ class TaskLibraryClient:
         source_identity: str | None = None,
     ) -> WorkspaceTask:
         """Capture one explicit Python file, independent of the client's import path."""
-        self._workspace._ensure_open("register a task file")
+        self._workspace._require_execution("register a task file")
         _refuse_producer(produced_by_run, source_identity)
         from shepherd_dialect.workspace_control.prepared_ingress import capture_source_file
 
@@ -1137,7 +1128,7 @@ class TaskLibraryClient:
         source_identity: str | None = None,
     ) -> WorkspaceTask:
         """Replace an exact active definition using one file, without importing it."""
-        self._workspace._ensure_open("update a task file")
+        self._workspace._require_execution("update a task file")
         _refuse_producer(produced_by_run, source_identity)
         from shepherd_dialect.workspace_control.prepared_ingress import capture_source_file
 
@@ -1156,7 +1147,7 @@ class TaskLibraryClient:
     def _register_writer(self, spec: AgentSpec) -> WorkspaceTask:
         from shepherd_dialect.workspace_control.agent_spec import AgentSpec, writer_spec
 
-        self._workspace._ensure_open("register the text writer")
+        self._workspace._require_execution("register the text writer")
         if type(spec) is not AgentSpec or spec.canonical_bytes != writer_spec().canonical_bytes:
             raise TaskRegistrationError("invalid built-in text writer")
         return self._register_captured(
@@ -1187,7 +1178,7 @@ class TaskLibraryClient:
         derived_from: tuple[str, ...] = (),
     ) -> WorkspaceTask:
         """Commit a generated source update derived from an existing task version."""
-        self._workspace._ensure_open("update task source")
+        self._workspace._require_execution("update task source")
         _refuse_producer(produced_by_run)
         from shepherd_dialect.workspace_control.prepared_ingress import capture_source_text
 
@@ -1222,7 +1213,7 @@ class TaskLibraryClient:
         package of the prepared runtime (for example ``queue``, ``json``, ``shepherd`` or
         ``pydantic``); registration refuses such a name before anything is prepared.
         """
-        self._workspace._ensure_open("register task source")
+        self._workspace._require_execution("register task source")
         _refuse_producer(produced_by_run)
         from shepherd_dialect.workspace_control.prepared_ingress import capture_source_text
 
@@ -1252,7 +1243,7 @@ class TaskLibraryClient:
         metadata: Mapping[str, object] | None = None,
     ) -> WorkspaceTask:
         """Commit an updated task definition version."""
-        self._workspace._ensure_open("update a task")
+        self._workspace._require_execution("update a task")
         return self._register_definition(
             source,
             task_id=task_id,
@@ -1326,7 +1317,7 @@ class TaskLibraryClient:
 
     def activate(self, task_ref: TaskRefInput) -> PreparedTaskVersion:
         """Return an already-active prepared version; preparation admits dependencies first."""
-        self._workspace._ensure_open("activate a task")
+        self._workspace._require_execution("activate a task")
         task_ref_id = coerce_task_ref(task_ref)
         task = get_task(self.mg, task_ref_id)
         if task is None:
@@ -1355,6 +1346,12 @@ class RunControlClient:
 
     def __init__(self, workspace: ShepherdWorkspace) -> None:
         self._workspace = workspace
+
+    def __getitem__(self, key: RunRefInput) -> WorkspaceRun:
+        """Look up one exact attempt in this workspace without running it."""
+        from shepherd_dialect.workspace_control.run_handles import exact_run
+
+        return exact_run(self._workspace, key)
 
     @property
     def mg(self) -> VcsCore:
@@ -1408,11 +1405,14 @@ class RunControlClient:
         state: str | None = None,
         trace_store: Any = None,
     ) -> tuple[RunOutput, ...]:
+        self._workspace._live_session("read run outputs")
         owned_store = None
         if trace_store is None:
             from shepherd2.trace_store import SQLiteTraceStore
 
-            owned_store = SQLiteTraceStore(self._workspace.trace_store_path)
+            if not self.output_citations(run_ref=run_ref, binding=binding):
+                return ()
+            owned_store = SQLiteTraceStore.open_readonly(self._workspace.trace_store_path)
             trace_store = owned_store
         try:
             run_ref_id, exact_run_ref = _coerce_optional_run_query_input(run_ref)
@@ -1478,7 +1478,7 @@ class RunControlClient:
         trace_store: Any = None,
     ) -> RunOutput:
         """Resolve exactly one run-owned output for a mutation/settlement boundary."""
-        self._workspace._ensure_open("resolve a run output for settlement")
+        self._workspace._require_execution("resolve a run output for settlement")
         if not isinstance(output_name, str) or not output_name:
             raise WorkspaceControlError("run output settlement output_name must be a non-empty string")
         try:
@@ -1503,14 +1503,16 @@ class RunControlClient:
 
     def repair_seal(self, run_ref: str, *, cancel: bool = False, resume: bool = False) -> JsonObject:
         """Inspect or explicitly resolve one interrupted run by its full ID."""
-        self._workspace._ensure_open("repair a run")
+        self._workspace._live_session("repair a run")
+        if cancel or resume:
+            self._workspace._require_maintenance("repair a run")
         return repair_seal(self, run_ref, cancel=cancel, resume=resume, project=_completed_launch)
 
     def publish_retained_workspace_output(self, run_ref: RunRefInput) -> RunRecord:
         """Publish or repair the retained workspace output for one terminal run."""
         from shepherd_dialect.workspace_control.output_transition import publish_retained_workspace_output
 
-        self._workspace._ensure_open("publish a retained workspace output")
+        self._workspace._require_maintenance("publish a retained workspace output")
         try:
             run_ref_id = coerce_exact_run_ref(run_ref)
         except ValueError as exc:
@@ -1585,7 +1587,7 @@ class RunControlClient:
         placement: WorkspaceRunPlacement = "auto",
     ) -> RunRecord:
         """Compatibility start surface routed through the retained nucleus spine."""
-        self._workspace._ensure_open("start a run")
+        self._workspace._require_execution("start a run")
         if os.environ.get(_FENCED_RUN_START_ENV) != "1":
             raise RunStartError(_FENCED_RUN_START_MESSAGE)
         return self.start_retained_workspace_run(
@@ -3454,8 +3456,11 @@ def _next_version(existing_versions: tuple[PreparedTaskVersion, ...]) -> str:
 
 
 def _default_trace_store_path(workspace_path: Path | None) -> Path:
-    workspace = workspace_path if workspace_path is not None else Path.cwd()
-    return Path(workspace) / ".vcscore" / "shepherd" / "trace.sqlite"
+    from shepherd_dialect.host_bootstrap import workspace_repository
+
+    if workspace_path is None:
+        raise WorkspaceControlError("a detached workspace requires a verified trace location")
+    return workspace_repository(workspace_path) / "shepherd" / "trace.sqlite"
 
 
 def _utc_now() -> str:

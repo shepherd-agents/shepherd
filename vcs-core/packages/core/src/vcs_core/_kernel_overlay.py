@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from vcs_core._errors import ReadOnlyCarrierError, UnsupportedOverlayEntryError
-from vcs_core._overlay_entries import unsupported_overlay_entry_kind
+from vcs_core._overlay_entries import unsupported_overlay_entry_kind, validate_overlay_path
 from vcs_core._workspace_paths import normalize_workspace_relative_path
 from vcs_core.types import FileState, normalize_git_filemode, posix_to_git_mode
 
@@ -55,6 +55,8 @@ class KernelOverlayBackend:
         self._base_lowerdir = (base_lowerdir or workspace).resolve()
         self._base_tree_oid = base_tree_oid
         self._state_root = state_root.resolve()
+        validate_overlay_path(self._base_lowerdir)
+        validate_overlay_path(self._state_root)
         self._ground_root = self._state_root / self.GROUND_SCOPE_ID
         self._scopes_root = self._state_root / "scopes"
         self._base_tree_oid_path = self._state_root / "base-tree-oid"
@@ -272,6 +274,7 @@ class KernelOverlayBackend:
             root = self._ground_root
         else:
             root = self._scopes_root / scope_id
+        validate_overlay_path(root)
         return LayerPaths(root=root, upper=root / "upper", work=root / "work", merged=root / "merged")
 
     def _merged_file_path(self, scope_id: str, path: str) -> Path:

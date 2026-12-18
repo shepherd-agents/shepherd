@@ -34,7 +34,13 @@ from vcs_core._world_types import (
     compact_json_bytes,
     load_canonical_json,
 )
-from vcs_core.git_store import build_tree, create_commit_with_recovery, create_or_update_reference, insert_tree_entry
+from vcs_core.git_store import (
+    build_tree,
+    create_commit_with_recovery,
+    create_or_update_reference,
+    ensure_alternates,
+    insert_tree_entry,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -101,7 +107,7 @@ class SubstrateStore:
         path = Path(repo_path)
         repo = _open_or_init_bare_repo(path)
         if shared_object_repo_path is not None:
-            repo = _ensure_alternates(repo, path, Path(shared_object_repo_path))
+            repo = ensure_alternates(repo, path, Path(shared_object_repo_path))
         store = cls(str(path), identity, repo=repo)
         try:
             existing_identity = store.read_identity()
@@ -130,7 +136,15 @@ class SubstrateStore:
         path = Path(repo_path)
         repo = _open_existing_bare_repo(path)
         if shared_object_repo_path is not None:
-            repo = _ensure_alternates(repo, path, Path(shared_object_repo_path))
+            expected = (Path(shared_object_repo_path) / "objects").resolve()
+            alternates = path / "objects" / "info" / "alternates"
+            if (
+                not expected.is_dir()
+                or alternates.is_symlink()
+                or not alternates.is_file()
+                or alternates.read_text(encoding="utf-8").splitlines() != [str(expected)]
+            ):
+                raise InvalidRepositoryStateError(f"Missing or inconsistent object alternates for {path}.")
         store = cls(str(path), identity, repo=repo)
         try:
             existing_identity = store.read_identity()
@@ -1264,37 +1278,6 @@ class SubstrateStore:
                 raise InvalidRepositoryStateError(
                     f"tree-backed substrate revision has unsupported file mode at {path!r}: 0o{entry.filemode:o}"
                 )
-
-
-def _ensure_alternates(repo: pygit2.Repository, repo_path: Path, source_repo_path: Path) -> pygit2.Repository:
-    """Configure ``objects/info/alternates`` so ``repo`` can read source ODB.
-
-    libgit2 caches the alternates list at first object access, so this function
-    writes the alternates entry idempotently and returns a freshly-opened
-    repository handle that will discover the new alternate on its next ODB
-    lookup. The original ``repo`` handle remains valid for the caller's
-    bookkeeping but should not be used for object reads that depend on the
-    alternate.
-    """
-    source_objects = (source_repo_path / "objects").resolve()
-    if not source_objects.is_dir():
-        raise InvalidRepositoryStateError(
-            f"shared object repo does not contain an objects directory: {source_repo_path}"
-        )
-    alternates_path = Path(repo.path) / "objects" / "info" / "alternates"
-    alternates_path.parent.mkdir(parents=True, exist_ok=True)
-    desired_line = str(source_objects)
-    existing_lines: list[str] = []
-    if alternates_path.exists():
-        existing_lines = [
-            line.strip() for line in alternates_path.read_text(encoding="utf-8").splitlines() if line.strip()
-        ]
-        if desired_line in existing_lines:
-            return repo
-    new_lines = [*existing_lines, desired_line]
-    alternates_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
-    # Re-open so libgit2 discovers the new alternate entry on its next lookup.
-    return pygit2.Repository(str(repo_path))
 
 
 def _open_or_init_bare_repo(path: Path) -> pygit2.Repository:

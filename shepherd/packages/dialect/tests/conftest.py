@@ -161,3 +161,10 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     marker = pytest.mark.skip(reason=skip_reason)
     for item in native_items:
         item.add_marker(marker)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_workspace_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Share one private installation namespace only with this test's children."""
+    home = tmp_path_factory.mktemp("installation") / "home"
+    monkeypatch.setenv("VCS_CORE_HOME", str(home))

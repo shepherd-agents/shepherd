@@ -424,3 +424,105 @@ def test_file_capture_is_bounded_and_refuses_aliases_before_provisioning(project
             ws.tasks.register_file(source, entrypoint="run")
         assert not (project / ".vcscore/prepared-runtime").exists()
         assert ws.tasks.list() == ()
+
+
+@pytest.mark.parametrize("action", ["cancel", "resume"])
+@pytest.mark.parametrize("prepared", [False, True])
+def test_registration_after_managed_checkout_loss(tmp_path, monkeypatch, synthetic_worker, action, prepared):
+    """Only the exact staged registration may complete after loss. Never launch it again."""
+    import shutil
+
+    from vcs_core.runtime_api import detached_core
+
+    from shepherd_dialect.workspace_control.registration_host import registration_blockers, repair_registration
+
+    def stop(_owner, _ref):
+        raise OSError("after staging")
+
+    project = tmp_path / "old"
+    project.mkdir()
+    initialize_workspace(project, adopt="worktree", init_git=True, require_git=True)
+    with sp.open(project, backend="copy") as ws:
+        identifier = ws.ref.id
+        with monkeypatch.context() as fault:
+            fault.setattr(RegistrationPreparationOwner, "publish_candidate", stop)
+            with pytest.raises(TaskRegistrationOutcomeError) as failure:
+                if prepared:
+                    ws.tasks.register_source(**_WORKER)
+                else:
+                    ws.tasks.register(_spec())
+        ref = failure.value.operation_ref
+    calls = list(synthetic_worker)
+    shutil.rmtree(project)
+    with sp.ShepherdWorkspace._inspection(detached_core(identifier, substrates=[])) as view:
+        assert registration_blockers(view.mg) == [ref]
+        assert view.tasks.inspect_registration(ref).to_json()["operation_ref"] == ref
+    with pytest.raises(ValueError, match="unknown registration"):
+        repair_registration(identifier, ref[:-1], action=action)
+    receipt = repair_registration(identifier, ref, action=action)
+    assert receipt.to_json()["outcome"] == ("published" if action == "resume" else "cancelled")
+    assert not receipt.to_json()["cleanup_pending"]
+    assert repair_registration(identifier, ref, action=action) == receipt
+    with sp.ShepherdWorkspace._inspection(detached_core(identifier, substrates=[])) as view:
+        assert registration_blockers(view.mg) == []
+        assert view.tasks.inspect_registration(ref) == receipt
+        assert len(view.tasks.list()) == int(action == "resume")
+    assert synthetic_worker == calls
+    assert not project.exists()
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_registration_configuration_retry_preserves_context(project, synthetic_worker, monkeypatch, committed):
+    """Retry from a surviving runtime with or without the synchronized configuration."""
+    from vcs_core.runtime_api import RegistrationControl
+
+    publish = RegistrationControl.publish
+
+    def stop(control, payload):
+        if committed:
+            publish(control, payload)
+        raise OSError("configuration interrupted")
+
+    with sp.open(project, backend="copy") as ws:
+        ws.tasks.register(_spec())
+        context = ws.tasks._registration_preparation.publication.context_id
+        with monkeypatch.context() as fault:
+            fault.setattr(RegistrationControl, "publish", stop)
+            with pytest.raises(OSError, match="configuration interrupted"):
+                ws.tasks.register_source(**_WORKER)
+        assert ws.tasks.get("tasks.task") is None
+        assert not synthetic_worker
+    with sp.open(project, backend="copy") as ws:
+        task = ws.tasks.register_source(**_WORKER)
+        assert task.task_ref == "tasks.task@v1"
+        owner = ws.tasks._registration_preparation
+        assert owner.publication.context_id == context
+        assert len(owner.publication.retained_operations()) == 2
+        assert len(synthetic_worker) == 1
+
+
+def test_detached_unprepared_source_cannot_launch_a_worker(tmp_path, synthetic_worker, monkeypatch):
+    """An interrupted admission alone never authorizes new execution after loss."""
+    import shutil
+
+    from shepherd_dialect.workspace_control.registration_host import repair_registration
+
+    def stop(_owner, _ref):
+        raise OSError("stop before worker acquisition")
+
+    project = tmp_path / "generated"
+    project.mkdir()
+    initialize_workspace(project, adopt="worktree", init_git=True, require_git=True)
+    with sp.open(project, backend="copy") as ws:
+        identifier = ws.ref.id
+        with monkeypatch.context() as fault:
+            fault.setattr(RegistrationPreparationOwner, "prepare_candidate", stop)
+            with pytest.raises(TaskRegistrationOutcomeError) as failure:
+                ws.tasks.register_source(**_WORKER)
+        ref = failure.value.operation_ref
+    shutil.rmtree(project)
+    with pytest.raises(ValueError, match="Python preparation did not complete"):
+        repair_registration(identifier, ref, action="resume")
+    assert not synthetic_worker
+    assert repair_registration(identifier, ref, action="cancel").to_json()["outcome"] == "cancelled"
+    assert not synthetic_worker

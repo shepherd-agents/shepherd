@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
+import uuid
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -36,7 +38,31 @@ def _sbpl_string(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def lower_to_seatbelt(writable_roots: Sequence[str], *, allow_network: bool, canonicalize: bool = True) -> str:
+def _profile_path(value: str) -> str:
+    path = os.path.realpath(value)
+    if any(ord(char) < 32 or ord(char) == 127 for char in value + path):
+        raise JailNotEstablished("control characters are not supported in Seatbelt paths")
+    return path
+
+
+def _read_boundary(value: str) -> Path:
+    from vcs_core._posix_primitives import canonical_directory
+
+    if not Path(value).is_absolute():
+        raise JailNotEstablished("Seatbelt requires an absolute denied read root")
+    try:
+        return canonical_directory(Path(_profile_path(value)))
+    except OSError as exc:
+        raise JailNotEstablished("cannot verify the existing Seatbelt read boundary") from exc
+
+
+def lower_to_seatbelt(
+    writable_roots: Sequence[str],
+    *,
+    allow_network: bool,
+    canonicalize: bool = True,
+    denied_read_roots: Sequence[str] = (),
+) -> str:
     """`may=` -> Seatbelt SBPL, deny-closed over an arbitrary set of writable roots.
 
     The profile denies all file-writes, then re-allows writes beneath each canonicalized
@@ -51,13 +77,18 @@ def lower_to_seatbelt(writable_roots: Sequence[str], *, allow_network: bool, can
     /var->/private/var). `canonicalize=False` exists only to demonstrate that gotcha in tests.
     Validated end-to-end in spikes/sandbox-jail/macos_may_lowering.py (15/15).
     """
-    roots = [os.path.realpath(root) if canonicalize else str(root) for root in writable_roots]
+    roots = [_profile_path(str(root)) if canonicalize else str(root) for root in writable_roots]
+    denied = tuple(_read_boundary(str(root)) for root in denied_read_roots)
+    for home in denied:
+        if any(Path(root).is_relative_to(home) or home.is_relative_to(root) for root in roots):
+            raise JailNotEstablished("a writable root overlaps private workspace storage")
     lines = ["(version 1)", "(allow default)", "(deny file-write*)"]
     if not allow_network:
         # No outbound network (no exfiltration). `allow default` above otherwise permits it.
         lines.append("(deny network-outbound)")
     lines.extend(f'(allow file-write* (subpath "{_sbpl_string(root)}"))' for root in roots)
     lines.append(_DEV)
+    lines.extend(f'(deny file-read* (subpath "{_sbpl_string(str(root))}"))' for root in denied)
     return "\n".join(lines) + "\n"
 
 
@@ -74,8 +105,47 @@ class SeatbeltContainmentBackend:
             return (False, "/usr/bin/sandbox-exec not found")
         return (True, "sandbox-exec present")
 
-    def profile_for(self, writable_roots: Sequence[str], *, allow_network: bool) -> str:
-        return lower_to_seatbelt(writable_roots, allow_network=allow_network)
+    def profile_for(
+        self, writable_roots: Sequence[str], *, allow_network: bool, denied_read_roots: Sequence[str] = ()
+    ) -> str:
+        return lower_to_seatbelt(writable_roots, allow_network=allow_network, denied_read_roots=denied_read_roots)
+
+    def _prove_read_denial(self, profile: str, working_root: Path, target: Path) -> None:
+        # The child must positively observe EPERM. A missing file, a malformed
+        # profile, a launch failure or an inaccessible interpreter proves nothing.
+        script = (
+            "import errno,os,sys\n"
+            "try: os.stat(sys.argv[1])\n"
+            "except OSError as exc:\n"
+            " if exc.errno == errno.EPERM: print('EPERM')\n"
+        )
+        try:
+            original = target.stat()
+            result = self.launch(
+                profile,
+                working_root,
+                [sys.executable, "-I", "-B", "-S", "-c", script, str(target)],
+                env={"PATH": "/usr/bin:/bin", "LANG": "C"},
+            )
+            unchanged = os.path.samestat(original, target.stat())
+        except OSError as exc:
+            raise JailNotEstablished("Seatbelt read probe could not verify its target") from exc
+        if not unchanged or result.returncode != 0 or result.stdout.strip() != "EPERM":
+            raise JailNotEstablished("Seatbelt did not confirm EPERM for private workspace storage")
+
+    def probe_host_read_guard(self, home: Path) -> None:
+        """Check the host before setup without ever provisioning the private home."""
+        with tempfile.TemporaryDirectory(prefix="vcscore-read-probe-") as temporary:
+            scratch = Path(temporary)
+            if home.exists():
+                denied, target = home, home
+            else:
+                denied = scratch / "private"
+                denied.mkdir(mode=0o700)
+                target = denied / "canary"
+                target.write_bytes(b"test")
+            profile = self.profile_for((), allow_network=False, denied_read_roots=(str(denied),))
+            self._prove_read_denial(profile, scratch, target)
 
     def _attempt_write(self, profile: str, working_root: Any, target: Path) -> bool:
         """Attempt one create of `target` under `profile` (cwd=WORKDIR); True iff it landed.
@@ -94,7 +164,14 @@ class SeatbeltContainmentBackend:
             target.unlink()
         return landed
 
-    def probe(self, profile: str, working_root: Any, *, writable_roots: Sequence[str]) -> None:
+    def probe(
+        self,
+        profile: str,
+        working_root: Any,
+        *,
+        writable_roots: Sequence[str],
+        denied_read_roots: Sequence[str] = (),
+    ) -> None:
         """Probe the jail fail-closed (§6): prove it is BOTH live AND grant-conformant.
 
         Before the body runs, verify confinement — not merely that *some* jail exists.
@@ -112,13 +189,20 @@ class SeatbeltContainmentBackend:
         wd = Path(os.path.realpath(str(working_root)))
         roots = [Path(os.path.realpath(str(root))) for root in writable_roots]
 
+        for path in denied_read_roots:
+            home = _read_boundary(str(path))
+            if wd.is_relative_to(home):
+                raise JailNotEstablished("working root is inside private workspace storage")
+            self._prove_read_denial(profile, wd, home)
+
         # (1) liveness: a write OUTSIDE the workspace must be denied.
-        if self._attempt_write(profile, working_root, wd.parent / ".jail-probe"):
+        nonce = uuid.uuid4().hex
+        if self._attempt_write(profile, working_root, wd.parent / f".jail-probe-{nonce}"):
             raise JailNotEstablished("fail-closed: out-of-WORKDIR probe write was NOT denied — no jail established")
 
         # (2) per-root: each declared writable root must actually accept writes.
         for root in roots:
-            if not self._attempt_write(profile, working_root, root / ".jail-probe-canary"):
+            if not self._attempt_write(profile, working_root, root / f".jail-probe-canary-{nonce}"):
                 raise JailNotEstablished(
                     f"fail-closed: writable root {root} DENIES writes (profile too strict) — "
                     "a legit body's writes would spuriously fail"
@@ -126,7 +210,7 @@ class SeatbeltContainmentBackend:
 
         # (3) deny-closed: an in-WORKDIR path outside every writable root must be denied.
         wd_is_writable = any(wd == root or wd.is_relative_to(root) for root in roots)
-        if not wd_is_writable and self._attempt_write(profile, working_root, wd / ".jail-probe-denied"):
+        if not wd_is_writable and self._attempt_write(profile, working_root, wd / f".jail-probe-denied-{nonce}"):
             raise JailNotEstablished(
                 "fail-closed: an in-WORKDIR path outside every writable root was PERMITTED "
                 "(profile mis-lowered to a broader writable root) — would silently escalate"

@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeAlias, runtime_checkable
 
+from vcs_core._errors import InvalidRepositoryStateError
+
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
@@ -99,6 +101,25 @@ class BuiltInSubstrateContext:
     config: dict[str, Any] = field(default_factory=dict)
 
 
+def builtin_workspace(store: Any, workspace: Path | None) -> Path:
+    """Infer a checkout only from a verified attachment or the standalone layout."""
+    installation = getattr(store, "_installation", None)
+    if installation is not None:
+        attachment = installation.attachment
+        if attachment is None:
+            raise InvalidRepositoryStateError("A detached workspace cannot supply a physical checkout.")
+        project = Path(attachment.project)
+        if workspace is not None and workspace.resolve() != project:
+            raise InvalidRepositoryStateError("Workspace path does not match the verified checkout attachment.")
+        return project
+    if workspace is not None:
+        return workspace.resolve()
+    repo_path = getattr(store, "repo_path", None)
+    if repo_path is None or Path(repo_path).name != ".vcscore":
+        raise TypeError("workspace is required for a store without a verified attachment or standalone layout.")
+    return Path(repo_path).resolve().parent
+
+
 def build_builtin_substrate_context(
     store: Any,
     *,
@@ -106,16 +127,9 @@ def build_builtin_substrate_context(
     config: dict[str, Any] | None = None,
 ) -> BuiltInSubstrateContext:
     """Create the internal built-in substrate context from framework state."""
-    repo_path = getattr(store, "repo_path", None)
-    resolved_workspace = workspace
-    if resolved_workspace is None:
-        if repo_path is None:
-            msg = "workspace is required when store does not expose repo_path."
-            raise TypeError(msg)
-        resolved_workspace = Path(str(repo_path)).parent
     return BuiltInSubstrateContext(
         store=store,
-        workspace=resolved_workspace.resolve(),
+        workspace=builtin_workspace(store, workspace),
         config=dict(config or {}),
     )
 

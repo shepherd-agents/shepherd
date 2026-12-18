@@ -50,7 +50,7 @@ from vcs_core._lifecycle_progress import LifecycleProgress
 from vcs_core._lifecycle_recovery import LifecycleRecovery, LifecycleRecoveryDependencies
 from vcs_core._lifecycle_run import LifecycleRun, LifecycleScopeState
 from vcs_core._lifecycle_state import LifecycleRunState
-from vcs_core._lock import acquire_session_lock, release_session_lock
+from vcs_core._lock import claim_execution_session, release_session_lock
 from vcs_core._permission_plan_evidence import PermissionPlanEvidenceError, validate_permission_plan_evidence
 from vcs_core._projection_store import ScopeRegistryEntry, ScopeRegistryStatus
 from vcs_core._readiness_admission import (
@@ -168,7 +168,7 @@ def activate(
             )
         if owner._pending_deactivation is not None:
             raise InvalidRepositoryStateError("Retry deactivate() before opening another session.")
-        acquire_session_lock(owner._repo_path, owner._session_id)
+        claim_execution_session(owner)
         try:
             if recover is not None:
                 owner.recover_materialization(mode=recover)

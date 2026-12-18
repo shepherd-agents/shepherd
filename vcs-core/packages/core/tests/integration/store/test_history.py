@@ -396,3 +396,58 @@ def test_list_archive_refs(store: Store) -> None:
     archives = store.list_archive_refs()
     assert len(archives) == 1
     assert archives[0].startswith("refs/vcscore/archive/to-archive-")
+
+
+@pytest.mark.parametrize("first_parent", [True, False])
+def test_pending_interval_follows_all_parents_once(store: Store, first_parent: bool) -> None:
+    """Compare the coordinator walk with independent Git reachability, including a side branch."""
+    import subprocess
+
+    import pygit2
+
+    repo = store._repo
+    root = repo.references[Store.GROUND_REF].peel(pygit2.Commit)
+    sig = pygit2.Signature("Example", "test@example.net")
+
+    def commit(message: str, *parents: pygit2.Oid) -> pygit2.Oid:
+        return repo.create_commit(None, sig, sig, message, root.tree.id, list(parents))
+
+    baseline = commit("baseline", root.id)
+    side = commit("side", root.id)
+    tip = commit("tip", side)
+    parents = (baseline, tip) if first_parent else (tip, baseline)
+    merged = commit("merge", *parents)
+    repo.references[Store.MAT_REF].set_target(baseline)
+    repo.references[Store.GROUND_REF].set_target(merged)
+    expected = subprocess.check_output(
+        ["git", "rev-list", str(merged), "^" + str(baseline)], cwd=store.repo_path, text=True
+    ).splitlines()
+    assert [row.oid for row in store.walk_pending()] == [str(side), str(tip), str(merged)]
+    assert len(expected) == store.status().commits_ahead == 3
+    assert set(expected) == {row.oid for row in store.walk_pending()}
+    repo.references[Store.MAT_REF].set_target(commit("unreachable", root.id))
+    with pytest.raises(RuntimeError, match="not reachable"):
+        store.walk_pending()
+    with pytest.raises(RuntimeError, match="not reachable"):
+        store.status()
+
+
+def test_pending_interval_cannot_silently_truncate(store: Store) -> None:
+    import pygit2
+
+    repo = store._repo
+    root = repo.references[Store.GROUND_REF].peel(pygit2.Commit)
+    sig = pygit2.Signature("Example", "test@example.net")
+    head = root.id
+    for index in range(503):
+        head = repo.create_commit(None, sig, sig, f"marker {index}", root.tree.id, [head])
+    repo.references[Store.GROUND_REF].set_target(head)
+    assert store.status().commits_ahead == len(store.walk_pending()) == 503
+    assert store.walk_pending()[0].message == "marker 0"
+    with pytest.raises(RuntimeError, match="incomplete"):
+        store.walk_pending(max_count=500)
+    empty = repo.TreeBuilder().write()
+    invalid = repo.create_commit(None, sig, sig, "invalid", empty, [head])
+    repo.references[Store.GROUND_REF].set_target(invalid)
+    with pytest.raises(RuntimeError, match="effect metadata"):
+        store.walk_pending()

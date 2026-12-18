@@ -122,6 +122,7 @@ class ConfinementSpec:
 
     writable_roots: tuple[str, ...] = ()
     network: NetworkPolicy = field(default_factory=NetworkPolicy.deny_all)
+    denied_read_roots: tuple[str, ...] = ()
 
     @classmethod
     def read_only(cls) -> ConfinementSpec:
@@ -179,6 +180,7 @@ class ExecutionCapability:
     working_path: Path
     isolation: str
     _containment: ContainmentBackend | None = None
+    denied_read_roots: tuple[str, ...] = ()
 
     def launch_confined(
         self,
@@ -197,11 +199,29 @@ class ExecutionCapability:
                 "refuses rather than running unconfined (real-implies-jail-capable-host)."
             )
         writable_roots, allow_network = _resolve_spec(spec)
-        profile = self._containment.profile_for(writable_roots, allow_network=allow_network)
-        self._containment.probe(profile, self.working_path, writable_roots=writable_roots)  # fail-closed first
+        denied = tuple(dict.fromkeys((*self.denied_read_roots, *spec.denied_read_roots)))
+        if denied:
+            from vcs_core._seatbelt_containment import SeatbeltContainmentBackend
+
+            if not isinstance(self._containment, SeatbeltContainmentBackend):
+                raise UnsupportedConfinementSpecError("this backend cannot enforce denied read roots")
+            profile = self._containment.profile_for(
+                writable_roots,
+                allow_network=allow_network,
+                denied_read_roots=denied,
+            )
+            self._containment.probe(profile, self.working_path, writable_roots=writable_roots, denied_read_roots=denied)
+        else:
+            profile = self._containment.profile_for(writable_roots, allow_network=allow_network)
+            self._containment.probe(profile, self.working_path, writable_roots=writable_roots)
+        # Private host control paths are never task input, including on Linux
+        # where the jail limits writes and makes no same-UID read guarantee.
+        guest = dict(os.environ if env is None else env)
+        guest.pop("VCS_CORE_HOME", None)
+        guest.pop("VCS_CORE_CACHE_HOME", None)
         if input_text is not None:
-            return self._containment.launch(profile, self.working_path, command, env=env, input_text=input_text)
-        return self._containment.launch(profile, self.working_path, command, env=env)
+            return self._containment.launch(profile, self.working_path, command, env=guest, input_text=input_text)
+        return self._containment.launch(profile, self.working_path, command, env=guest)
 
 
 @runtime_checkable

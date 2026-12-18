@@ -80,18 +80,27 @@ def test_dead_holder_lock_is_reclaimed(tmp_path: Path) -> None:
 def test_reused_pid_lock_is_reclaimed(tmp_path: Path) -> None:
     """A dead session whose PID was recycled auto-heals: the recorded start time no longer
     matches the process now at that PID, so the stale lock is reclaimed rather than blocking."""
-    if _process_start_time(os.getpid()) is None:
-        pytest.skip("process start time is unavailable (psutil missing); reuse cannot be detected")
+    started = _process_start_time(os.getpid())
+    assert started is not None
+    recorded = started[:-1] + ("1" if started.endswith("0") else "0")
     _plant_lock(
         tmp_path,
         session_id="dead-but-pid-recycled",
         pid=os.getpid(),  # PID is alive...
         age_seconds=1.0,
-        start_time="0.0",  # ...but recorded as a different process => recycled
+        start_time=recorded,  # same platform key, different process
     )
     acquire_session_lock(str(tmp_path), "next-run")  # identity mismatch => reclaim, must not raise
     assert _held_by(tmp_path) == "next-run"
     release_session_lock(str(tmp_path), "next-run")
+
+
+@pytest.mark.parametrize("start", ["0", "start", "0.0"])
+def test_unverifiable_identity_never_reclaims_a_live_process(tmp_path: Path, start: str) -> None:
+    _plant_lock(tmp_path, session_id="old", pid=os.getpid(), age_seconds=99_000, start_time=start)
+    with pytest.raises(ActivationError):
+        acquire_session_lock(str(tmp_path), "next")
+    assert _held_by(tmp_path) == "old"
 
 
 def test_legacy_three_line_lock_with_live_pid_is_refused(tmp_path: Path) -> None:

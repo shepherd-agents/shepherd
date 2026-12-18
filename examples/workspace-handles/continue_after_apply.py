@@ -49,7 +49,7 @@ def checkout() -> dict[str, str]:
     }
 
 
-def propose(ws: sp.ShepherdWorkspace, label: str, *, prepared: bool) -> sp.RunOutput:
+def propose(ws: sp.ShepherdWorkspace, label: str, *, prepared: bool) -> sp.WorkspaceRun:
     """Inspect exactly one retained proposal."""
     name = "A" if label == "other" else label
     expected = {"C": "AB", "Z": "ABAB"}.get(label, label)
@@ -66,13 +66,12 @@ def propose(ws: sp.ShepherdWorkspace, label: str, *, prepared: bool) -> sp.RunOu
         # Keep the edit deterministic so the example works without an account.
         text = label
         if name in {"C", "Z"}:
-            text = ws.read_text(repo=repo, path="src/data/A.txt") + ws.read_text(repo=repo, path="src/data/B.txt")
+            text = ws.read_text("src/data/A.txt", repo=repo) + ws.read_text("src/data/B.txt", repo=repo)
             if label == "Z":
-                text = ws.read_text(repo=repo, path="src/data/C.txt") + text
-        run = ws.propose(repo=repo, path=f"src/data/{name}.txt", text=text)
+                text = ws.read_text("src/data/C.txt", repo=repo) + text
+        run = ws.edit(path, text, repo=repo)
         assert run.record.enforcement == "advisory"
-        assert not Path(".vcscore/prepared-runtime").exists()
-    trace = ws.runs.trace(run.run_ref)
+    trace = run.trace()
     assert trace is not None
     if not prepared:
         descriptor = trace.events[0]["proposal"]
@@ -80,16 +79,17 @@ def propose(ws: sp.ShepherdWorkspace, label: str, *, prepared: bool) -> sp.RunOu
         assert descriptor["content"]["basis"]["head"] == repo.basis.head
         assert descriptor["content"]["byte_length"] == len(expected.encode())
         assert descriptor["content"]["changed"]
-    assert run.changeset().changed_paths == (path,)
-    out = run.output()
-    assert out.read_text(path) == expected
+    assert run.changed_paths == (path,)
+    assert run.read_text(path) == expected
     print(
         json.dumps(
             {
                 "label": label,
                 "pid": os.getpid(),
+                "workspace_id": ws.ref.id,
+                "workspace_path": str(ws.workspace_path),
                 "run": run.run_ref,
-                "output": out.output_id,
+                "output": run.output().output_id,
                 "basis": repo.basis.head,
                 "task": run.record.task_version,
                 "enforcement": run.record.enforcement,
@@ -100,7 +100,7 @@ def propose(ws: sp.ShepherdWorkspace, label: str, *, prepared: bool) -> sp.RunOu
         ),
         flush=True,
     )
-    return out
+    return run
 
 
 def siblings(ws: sp.ShepherdWorkspace, *, prepared: bool) -> dict[str, str]:
@@ -129,30 +129,34 @@ def siblings(ws: sp.ShepherdWorkspace, *, prepared: bool) -> dict[str, str]:
         assert "A.txt" in str(exc)
     else:
         raise AssertionError("Conflicting path was accepted")
-    assert outputs["other"].refresh().state == "unconsumed"
+    assert outputs["other"].output_state == "unconsumed"
     outputs["other"].release()
     outputs["D"].discard()
     assert ws.git_repo().basis.head == merged
-    assert outputs["B"].refresh().read_file("src/data/A.txt") is None
+    assert outputs["B"].output().read_file("src/data/A.txt") is None
+    assert ws.read_text("src/data/A.txt") == "A"
     if not prepared:
         try:
-            ws.propose(repo=original, path="src/data/stale.txt", text="refuse")
+            ws.edit("src/data/stale.txt", "refuse", repo=original)
         except (ValueError, WorkspaceControlError):
             pass
         else:
             raise AssertionError("Stale proposal was accepted")
     propose(ws, "C", prepared=prepared).discard()
     assert checkout() == before
-    return {key: out.owner.run_id for key, out in outputs.items()} | {"merged": merged}
+    return {key: run.run_ref for key, run in outputs.items()} | {"merged": merged, "workspace_id": ws.ref.id}
 
 
 def reopen(ws: sp.ShepherdWorkspace, records: dict[str, str], *, prepared: bool) -> None:
     """Check all four decisions after restart before accepting C."""
+    assert ws.ref.id == records["workspace_id"]
     assert ws.git_repo().basis.head == records["merged"]
     for name, action in (("A", "selected"), ("B", "applied"), ("other", "released"), ("D", "discarded")):
-        (out,) = ws.runs.outputs(run_ref=records[name])
-        assert out.state == action
-        assert out.read_text(out.changed_paths[0]) == name
+        run = ws.runs[records[name]]
+        assert run.status == "retained"
+        assert run.output_state == action
+        assert run.read_text(run.changed_paths[0]) == name
+        out = run.output()
         assert out.settlement_evidence().settlement_action == action
         print(json.dumps({"run": records[name], "action": action, "receipt": out.settlement_ref}))
         try:
@@ -174,10 +178,13 @@ def main() -> None:
     args = parser.parse_args()
     script = Path(__file__).resolve()
     with tempfile.TemporaryDirectory(prefix="shepherd-continue-") as tmp:
-        project = Path(tmp).resolve()
+        project = Path(tmp).resolve() / "project"
+        os.environ["VCS_CORE_HOME"] = str(project.parent / "data")
+        if not args.prepared:
+            os.environ["VCS_CORE_CACHE_HOME"] = str(project.parent / "cache")
         (project / "src/data").mkdir(parents=True)
         (project / "src/data/keep.txt").write_text("original")
-        os.environ["GIT_CEILING_DIRECTORIES"] = str(project)
+        os.environ["GIT_CEILING_DIRECTORIES"] = str(project.parent)
         subprocess.run([BIN / "shepherd", "init"], cwd=project, check=True)
         previous = Path.cwd()
         os.chdir(project)
@@ -185,11 +192,17 @@ def main() -> None:
             before = checkout()
             with sp.open(".", backend=args.backend) as ws:
                 records = siblings(ws, prepared=args.prepared)
+            if not args.prepared:
+                info = subprocess.check_output(
+                    [BIN / "shepherd", "workspace", "info", records["workspace_id"], "--json"], text=True
+                )
+                assert json.loads(info)["sizes"]["prepared-runtime"] == 0
             for phase in ("reopen", "verify"):
                 call = (
                     "import json,runpy,sys,shepherd as sp\n"
                     "records, backend, prepared = json.loads(sys.argv[2])\n"
                     "with sp.open('.',backend=backend) as ws:\n"
+                    "    assert ws.ref.id == records['workspace_id']\n"
                     "    fn = runpy.run_path(sys.argv[1])\n"
                     + (
                         "    fn['reopen'](ws,records,prepared=prepared)"

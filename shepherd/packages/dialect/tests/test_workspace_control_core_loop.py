@@ -50,7 +50,6 @@ from shepherd_dialect.workspace_control import (
     TaskRef,
     TaskRegistrationError,
     WorkspaceControlError,
-    WorkspaceRef,
     run_workspace_output_world_oid,
 )
 from shepherd_dialect.workspace_control import workspace as workspace_module
@@ -2064,7 +2063,9 @@ def fix_bug(repo: GitRepo, issue: str) -> None:
         repo1 = _seed_selected_workspace(workspace)
         task_ref = TaskRef("sample_tasks.fix_bug")
 
-        assert isinstance(workspace.ref, WorkspaceRef)
+        # This direct core fixture has no managed installation identity.
+        with pytest.raises(WorkspaceControlError, match="verified installation"):
+            _ = workspace.ref
 
         repo1_copy = _copy_git_repo(repo1)
         run1 = workspace.run(task_ref, repo=repo1_copy, args={"issue": "first"}, placement="jail")

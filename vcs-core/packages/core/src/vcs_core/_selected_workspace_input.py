@@ -61,6 +61,9 @@ def selected_workspace_tree(owner: VcsCore, *, ref: str | None = None) -> Select
 
     authority = selected_workspace_authority(owner, ref=ref)
     if authority is None:
+        item = owner.store._installation
+        if ref is None and item is not None and item.record.setup_phase == "complete" and item.record.adoption:
+            raise InvalidRepositoryStateError("Managed workspace requires its original selected tree.")
         return None
     manager, world_oid, selected, substrate = authority
     try:

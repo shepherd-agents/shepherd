@@ -3,6 +3,16 @@
 from __future__ import annotations
 
 import stat
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+def validate_overlay_path(path: Path) -> None:
+    """Reject ambiguous Linux mount options before building the lowerdir list."""
+    if any(char in ":,\\" or ord(char) < 32 or ord(char) == 127 for char in str(path)):
+        raise ValueError("overlay path contains a mount option delimiter, backslash or control character")
 
 
 def unsupported_overlay_entry_kind(mode: int) -> str | None:

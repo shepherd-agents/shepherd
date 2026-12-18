@@ -6,6 +6,8 @@ import hashlib
 import os
 from pathlib import Path
 
+from commons_vcs.workspace import validate_workspace_id
+
 from vcs_core._ipc import SESSION_SOCKET
 
 SESSION_HOOK_SOCKET = "session-hook.sock"
@@ -16,6 +18,8 @@ SESSION_RUNTIME_KEY_HEX_LEN = 16
 
 def _runtime_key(repo_path: str) -> str:
     resolved = Path(repo_path).resolve()
+    if resolved.name == "store" and resolved.parent.parent.name == "workspaces":
+        return validate_workspace_id(resolved.parent.name)
     digest = hashlib.sha256(str(resolved).encode()).hexdigest()[:SESSION_RUNTIME_KEY_HEX_LEN]
     return f"{SESSION_RUNTIME_KEY_PREFIX}-{digest}"
 

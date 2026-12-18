@@ -91,3 +91,10 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
     factory = getattr(session.config, "_tmp_path_factory", None)
     if factory is not None:
         restore_owner_write(factory.getbasetemp())
+
+
+@pytest.fixture(autouse=True)
+def _isolate_workspace_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Share one private installation namespace only with this test's children."""
+    home = tmp_path_factory.mktemp("installation") / "home"
+    monkeypatch.setenv("VCS_CORE_HOME", str(home))

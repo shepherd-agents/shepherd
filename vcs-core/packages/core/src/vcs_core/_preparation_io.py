@@ -35,7 +35,17 @@ def context_identity(root: Path) -> str:
                 )
     # Published context bytes are immutable. Reopen/cleanup must not wait for an
     # unrelated issuer holding the initialization lock after publication.
-    value = read_record(path)
+    return existing_context_identity(root)
+
+
+def existing_context_identity(root: Path) -> str:
+    """Check a published identity without provisioning a new owner or any control files."""
+    from vcs_core._posix_primitives import directory_info, read_owned_file
+
+    directory_info(root, private=True)
+    value = json.loads(read_owned_file(root / "context.json", maximum=1_048_576))
+    if type(value) is not dict:
+        raise ValueError("invalid preparation control record")
     identity = value.get("id")
     if (
         set(value) != {"schema", "id", "root"}

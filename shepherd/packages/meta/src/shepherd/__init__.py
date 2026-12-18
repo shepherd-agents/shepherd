@@ -57,6 +57,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from shepherd_dialect.workspace_control import (
+        FROM_CHECKOUT,
         AgentSpec,
         Changeset,
         ChangesetStat,
@@ -69,6 +70,7 @@ if TYPE_CHECKING:
         RunOutput,
         ShepherdWorkspace,
         TaskRepo,
+        WorkspaceRef,
         WorkspaceRun,
         WorkspaceTask,
         agent,
@@ -84,6 +86,8 @@ _LAZY_MODULE = "shepherd_dialect.workspace_control"
 _LAZY: frozenset[str] = frozenset(
     {
         "ShepherdWorkspace",
+        "FROM_CHECKOUT",
+        "WorkspaceRef",
         "RunOutput",
         "WorkspaceRun",
         "WorkspaceTask",
@@ -108,20 +112,17 @@ def open(  # noqa: A001
     activate: bool = True,
     backend: Literal["clonefile", "fuse", "kernel", "copy"] | None = None,
 ) -> ShepherdWorkspace:
-    """Open the vcs-core-backed workspace and its handle surface.
+    """Open the exact project directory initialized with ``shepherd init``.
 
-    Discovers the enclosing ``.vcscore`` workspace (run ``sp init`` first)
-    and returns the substrate-backed:class:`ShepherdWorkspace`, wiring the run and
-    ledger drivers internally so callers never touch them.
+    Use ``with sp.open(path) as ws`` to edit files or run registered tasks.
+    Use ``activate=False`` for read-only inspection. Compare ``ws.ref.id``
+    with your saved workspace ID before reopening a run via ``ws.runs[run_id]``.
+    The checkout may have moved since your previous session. The full ID
+    identifies the local history and ``ws.workspace_path`` gives its current path.
 
-    ``backend`` is forwarded to:meth:`ShepherdWorkspace.discover`: the default
-    ``None`` auto-selects a working carrier per platform (clonefile on macOS,
-    kernel/FUSE overlay on Linux, portable copy carrier as the floor);
-    ``"clonefile"``/``"fuse"``/``"kernel"``/``"copy"`` force one explicitly.
-
-    This is deliberately distinct from:func:`workspace`, the offline,
-    process-local context manager used for the first-run ``@task``: ``workspace``
-    is the in-process sketch; ``open`` is the provenance-backed run surface.
+    The default backend selects a working carrier for this host. Specify
+    ``clonefile``, ``fuse``, ``kernel`` or ``copy`` to require a particular carrier.
+    For trusted, process-local ``@task`` functions use ``sp.workspace``.
     """
     from shepherd_dialect.workspace_control import ShepherdWorkspace
 
@@ -179,6 +180,8 @@ __all__ = [  # noqa: RUF022
     "GitRepo",
     "GitRepoBasis",
     "open",
+    "FROM_CHECKOUT",
+    "WorkspaceRef",
     "ShepherdWorkspace",
     "WorkspaceRun",
     "WorkspaceTask",

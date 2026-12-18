@@ -7,12 +7,13 @@ import time
 from pathlib import Path
 
 from vcs_core._errors import DirtyPushError
+from vcs_core._posix_primitives import publish_bytes
 
 
 def write_dirty_flag(repo_path: str, session_id: str) -> None:
     """Write dirty flag indicating push in progress."""
     flag = Path(repo_path) / "dirty"
-    flag.write_text(json.dumps({"session_id": session_id, "timestamp": time.time()}))
+    publish_bytes(flag, json.dumps({"session_id": session_id, "timestamp": time.time()}).encode())
 
 
 def read_dirty_flag(repo_path: str) -> tuple[str, float] | None:

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
+from vcs_core._effect_coverage import classified, verify_file_coverage
 from vcs_core._errors import VcsCoreError
 from vcs_core._substrate_runtime import InternalMaterializerProvider
 from vcs_core._upstream import PreflightResult
@@ -19,13 +20,23 @@ from vcs_core._workspace_materialization import (
     restore_workspace_input,
     verify_workspace,
 )
-from vcs_core.types import CommitInfo, DiffSummary, FileChange, MaterializationPhase, MaterializationPlan, Status
+from vcs_core.types import (
+    CheckoutPath,
+    CommitInfo,
+    DiffSummary,
+    FileChange,
+    MaterializationPhase,
+    MaterializationPlan,
+    Status,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
     from pathlib import Path
 
     import pygit2
+
+    from vcs_core._physical_files import ExactPhysicalState
 
 
 PHASE_ORDER = {"auto": 0, "compensable": 1, "none": 2}
@@ -218,6 +229,8 @@ class _FilesystemMaterializer:
 
     def __init__(self, substrate: object | None = None) -> None:
         self._substrate = substrate
+        self.checkout: tuple[CheckoutPath, ...] = ()
+        self.visibility: dict[str, object] = {}
         self._frozen: FrozenWorkspaceInput | None = None
         self._run_state: dict[str, dict[str, object]] = {}
         self._run_directory: Path | None = None
@@ -232,7 +245,26 @@ class _FilesystemMaterializer:
         del status
         if isinstance(self._substrate, _WorkspaceMaterializationOwner):
             self._frozen = self._substrate._materialization_input()
-            classify_physical(self._substrate._materialization_workspace, self._frozen)
+            verify_file_coverage(self._frozen, files_only=False)
+            from vcs_core._workspace_external import ExternalWorkspace, git_visibility
+
+            workspace = self._substrate._materialization_workspace
+            observed: dict[str, ExactPhysicalState] = {}
+            states = classify_physical(workspace, self._frozen, observed=observed)
+
+            def action(path: str) -> str:
+                if states[path] == "target":
+                    return "matching"
+                if path not in target:
+                    return "delete"
+                return "create" if observed[path].kind == "absent" else "replace"
+
+            target = self._frozen.target_modes()
+            self.checkout = tuple(
+                CheckoutPath(change.path, change.status, action(change.path)) for change in self._frozen.changes()
+            )
+            if ExternalWorkspace(workspace).git_workspace is not None:
+                self.visibility = git_visibility(workspace, target)
             _, baseline = read_checkpoint(self._frozen.repo, self._frozen.baseline_oid)
             previous = baseline["identity"]
             assert isinstance(previous, dict)
@@ -268,7 +300,7 @@ class _FilesystemMaterializer:
         if isinstance(self._substrate, _WorkspaceMaterializationOwner):
             frozen = self._require_frozen(units)
             self._validate_run_artifact()
-            apply_workspace(self._substrate._materialization_workspace, frozen)
+            apply_workspace(self._substrate._materialization_workspace, frozen, run_directory=self._run_directory)
             return
         if self._substrate is None:
             return
@@ -319,6 +351,7 @@ class _FilesystemMaterializer:
         self._run_state = {frozen.unit_id: state}
         self._run_directory = run_directory
         self._frozen = restore_workspace_input(self._substrate._materialization_repository, state)
+        self._frozen.prepare_attempts(run_directory, self._substrate._materialization_workspace)
         return self._run_state
 
     def restore_units(
@@ -366,7 +399,7 @@ class _FilesystemMaterializer:
 
             # Directory cleanup may have removed this duplicate descriptor before
             # failing. The ledger and immutable checkpoint still prove exact input,
-            # but only both published cursors and fresh physical proof admit cleanup.
+            # and both published cursors end writing authority even after later edits.
             if isinstance(self._substrate, _WorkspaceMaterializationOwner) and verify_completed_workspace(
                 self._substrate._materialization_repository,
                 self._run_state[self._frozen.unit_id],
@@ -412,7 +445,8 @@ class _FilesystemMaterializer:
         # The selected history may import a new physical file and subsequently
         # delete it. Its verified precondition is then the only record of the path.
         verified = set(baseline) | set(target) | set(self._frozen.checkout())
-        return frozenset(self._substrate._materialization_workspace / path for path in verified)
+        workspace = self._substrate._materialization_workspace
+        return frozenset(workspace / path for path in verified) | self._frozen.owned_staging(workspace)
 
     @staticmethod
     def _commit_index(pending_commits: Sequence[CommitInfo], *, diff: DiffSummary) -> int:
@@ -627,6 +661,37 @@ def prepare_run_artifacts(
     return unit_state
 
 
+def _validate_coverage(pending: Sequence[CommitInfo], units: Sequence[MaterializationUnit]) -> None:
+    """Require an exact resource and commit match, before the first preflight effect."""
+    from collections import Counter
+
+    if len({unit.unit_id for unit in units}) != len(units):
+        raise RuntimeError("Duplicate materialization unit identity.")
+    expected: Counter[tuple[str, str, str]] = Counter()
+    actual: Counter[tuple[str, str, str]] = Counter()
+    for commit in pending:
+        metadata = commit.metadata
+        key = metadata.get("materializer_key")
+        if classified(metadata, files_only=False):
+            continue
+        if key == "builtin:filesystem" or key is None:
+            raise RuntimeError(f"Unknown or unowned effect {commit.oid}. Cannot prove materialization coverage.")
+        target = metadata.get("target_id")
+        if not isinstance(key, str) or not key or not isinstance(target, str) or not target:
+            raise RuntimeError(f"Pending effect {commit.oid} lacks a durable resource identity.")
+        expected[key, target, commit.oid] += 1
+    for unit in units:
+        for intent in unit.intents:
+            oid = intent.get("commit_oid")
+            if not isinstance(oid, str) or intent.get("target_id", unit.target_id) != unit.target_id:
+                raise RuntimeError(f"Unbound intent in unit {unit.unit_id}.")
+            actual[unit.materializer_key, unit.target_id, oid] += 1
+    if actual != expected:
+        raise RuntimeError(
+            "Materialization coverage differs from pending effects. Verify resource and commit identities."
+        )
+
+
 def assess_materialization(
     store: MaterializationPlanningStore,
     *,
@@ -656,14 +721,16 @@ def assess_materialization(
             )
         )
 
+    _validate_coverage(pending_commits, units)
     ordered_units = _order_units(units)
     preflight_blockers: tuple[MaterializationPreflightBlocker, ...] = ()
     if not skip_preflight:
         preflight_blockers = _run_preflight(ordered_units, materializers=materializer_map, mode=preflight_mode)
-    planned = PlannedMaterialization(
-        units=ordered_units,
-        plan=_summarize_units(ordered_units, status=status),
-    )
+    summary = _summarize_units(ordered_units, status=status)
+    files = materializer_map.get("builtin:filesystem")
+    if isinstance(files, _FilesystemMaterializer):
+        summary = replace(summary, checkout=files.checkout, git=files.visibility)
+    planned = PlannedMaterialization(units=ordered_units, plan=summary)
     return MaterializationAssessment(planned=planned, preflight_blockers=preflight_blockers)
 
 

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
-import os
 from dataclasses import asdict, is_dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import click
@@ -191,8 +191,10 @@ def run_outputs(
     """List product run outputs after trace-descriptor and custody validation."""
     selector = _optional_run_selector(run_ref, latest=latest)
     workspace = _open_workspace(activate=False)
-    trace_store = None if trace_store_path is None else _open_trace_store(trace_store_path)
+    trace_store = None
     try:
+        if trace_store_path is not None:
+            trace_store = _open_trace_store(trace_store_path)
         outputs = _query(
             lambda: workspace.runs.outputs(run_ref=selector, binding=binding, state=state, trace_store=trace_store)
         )
@@ -229,8 +231,10 @@ def run_changeset(
         raise click.UsageError("--read and --json are mutually exclusive")
     selector = _run_selector(run_ref, latest=latest)
     workspace = _open_workspace(activate=False)
-    trace_store = None if trace_store_path is None else _open_trace_store(trace_store_path)
+    trace_store = None
     try:
+        if trace_store_path is not None:
+            trace_store = _open_trace_store(trace_store_path)
         changeset = _query(
             lambda: workspace.runs.changeset(
                 selector,
@@ -338,10 +342,19 @@ def run_publish_retained_workspace_output(run_ref: str) -> None:
 
 @run.command("repair")
 @click.option("--json", "json_output", is_flag=True, help="Emit the result as JSON.")
+@click.option("--workspace", "workspace_id", metavar="ID", help="Use the full workspace ID without a checkout.")
+@click.option(
+    "--trace",
+    "repair_trace_db",
+    is_flag=True,
+    help="Recover the existing trace database for --workspace ID and verify citations.",
+)
 @click.option("--seal", metavar="RUN_ID", help="Inspect an interrupted seal by full run ID.")
 @click.option("--cancel", is_flag=True, help="Archive that unsealed child and cancel the run.")
 @click.option("--resume", is_flag=True, help="Finish publishing a retained proposal without running the task again.")
-def run_repair(json_output: bool, seal: str | None, cancel: bool, resume: bool) -> None:
+def run_repair(
+    json_output: bool, workspace_id: str | None, seal: str | None, cancel: bool, resume: bool, repair_trace_db: bool
+) -> None:
     """Inspect an interrupted run or reclaim orphaned operations.
 
     With --seal RUN_ID, inspect one exact run. Add --cancel to abandon a verified
@@ -353,12 +366,27 @@ def run_repair(json_output: bool, seal: str | None, cancel: bool, resume: bool) 
     """
     from vcs_core import VcsCoreError
 
+    if repair_trace_db:
+        if not workspace_id or seal or resume or cancel:
+            raise click.UsageError("Use --trace with only --workspace ID and optionally --json.")
+        from shepherd_dialect.workspace_commands import repair_trace
+
+        try:
+            checked = repair_trace(workspace_id)
+        except (VcsCoreError, ValueError, RuntimeError, OSError, KeyError) as exc:
+            raise click.ClickException(f"Cannot verify this trace. Preserve the original evidence. {exc}") from exc
+        _emit(checked, json_output=json_output, human=_emit_mapping_summary)
+        return
     if cancel and resume:
         raise click.UsageError("--cancel and --resume are mutually exclusive")
     if resume and not seal:
         raise click.UsageError("--resume requires --seal RUN_ID")
+    if cancel and not seal:
+        raise click.UsageError("--cancel requires --seal RUN_ID")
+    if workspace_id is not None and not seal:
+        raise click.UsageError("--workspace ID requires --seal RUN_ID")
     try:
-        workspace = _open_workspace(activate=True)
+        workspace = _open_workspace(activate=seal is None, maintenance=cancel or resume, workspace_id=workspace_id)
     except VcsCoreError as exc:
         raise click.ClickException(f"Unable to acquire a repair session: {exc}") from exc
     try:
@@ -368,12 +396,21 @@ def run_repair(json_output: bool, seal: str | None, cancel: bool, resume: bool) 
                 if json_output:
                     _emit_json(result)
                 else:
+                    location = f" --workspace {workspace_id}" if workspace_id is not None else ""
+                    repair = f"shepherd run repair{location} --seal {seal}"
                     child = result["seal"]["scope_ref"]
                     click.echo(f"Run {seal} ({result['status']})")
+                    if result["seal"].get("phase") == "handoff":
+                        click.echo(
+                            f"To finish the interrupted handoff and publish for review, run '{repair} --resume'."
+                        )
+                        return
                     if result["seal"].get("phase") == "retained":
                         if result["status"] == "running":
                             click.echo("The proposal is retained. Publication was interrupted.")
-                            click.echo(f"To restore it for review, run 'shepherd run repair --seal {seal} --resume'.")
+                            click.echo(f"To restore it for review, run '{repair} --resume'.")
+                        elif workspace_id is not None:
+                            click.echo(f"Proposal available. Inspect 'shepherd workspace info {workspace_id}'.")
                         else:
                             click.echo(f"Proposal available. Review it with 'shepherd run changeset {seal}'.")
                         return
@@ -385,10 +422,8 @@ def run_repair(json_output: bool, seal: str | None, cancel: bool, resume: bool) 
                         click.echo(f"{'Discarded' if discarded else 'Unsealed'} child {child}.")
                         action = "finish cancelling this run" if discarded else "discard this child"
                     if result["status"] == "running":
-                        click.echo(f"To {action}, run 'shepherd run repair --seal {seal} --cancel'.")
+                        click.echo(f"To {action}, run '{repair} --cancel'.")
                 return
-            if cancel:
-                raise click.UsageError("--cancel requires --seal RUN_ID")
             reclaimed = list(workspace.mg.archive_orphaned_operations())
         except VcsCoreError as exc:
             raise click.ClickException(f"could not reclaim orphaned operations: {exc}") from exc
@@ -473,16 +508,24 @@ def task_resolve(task_ref: str, reason: str, parent_run: str | None, json_output
         _close_workspace(workspace)
 
 
-def _open_workspace(*, activate: bool = False) -> ShepherdWorkspace:
-    workspace = os.path.abspath(".")
-    repo_path = os.path.join(workspace, ".vcscore")  # noqa: PTH118
-    if not os.path.exists(repo_path):  # noqa: PTH110
-        raise click.ClickException("not a Shepherd workspace. Run `sp init` first.")
-    from shepherd_dialect.host_bootstrap import WorkspaceInitError
+def _open_workspace(
+    *, activate: bool = False, maintenance: bool = False, workspace_id: str | None = None
+) -> ShepherdWorkspace:
+    from vcs_core import VcsCoreError
 
     try:
-        return ShepherdWorkspace.discover(workspace, activate=activate)
-    except WorkspaceInitError as exc:
+        if workspace_id is not None:
+            from shepherd_dialect.workspace_control.session import detached_control_core
+
+            if activate:
+                raise ValueError("A checkout is required to activate a workspace.")
+            mg = detached_control_core(workspace_id, maintenance=maintenance)
+            opener = ShepherdWorkspace._maintenance if maintenance else ShepherdWorkspace._inspection
+            return opener(mg)
+        if maintenance:
+            return ShepherdWorkspace._control_workspace(Path.cwd(), maintenance=True)
+        return ShepherdWorkspace.discover(Path.cwd(), activate=activate)
+    except (VcsCoreError, OSError, RuntimeError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
 
 
@@ -495,7 +538,7 @@ def _close_workspace(workspace: Any) -> None:
 def _open_trace_store(path: str) -> Any:
     from shepherd2.trace_store import SQLiteTraceStore
 
-    return SQLiteTraceStore(path)
+    return SQLiteTraceStore.open_readonly(path)
 
 
 def _run_selector(run_ref: str | None, *, latest: bool) -> str:
@@ -525,8 +568,10 @@ def _settle_run_output(
     binding: str | None,
 ) -> None:
     workspace = _open_workspace(activate=True)
-    trace_store = None if trace_store_path is None else _open_trace_store(trace_store_path)
+    trace_store = None
     try:
+        if trace_store_path is not None:
+            trace_store = _open_trace_store(trace_store_path)
         output = _query(
             lambda: workspace.runs.output_for_settlement(
                 run_ref,

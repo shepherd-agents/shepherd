@@ -329,9 +329,7 @@ def test_daemon_child_exits_nonzero_when_run_crashes(workspace: Path, monkeypatc
 
     monkeypatch.setattr("vcs_core._session.os.fork", lambda: 0)
     monkeypatch.setattr("vcs_core._session.os.setsid", lambda: None)
-    monkeypatch.setattr("vcs_core._session.os.open", lambda path, flags, mode=0o777: 3)
     monkeypatch.setattr("vcs_core._session.os.dup2", lambda src, dst: None)
-    monkeypatch.setattr("vcs_core._session.os.close", lambda fd: None)
     monkeypatch.setattr("vcs_core._session.sys.stdin", fake_stdio)
     monkeypatch.setattr("vcs_core._session.sys.stdout", fake_stdio)
     monkeypatch.setattr("vcs_core._session.sys.stderr", fake_stdio)
@@ -353,9 +351,7 @@ def test_daemon_child_exits_zero_when_run_returns_cleanly(workspace: Path, monke
 
     monkeypatch.setattr("vcs_core._session.os.fork", lambda: 0)
     monkeypatch.setattr("vcs_core._session.os.setsid", lambda: None)
-    monkeypatch.setattr("vcs_core._session.os.open", lambda path, flags, mode=0o777: 3)
     monkeypatch.setattr("vcs_core._session.os.dup2", lambda src, dst: None)
-    monkeypatch.setattr("vcs_core._session.os.close", lambda fd: None)
     monkeypatch.setattr("vcs_core._session.sys.stdin", fake_stdio)
     monkeypatch.setattr("vcs_core._session.sys.stdout", fake_stdio)
     monkeypatch.setattr("vcs_core._session.sys.stderr", fake_stdio)

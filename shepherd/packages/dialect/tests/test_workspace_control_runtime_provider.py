@@ -116,9 +116,12 @@ def test_workspace_discover_forwards_explicit_backend(
         return real_build_context(store, workspace=workspace, config=config)
 
     monkeypatch.setattr(vcs_core, "build_builtin_substrate_context", capture_context)
-    (root / ".vcscore").mkdir()
-
-    workspace = ShepherdWorkspace.discover(root, activate=False, backend="fuse")
+    _make_workspace(root).close()
+    with ShepherdWorkspace.discover(root, activate=False, backend="fuse"):
+        assert not configs
+    monkeypatch.setattr(VcsCore, "activate", lambda self: None)
+    monkeypatch.setattr(VcsCore, "deactivate", lambda self: None)
+    workspace = ShepherdWorkspace.discover(root, backend="fuse")
     try:
         assert configs == [{"backend": "fuse"}]
     finally:
@@ -146,9 +149,10 @@ def test_workspace_discover_can_delegate_backend_autodetect(
         return real_build_context(store, workspace=workspace, config=config)
 
     monkeypatch.setattr(vcs_core, "build_builtin_substrate_context", capture_context)
-    (root / ".vcscore").mkdir()
-
-    workspace = ShepherdWorkspace.discover(root, activate=False, backend=None)
+    _make_workspace(root).close()
+    with ShepherdWorkspace.discover(root, activate=False, backend=None):
+        assert not configs
+    workspace = ShepherdWorkspace.discover(root, backend=None)
     try:
         assert configs == [{}]
     finally:
@@ -1100,9 +1104,9 @@ def test_reopened_proposal_trace_has_bounded_content_identity(tmp_path: Path, lo
     with sp.open(tmp_path) as ws:
         repo = ws.git_repo()
         if local:
-            run = ws.propose_local(repo=repo, path=path)
+            run = ws.edit(path, sp.FROM_CHECKOUT, repo=repo)
         else:
-            run = ws.propose(repo=repo, path=path, text=content)
+            run = ws.edit(path, content, repo=repo)
         ref = run.run_ref
     with sp.open(tmp_path) as ws:
         trace = ws.runs.trace(ref)

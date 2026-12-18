@@ -665,17 +665,16 @@ def _send_envelope_request(
 def _debug_log_inside_tracked_workspace(value: str, workspace: str) -> bool:
     """True when an explicit ``--capture-debug`` path lands in the tracked workspace.
 
-    Capture debug logs are control-plane metadata: auto-mode routes them under
-    ``.vcscore/var/logs/`` (which ``push`` excludes). A path inside the tracked
-    workspace (but outside ``.vcscore/``) would be refused by ``push`` as
-    un-adopted, so the caller rejects it up front. The control plane itself is
-    allowed (it is excluded from materialization by construction).
+    Auto-mode uses private storage. A standalone repository can still keep
+    logs inside its own control directory.
     """
     workspace_root = Path(workspace).resolve()
     debug_path = Path(os.path.abspath(value))
     if not debug_path.is_relative_to(workspace_root):
         return False
-    return not debug_path.is_relative_to(workspace_root / ".vcscore")
+    from vcs_core._project_storage import repository_path
+
+    return not debug_path.resolve().is_relative_to(repository_path(workspace_root))
 
 
 def run_managed_exec(
@@ -713,7 +712,7 @@ def run_managed_exec(
             raise SessionCliError(
                 f"--capture-debug path {capture_debug!r} is inside the tracked "
                 "workspace; capture debug logs are control-plane metadata. Use "
-                "--capture-debug=-- to write under .vcscore/var/logs/, or pass a "
+                "--capture-debug=-- to write under the private store's var/logs/, or pass a "
                 "path outside the workspace.",
                 exit_code=exit_code,
             )
@@ -730,7 +729,7 @@ def run_managed_exec(
             stderr.write(f"Capture debug log: {debug_log_path}\n".encode())
             stderr.flush()
 
-    request_params = {
+    request_params: JsonObject = {
         "argv": list(argv),
         "scope": scope_name,
         "create": create,
@@ -753,7 +752,7 @@ def run_managed_exec(
     try:
         try:
             sock.connect(info.socket_path)
-            sock.sendall(encode_managed_exec_request(request_params))
+            sock.sendall(encode_managed_exec_request(info.parameters(request_params)))
             sock.shutdown(socket.SHUT_WR)
             return _read_managed_exec_stream(
                 sock,
@@ -899,7 +898,9 @@ def _decode_managed_exec_frame(
 def resolve_debug_log_path(value: str, scope_name: str, workspace: str) -> tuple[str, bool]:
     workspace_root = Path(workspace).resolve()
     if value in {AUTO_CAPTURE_DEBUG_SENTINEL, "--"}:
-        debug_path = workspace_root / ".vcscore" / "var" / "logs" / f"shim-{scope_name}-{int(time.time())}.log"
+        from vcs_core._project_storage import repository_path
+
+        debug_path = repository_path(workspace_root) / "var" / "logs" / f"shim-{scope_name}-{int(time.time())}.log"
         announced = True
     else:
         debug_path = Path(os.path.abspath(value))

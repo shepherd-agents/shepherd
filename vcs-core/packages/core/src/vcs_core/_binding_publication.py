@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from vcs_core._operation_journal_inventory import admission_operation_journal_items
 from vcs_core._preparation_bootstrap import configured_bootstrap, validate_bootstrap_record
-from vcs_core._preparation_io import context_identity
+from vcs_core._preparation_io import context_identity, existing_context_identity
 from vcs_core._query_readiness import RuntimeAdmissionContext
 from vcs_core._substrate_driver import CommandRequest, DriverContext
 from vcs_core._world_operation_builder import (
@@ -98,6 +98,51 @@ class StagedBindingRevision:
     payload: dict[str, Any]
 
 
+def _publication_refs(owner: VcsCore) -> set[str]:
+    from vcs_core._world_operation_journal import OperationJournalStore
+    from vcs_core._world_refs import operation_journal_family_prefix
+
+    repo = owner._world_storage().world_store.repo
+    journals = OperationJournalStore(repo)
+    references: set[str] = set()
+    # Scan open first, then retained terminals, preserving partially moved obligations.
+    for family in ("open", "closed", "archived"):
+        for ref in tuple(repo.references):
+            if not ref.startswith(operation_journal_family_prefix(family)):
+                continue
+            try:
+                oid = str(repo.references[ref].target)
+            except KeyError:
+                continue
+            operation = journals._read_entry(oid).payload["operation_id"]
+            if operation.startswith("publication:v1:"):
+                references.add(operation)
+    return references
+
+
+def read_binding_publications(
+    owner: VcsCore, policy: BindingPublicationPolicy
+) -> tuple[tuple[BindingPublicationReceipt, bytes, tuple[str, ...]], ...]:
+    """Read original operations including cleanup obligations, without issuing a writer to the caller."""
+    references = _publication_refs(owner)
+    if not references:
+        return ()
+    reader = PreparedBindingsCapability(owner, policy, issuer=_ISSUER, existing_only=True)
+    manager = owner._world_storage()
+    observed = []
+    for ref in sorted(references):
+        journal = reader._history(ref)
+        recorded = journal.tip.payload["causal_links"]["publication"]["commands"]
+        if tuple((row[0], row[1]) for row in recorded) not in (policy.commands, policy.without_preparation):
+            raise ValueError("unexpected registration publication commands")
+        staged = tuple(
+            row[0] for row in recorded if candidate_ref(ref, row[0], "primary") in manager.store(row[4]).repo.references
+        )
+        assert journal.tip.request_bytes is not None
+        observed.append((reader.inspect(ref), journal.tip.request_bytes, staged))
+    return tuple(observed)
+
+
 class PreparedBindingsCapability:
     """One active owner's scoped publication authority; no task or worker authority.
 
@@ -106,11 +151,13 @@ class PreparedBindingsCapability:
     staging database or partial selected world is needed.
     """
 
-    def __init__(self, owner: VcsCore, policy: BindingPublicationPolicy, *, issuer: object) -> None:
+    def __init__(
+        self, owner: VcsCore, policy: BindingPublicationPolicy, *, issuer: object, existing_only: bool = False
+    ) -> None:
         if issuer is not _ISSUER:
             raise PermissionError("publication capability requires host configuration")
         self._owner, self._policy = owner, policy
-        self._context = context_identity(policy.control_root)
+        self._context = (existing_context_identity if existing_only else context_identity)(policy.control_root)
         self._live: set[str] = set()
 
     @property
@@ -120,7 +167,7 @@ class PreparedBindingsCapability:
         return self._context
 
     def _check_context(self) -> None:
-        if context_identity(self._policy.control_root) != self._context:
+        if existing_context_identity(self._policy.control_root) != self._context:
             raise ValueError("publication context changed after issuance")
 
     def _ref(self, operation_id: str) -> str:
@@ -397,28 +444,12 @@ class PreparedBindingsCapability:
         Use the journal's operation identity, not encoded ref path components. The
         ordinary immutable-history reader handles concurrent terminal movement.
         """
-        from vcs_core._world_operation_journal import OperationJournalStore
-        from vcs_core._world_refs import operation_journal_family_prefix
-
         self._check_context()
-        repo = self._owner._world_storage().world_store.repo
-        journals = OperationJournalStore(repo)
-        references: set[str] = set()
-        # Scan open first, then retained terminals, preserving partially moved
-        # obligations. A new admission is serialized by the active owner.
-        for family in ("open", "closed", "archived"):
-            for ref in tuple(repo.references):
-                if not ref.startswith(operation_journal_family_prefix(family)):
-                    continue
-                try:
-                    oid = str(repo.references[ref].target)
-                except KeyError:
-                    continue
-                entry = journals._read_entry(oid)
-                operation = entry.payload["operation_id"]
-                if operation.startswith(f"publication:v1:{self._context}:"):
-                    references.add(operation)
-        return tuple(self.inspect(reference) for reference in sorted(references))
+        return tuple(
+            self.inspect(ref)
+            for ref in sorted(_publication_refs(self._owner))
+            if ref.startswith(f"publication:v1:{self._context}:")
+        )
 
     def inspect(self, reference: str) -> BindingPublicationReceipt:
         """Observe authority ancestry and journal state without advancing or cleaning refs."""

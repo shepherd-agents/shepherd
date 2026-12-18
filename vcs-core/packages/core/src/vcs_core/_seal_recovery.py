@@ -6,10 +6,11 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from vcs_core._errors import InvalidRepositoryStateError, OrphanedOperationsError
+from vcs_core._lifecycle_run import read_lifecycle_run
 from vcs_core._operation_projection import project_pointer_history
 from vcs_core._projection_store import scope_registry_is_fresh, scope_status_is_runtime_open, scope_status_owns_ref
 from vcs_core._runtime_types import SealEvidence
-from vcs_core._seal_handoff import seal_handoff_ref
+from vcs_core._seal_handoff import read_seal_handoff, seal_handoff_ref
 from vcs_core._workspace_authority import pending_workspace_authority_records
 from vcs_core._workspace_authority_inventory import probe_workspace_authority_pending
 from vcs_core._world_authority_finalizer import MAX_AUTHORITY_RETRY_ATTEMPTS, WorldAuthorityFinalizer
@@ -165,6 +166,126 @@ def _verify_world(owner: VcsCore, seal: InterruptedSeal, origin: str, *, publish
     return world_oid
 
 
+def _require_maintenance(owner: VcsCore) -> None:
+    """Verify both the live control session and its unreplaced host claim."""
+    import os
+    from pathlib import Path
+
+    from vcs_core._host_locks import LockRank, holds_lock
+    from vcs_core._posix_primitives import read_owned_file
+
+    installation = owner.store._installation
+    _require(
+        owner._access.maintenance and (installation is None or holds_lock(LockRank.INSTALLATION, installation.root)),
+        "exclusive maintenance required",
+    )
+    lock = read_owned_file(Path(owner._repo_path) / "session.lock", maximum=8192)
+    _require(
+        lock.decode().splitlines()[:2] == [owner._session_id, str(os.getpid())],
+        "exclusive maintenance ownership changed",
+    )
+
+
+def _check_control_session(owner: VcsCore, *, mutate: bool = False) -> None:
+    """Check liveness on inert inspection and derive recovery facts normally loaded during activation."""
+    from pathlib import Path
+
+    from vcs_core._lock import _holder_is_gone, _read_lock
+    from vcs_core._recovery_inventory import orphaned_scope_refs_from_store
+    from vcs_core._sibling_group_blockers import refresh_sibling_group_blockers
+
+    if not owner._access.control:
+        return
+    if mutate or owner._access.maintenance:
+        _require_maintenance(owner)
+    else:
+        lock = Path(owner._repo_path) / "session.lock"
+        try:
+            lock.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            _require(_holder_is_gone(_read_lock(str(lock))), "the original session is alive or unverified")
+    owner._scope_registry_mismatches = list(owner.store.scope_registry_projection_mismatches())
+    owner._orphaned_refs = orphaned_scope_refs_from_store(
+        owner.store, owner._repo_path, mismatches=tuple(owner._scope_registry_mismatches)
+    )
+    refresh_sibling_group_blockers(owner)
+
+
+def resolve_seal_handoff(owner: VcsCore, *, key: str, resume: bool = False) -> InterruptedSeal | None:
+    """Classify one persisted isolated seal. Only explicit maintenance may finish this exact handoff."""
+    from dataclasses import replace
+
+    from vcs_core._projection_store import scope_registry_frontier
+
+    with owner._lock:
+        _require(bool(key) and owner._ground is not None, "open session and exact identity required")
+        run = read_lifecycle_run(owner._repo_path)
+        if run is None:
+            return None
+        _check_control_session(owner, mutate=resume)
+        _require(
+            run.operation == "seal" and run.phase in {"seal_handoff", "seal_runtime_close", "seal_registry"},
+            f"requires separate lifecycle recovery for {run.operation} of {run.scope.name!r} ({run.phase})",
+        )
+        registry = owner.store.require_scope_registry_projection()
+        matches = [(row, match) for row in registry.entries if (match := _match(owner, row, key)) is not None]
+        _require(len(matches) == 1, "pending handoff requires its exact original execution")
+        entry, match = matches[0]
+        scope = owner.store.scope_info_from_registry_entry(entry)
+        _require(
+            run.session_id != owner._session_id
+            and run.scope == replace(owner._scope_state(scope), isolated=True)
+            and run.parent == replace(owner._scope_state(owner.ground), instance_id=f"ground-{run.session_id}")
+            and not run.active_ancestors
+            and not run.prepared_effect_counts
+            and not run.prepared_substrates
+            and all(
+                isinstance(mg := c.metadata.get("mg"), dict) and mg.get("session_id") == run.session_id
+                for c in match.runtime.commits
+            ),
+            "lifecycle and isolated execution disagree",
+        )
+        # The fork is in the registry, while the execution and snapshot are
+        # already at this child's tip. No sibling may have advanced with it.
+        frontier = tuple(
+            replace(row, tip_oid=match.chain.scalar_head) if row.ref == entry.ref else row
+            for row in registry.source_refs
+        )
+        _require(
+            (
+                entry.status == "retained"
+                or (entry.status == "live" and run.scope_registry_head_oid == registry.head_oid)
+            )
+            and frontier == scope_registry_frontier(owner.store._repo)
+            and not owner.store.scope_registry_projection_mismatches()
+            and not owner.store.list_open_operations()
+            and not probe_workspace_authority_pending(owner._repo_path)
+            and not owner._sibling_group_blockers
+            and not set(owner._orphaned_refs) - {entry.ref}
+            and not any(e.parent_ref == entry.ref and scope_status_owns_ref(e.status) for e in registry.entries),
+            "scope changed or another operation must be resolved before finishing the seal",
+        )
+        origin = owner._world_storage().fork_origin_world_oid(entry.ref, expected_forked_from_ref=owner.ground.ref)
+        _verify_world(owner, match.chain, origin, published=match.chain.snapshot_operation is not None)
+        existing = read_seal_handoff(owner.store, scope)
+        expected = owner._seal.prepare_seal_handoff(scope=scope, parent=owner.ground, output_binding="workspace")
+        _require(
+            existing is not None
+            and existing.handoff == expected.handoff
+            and existing.candidate_tuple == expected.candidate_tuple,
+            "pending handoff disagrees with the original workspace candidate",
+        )
+        if resume:
+            from vcs_core._vcscore_lifecycle import recover_lifecycle
+
+            _require_maintenance(owner)
+            _require(owner._lifecycle_run is None and read_lifecycle_run(owner._repo_path) == run, "lifecycle changed")
+            _require(recover_lifecycle(owner) == scope.name, "original seal remains incomplete")
+        return match.chain
+
+
 def resolve_retained_seal(owner: VcsCore, *, key: str) -> RetainedSeal | None:
     """Return an exact completed execution in a fresh session without settling its output.
 
@@ -182,6 +303,7 @@ def resolve_retained_seal(owner: VcsCore, *, key: str) -> RetainedSeal | None:
         _require(len(matches) <= 1, "ambiguous seal owner")
         if not matches or matches[0][0].status != "retained":
             return None
+        _check_control_session(owner)
         entry, match = matches[0]
         start = match.runtime.commits[-1].metadata.get("mg")
         session = start.get("session_id") if isinstance(start, dict) else None
@@ -197,6 +319,7 @@ def resolve_retained_seal(owner: VcsCore, *, key: str) -> RetainedSeal | None:
         )
         _require(
             owner._lifecycle_run is None
+            and read_lifecycle_run(owner._repo_path) is None
             and not owner._orphaned_operations
             and not owner._orphaned_refs
             and not owner._sibling_group_blockers
@@ -226,19 +349,23 @@ def resolve_retained_seal(owner: VcsCore, *, key: str) -> RetainedSeal | None:
 
 
 def resolve_interrupted_seal(owner: VcsCore, *, key: str, cancel: bool = False) -> InterruptedSeal:
-    """Inspect or cancel one proven abandoned execution. Requires exclusive activation.
+    """Inspect or cancel one proven abandoned execution. Mutation requires exclusive ownership.
 
     The scalar archive retains the same owner proof if ledger publication must be retried.
     No retained output, shared child or unrelated publication can enter this path.
     """
     with owner._lock:
         _require(bool(key) and owner._ground is not None, "active session and exact identity required")
+        _check_control_session(owner, mutate=cancel)
         if owner._orphaned_operations:
             raise OrphanedOperationsError(
                 attempted="resolve interrupted seal", operations=[op.ref for op in owner._orphaned_operations]
             )
         _require(not owner.store.list_open_operations(), "an operation is still open")
-        _require(owner._lifecycle_run is None, "lifecycle recovery is pending")
+        _require(
+            owner._lifecycle_run is None and read_lifecycle_run(owner._repo_path) is None,
+            "lifecycle recovery is pending",
+        )
         registry = owner.store.require_scope_registry_projection()
         matches = [found for row in registry.entries if (found := _match(owner, row, key)) is not None]
         _require(
@@ -360,9 +487,11 @@ def verify_unstarted_fork(owner: VcsCore, *, key: str, checkpoint: str) -> bool:
             following = first_registry_fork_session(owner.store._repo, after=revision, head=registry.head_oid)
             if not following or following == session:
                 return False
+        _check_control_session(owner)
         _require(bool(session) and session != owner._session_id, "the staging session has not ended")
         _require(
             owner._lifecycle_run is None
+            and read_lifecycle_run(owner._repo_path) is None
             and not owner._orphaned_operations
             and not owner._orphaned_refs
             and not owner._sibling_group_blockers

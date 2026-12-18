@@ -67,54 +67,80 @@ python demo.py
 shepherd run changeset --latest --read SHEPHERD_QUICKSTART.txt
 ```
 
-The script prints a run ID, changed paths, the proposed note and commands to keep
-or discard it. You can inspect the note after the process exits. Your ordinary
-files stay unchanged. Here is the same operation in Python.
+The demo leaves a proposed note for you to review. It prints the full workspace ID,
+checkout path, run ID, changed paths, preview and commands to keep or discard the
+note. Save the two IDs together outside the project. Here is the essential Python.
 
 ```python
 import shepherd as sp
 
 with sp.open(".") as ws:
-    repo = ws.git_repo()
-    run = ws.propose(repo=repo, path="NOTE.txt", text="Reviewed before checkout.\n")
-    print(run.run_ref, run.output().changed_paths, run.output().read_text("NOTE.txt"))
+    run = ws.edit("NOTE.txt", "Reviewed before checkout.\n")
+    print(ws.ref.id, ws.workspace_path, run.run_ref)
+    print(run.changed_paths, run.read_text("NOTE.txt"))
 ```
 
-Use the printed ID in `shepherd run select RUN_ID` to keep a proposal in the managed
-workspace. To decline it, use `shepherd run discard RUN_ID`. After selection,
-review the update before writing it to the local checkout.
+The **run snapshot** holds the proposed file. The **selection** is what
+`ws.read_text(path)` and later tasks see. The **checkout** contains the ordinary
+files on disk. To keep the demo note, run `shepherd run select RUN_ID` using its
+full printed ID. To decline it instead, use `shepherd run discard RUN_ID`.
+
+To review that same decision after restarting, save this as `review.py` outside
+the project and pass the full IDs to `python /path/to/review.py WORKSPACE_ID RUN_ID`
+from the project root.
+
+```python
+import sys
+import shepherd as sp
+
+workspace_id, run_id = sys.argv[1:]
+with sp.open(".", activate=False) as ws:
+    if ws.ref.id != workspace_id:
+        raise ValueError("Open the original workspace before looking up this run")
+    run = ws.runs[run_id]
+    print(run.status, run.output_state, run.changed_paths)
+```
+
+After selection, `run.status == "retained"` describes the recorded attempt and
+`run.output_state == "selected"` reports the decision. A second decision is
+refused. The CLI shows the same distinction in `shepherd run show RUN_ID`
+and `shepherd run outputs RUN_ID`. Close the session before previewing and writing the selection to the
+checkout. These commands operate locally and leave Git staging to you.
 
 ```bash
 vcs-core push --dry-run
 vcs-core push
 ```
 
-These commands operate locally. If you edit an adopted file such as `demo.py`,
-inspect the physical edit before introducing it to the selected workspace.
+### Compare two proposals
+
+In a **second empty directory**, create the initial settings before adoption.
+
+```bash
+printf '%s\n' '{"theme":"light","language":"fr"}' > settings.json
+shepherd init
+```
+
+Run the following Python in that directory. A drops the language preference.
+B keeps French, so this example deliberately chooses B.
 
 ```python
 import shepherd as sp
 
+path = "settings.json"
 with sp.open(".") as ws:
-    local = ws.propose_local(repo=ws.git_repo(), path="demo.py")
-    print(local.run_ref, local.output().changed_paths)
+    a = ws.edit(path, '{"theme":"dark"}')
+    b = ws.edit(path, '{"theme":"dark","language":"fr"}')
+    print(a.read_json(path), b.read_json(path))
+    print(ws.read_json(path))  # light, French
+    b.select()
+    a.discard()
+    print(ws.read_json(path))  # dark, French
 ```
 
-Review and select this proposal too. Resolve overlapping edits first. Checkout
-protects local changes and refuses to overwrite unexpected files.
-
-### Combine two edits and keep working
-
-Save the [continuation example](examples/workspace-handles/continue_after_apply.py)
-and run `python -I continue_after_apply.py`. It creates a temporary project and
-uses no model. Two proposals start at one snapshot. Select A and apply B to merge
-disjoint edits. A conflicting proposal is refused. A fresh process then reads both
-accepted files, proposes C and previews checkout. A final run verifies the
-combined result after checkout.
-
-Use `ws.read_text` to read the selected snapshot. A retained output continues to
-describe its own proposal even after a merge. If you already use an editor or
-model client, pass it only the selected text you choose to share.
+**Pin a read and its edit to the same selection** when using an external editor.
+Pass one `repo` to both calls. If another decision changes the selected files
+before submission, the edit fails. Re-read and recompute before retrying.
 
 ```python
 from collections.abc import Callable
@@ -122,20 +148,90 @@ from collections.abc import Callable
 import shepherd as sp
 
 
-def propose_readme(edit: Callable[[str], str]) -> str:
+def edit_settings(editor: Callable[[str], str]) -> tuple[str, str]:
     with sp.open(".") as ws:
-        repo = ws.git_repo()
-        original = ws.read_text(repo=repo, path="README.md")
-        revised = edit(original)
-        run = ws.propose(repo=repo, path="README.md", text=revised)
-        return run.run_ref
+        base = ws.git_repo()
+        original = ws.read_text("settings.json", repo=base)
+        revised = editor(original)
+        run = ws.edit("settings.json", revised, repo=base)
+        return ws.ref.id, run.run_ref
 ```
 
-The caller chooses the path and runs the editor. Shepherd records a caller-supplied
-edit. It does not confine the editor or send your files to a service. Use one regular,
-non-executable text file in an existing directory per proposal. Reads and proposals
-accept up to 1 MiB of UTF-8 without NUL bytes. Shepherd retains project snapshots,
-task definitions, arguments and run history locally. Keep secrets out of them.
+Without `repo=`, Shepherd takes the complete replacement against the selection
+at submission time. You decide what text to share with the editor and where it
+runs. Keep secrets out of retained files, arguments and task definitions.
+
+### Capture a local edit
+
+After editing `demo.py` in the first project, use `sp.FROM_CHECKOUT` to take
+its exact local bytes into a reviewable run. A literal `"checkout"` is ordinary
+replacement text.
+
+```python
+import shepherd as sp
+
+with sp.open(".") as ws:
+    local = ws.edit("demo.py", sp.FROM_CHECKOUT)
+    print(ws.ref.id, local.run_ref, local.changed_paths)
+    print(local.read_text("demo.py"))
+```
+
+Each edit handles one new or existing non-executable regular file in an
+**existing selected directory**, up to 1 MiB of UTF-8 without NUL bytes.
+The editor cannot create directories, delete files or change permissions.
+Shepherd preserves ordinary modes `0600`, `0644`, `0700` and `0755` during
+checkout. Executables can be read, but are outside this editor.
+
+If you select the captured version and edit it again before checkout, recapture
+and push can both refuse. Save the newer work outside the project first. Verify
+the workspace ID and review the selected run with
+`shepherd run changeset RUN_ID --read demo.py`. If you want to complete that
+checkout, return the file to the exact reviewed bytes, preview and push.
+Reinstate your saved work, then capture it from the new selection.
+
+### Combine two edits and keep working
+
+Save the [continuation example](examples/workspace-handles/continue_after_apply.py)
+and run `python -I continue_after_apply.py`. It creates a temporary project and
+uses no model. Two proposals start at one snapshot. `a.select()` takes A while
+its original parent is current. `b.apply()` merges B's disjoint changes.
+An overlap leaves the decision open. `release()` relinquishes a proposal and
+`discard()` records a discard. Each action spends the same single decision.
+Use `run.output()` to inspect its settlement receipt.
+
+Consider a price of 100. One run changes the price to 120 while a sibling
+copies the earlier price to a new quote file. Selecting the price and applying
+the quote succeeds because the paths differ. The selection now contains a
+price of 120 and a quote of 100. The sibling still reads 100 for both files.
+For a current quote, recompute against the new selection and use `select()`.
+A disjoint merge cannot check what your editor read.
+
+### Find a lost checkout
+
+Initialization saves local history independently of the Git working tree.
+Removing the project leaves selected files, runs and undecided proposals in
+that history. For a detached workspace on this host, inspect its full ID and
+restore to a new, nonexistent directory.
+
+```bash
+shepherd workspace list
+shepherd workspace info WORKSPACE_ID
+shepherd workspace restore WORKSPACE_ID NEW_DIRECTORY
+```
+
+If the original checkout is lost during a **partial ordinary push**, verification
+may require that exact checkout. Both restore and deletion can remain blocked.
+Retiring an unused or lost **restore attempt** cannot redirect an ordinary push.
+
+The restored selection has a fresh Git repository, empty index and no commits.
+Git may hide restored files matching ignore rules. Check `git status --ignored`
+and review which files to stage. Restore cannot recover uncaptured local edits,
+old Git history or a removed installation. If a branch switch replaced the
+project directory, preserve that directory and inspect the old workspace by ID.
+Use a fresh destination once detachment is verified. Reopen there and compare
+`ws.ref.id` before using a saved run ID. A new workspace at the old path has
+its own history. `shepherd workspace delete WORKSPACE_ID` requests confirmation
+before permanently disposing of the saved workspace.
 
 ### Delegate to Claude
 
@@ -154,7 +250,8 @@ def improve_readme(repo: sp.GitRepo, goal: str) -> None:
 with sp.open(".") as ws:
     edit = ws.tasks.register(improve_readme)
     run = edit.run(repo=ws.git_repo(), goal="Explain the offline demo", runtime={"provider": "claude"})
-    print(run.run_ref, run.output().changed_paths)
+    print(ws.ref.id, run.run_ref, run.changed_paths)
+    print(run.read_text("README.md"))
 ```
 
 The decorator describes instructions in a trusted application file. Use
@@ -187,7 +284,8 @@ import shepherd as sp
 with sp.open(".") as ws:
     formatter = ws.tasks.register("tasks:format_docs")
     run = formatter.run(repo=ws.git_repo())
-    print(run.run_ref, run.output().changed_paths)
+    print(ws.ref.id, run.run_ref, run.changed_paths)
+    print(run.read_text("README.md"))
 ```
 
 Use `ws.tasks.register_file("tasks.py", entrypoint="format_docs")` for an explicit
@@ -217,9 +315,11 @@ shepherd run repair --seal RUN_ID
   discard a retained proposal.
 
 You can repeat an interrupted repair with the same ID. Add `--json` for
-machine-readable output. If opening the project reports an interrupted seal
-lifecycle, run `vcs-core activate --recover-lifecycle resume` first. Recovery
-requires verifiable ownership. It cannot resume a partially executed task.
+machine-readable output. If you lost the checkout, inspect from another
+directory using `shepherd run repair --workspace WORKSPACE_ID --seal RUN_ID`.
+Follow the reported remedy with the same two IDs. A verified handoff can
+finish publication without a checkout. Recovery cannot resume a partially
+executed task.
 
 ## Permissions: the signature is the permission surface
 

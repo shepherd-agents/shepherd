@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import os
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from vcs_core._errors import VcsCoreError
@@ -17,16 +17,25 @@ class SessionIpcError(VcsCoreError, RuntimeError):
 
 def live_session_info(repo_path: str | None = None) -> SessionInfo | None:
     from vcs_core._ipc import is_session_alive, read_session_info
+    from vcs_core._project_storage import repository_path
 
-    resolved_repo_path = repo_path or os.path.join(os.path.abspath("."), ".vcscore")  # noqa: PTH118
+    try:
+        resolved_repo_path = repo_path or str(repository_path(Path.cwd()))
+    except FileNotFoundError:
+        return None
     info = read_session_info(resolved_repo_path)
     if info is None or not is_session_alive(resolved_repo_path):
         return None
+    if info.process_start is not None:
+        from vcs_core._session_paths import session_socket_path
+
+        if info.socket_path != session_socket_path(resolved_repo_path) or not info.daemon_instance_id:
+            raise SessionIpcError("Cannot verify the daemon endpoint. Inspect the session before retrying.")
     return info
 
 
 def send_session_request(info: SessionInfo, method: str, params: JsonObject | None = None) -> SessionResponse:
-    return send_session_request_to_socket(info.socket_path, method, params)
+    return send_session_request_to_socket(info.socket_path, method, info.parameters(params))
 
 
 def send_session_request_to_socket(socket_path: str, method: str, params: JsonObject | None = None) -> SessionResponse:

@@ -3,12 +3,16 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-from vcs_core import InvalidRepositoryStateError
+from vcs_core import InvalidRepositoryStateError, VcsCore
 from vcs_core._workspace_snapshot import render_workspace_snapshot, resolve_selected_workspace_tree
+from vcs_core.runtime_api import initialize_project
 from vcs_core.testing import (
     DEFAULT_WORKSPACE_STORE_ID,
     SUBSTRATE_REVISION_METADATA_PATH,
@@ -34,6 +38,68 @@ def _scalar_file(store: Store) -> None:
         substrate="filesystem",
     )
     store.merge(child, store.GROUND_REF)
+
+
+def _managed(tmp_path: Path) -> Store:
+    project = tmp_path / "project"
+    project.mkdir()
+    subprocess.run(["git", "-C", str(project), "init", "-q", "--template="], check=True)
+    (project / "asset").write_bytes(b"a" * 3 * 1024 * 1024)
+    initialize_project(project, adoption="worktree")
+    return VcsCore(str(project))._store
+
+
+def test_managed_cache_bounds_idle_bytes_and_keeps_immutable_history(tmp_path: Path) -> None:
+    store = _managed(tmp_path)
+    first = render_workspace_snapshot(store, store.GROUND_REF)
+    history = store.MAT_REF
+    assert first.pin
+    _scalar_file(store)
+    second = render_workspace_snapshot(store, store.GROUND_REF)
+    cache = second.root.parent.parent
+    assert second.pin
+    assert first.root.exists()
+    assert first.tree_oid != second.tree_oid
+    first.pin.close()
+    # Unresolved physical work may still depend on the old tree.
+    dirty = Path(store.repo_path) / "dirty"
+    dirty.touch()
+    render_workspace_snapshot(store, store.GROUND_REF)
+    assert first.root.exists()
+    dirty.unlink()
+    for _ in range(3):
+        render_workspace_snapshot(store, store.GROUND_REF)
+    assert list(cache.iterdir()) == [second.root.parent]
+    assert sum(path.stat().st_size for path in cache.rglob("asset")) == 3 * 1024 * 1024
+    assert store.read_workspace_file(history, "asset") == b"a" * 3 * 1024 * 1024
+    assert store.read_workspace_file(history, "stale.txt") is None
+    second.pin.close()
+    shutil.rmtree(cache)
+    rebuilt = render_workspace_snapshot(store, store.GROUND_REF)
+    assert rebuilt.tree_oid == second.tree_oid
+    assert (rebuilt.root / "stale.txt").read_bytes() == b"scalar bytes\n"
+
+
+def test_only_proven_released_temporary_is_reclaimed(tmp_path: Path) -> None:
+    store = _managed(tmp_path)
+    first = render_workspace_snapshot(store, store.GROUND_REF)
+    assert first.pin
+    cache = first.root.parent.parent
+    temp = cache / f".tmp-{first.tree_oid}-{'a' * 32}"
+    first.root.parent.rename(temp)
+    foreign = cache / f".tmp-{first.tree_oid}-{'b' * 32}"
+    shutil.copytree(temp, foreign)
+    _scalar_file(store)
+    render_workspace_snapshot(store, store.GROUND_REF)
+    assert temp.is_dir()
+    assert foreign.is_dir()
+    first.pin.close()
+    render_workspace_snapshot(store, store.GROUND_REF)
+    assert not temp.exists()
+    assert (foreign / "root/asset").is_file()
+    foreign.rename(first.root.parent)
+    with pytest.raises(InvalidRepositoryStateError, match="Unverified workspace render"):
+        render_workspace_snapshot(store, store.MAT_REF)
 
 
 @pytest.mark.parametrize("tree_backed", [True, False])

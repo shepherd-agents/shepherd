@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -11,6 +12,7 @@ import pygit2
 
 from vcs_core import _regular_file
 from vcs_core._errors import InvalidRepositoryStateError
+from vcs_core._physical_files import observe
 from vcs_core._pygit2_helpers import require_blob, require_tree
 from vcs_core._selected_workspace_input import selected_workspace_authority
 from vcs_core._workspace_materialization import read_checkpoint_identity
@@ -54,6 +56,29 @@ def _tree_file(
     allow_missing_parent: bool = False,
     payload: dict[str, object] | None = None,
 ) -> bytes | None:
+    entry = checked_tree_entry(
+        repo,
+        tree_oid,
+        path,
+        maximum=maximum,
+        writable=writable,
+        allow_missing_parent=allow_missing_parent,
+        payload=payload,
+    )
+    return None if entry is None else entry[0]
+
+
+def checked_tree_entry(
+    repo: pygit2.Repository,
+    tree_oid: str,
+    path: str,
+    *,
+    maximum: int | None,
+    writable: bool,
+    allow_missing_parent: bool,
+    payload: dict[str, object] | None,
+) -> tuple[bytes, int] | None:
+    """Distinguish absence from a blocked path or missing object in a validated tree."""
     expected = _manifest_entry(payload, path) if payload is not None else None
     tree = require_tree(repo, pygit2.Oid(hex=tree_oid), context="workspace input")
     *ancestors, leaf = path.split("/")
@@ -64,7 +89,10 @@ def _tree_file(
                 raise InvalidRepositoryStateError(f"Missing parent of selected file {path!r}.")
             if allow_missing_parent:
                 return None
-            raise FileNotFoundError(f"directory {part!r} absent from selected workspace")
+            raise FileNotFoundError(
+                f"directory {part!r} absent from selected workspace for {path!r}. "
+                "Choose a file under an existing selected directory."
+            )
         entry = tree[part]
         if entry.filemode != pygit2.GIT_FILEMODE_TREE:
             raise NotADirectoryError(f"file blocks directory {part!r}")
@@ -87,7 +115,7 @@ def _tree_file(
         raise InvalidRepositoryStateError(f"Missing selected object for {path!r}.") from exc
     if kind != pygit2.GIT_OBJECT_BLOB:
         raise InvalidRepositoryStateError(f"Selected file {path!r} does not name a blob.")
-    if size > maximum:
+    if maximum is not None and size > maximum:
         raise ValueError(f"file exceeds {maximum} bytes")
     blob = require_blob(repo, entry.id, context=path)
     if blob.size != size:
@@ -95,7 +123,7 @@ def _tree_file(
     data = bytes(blob.data)
     if payload is not None and expected != (entry.filemode, _regular_file.digest(data)):
         raise InvalidRepositoryStateError(f"Selected file {path!r} disagrees with its manifest.")
-    return data
+    return data, int(entry.filemode)
 
 
 @dataclass(frozen=True)
@@ -108,6 +136,8 @@ class WorkspaceFileInput:
     local: bytes | None = field(repr=False)
     basis: tuple[str, str, str, str]
     writable: bool
+    permissions: int | None = None
+    attachment_id: str | None = field(default=None, repr=False)
 
     def _check(self, owner: VcsCore, root: Path, expected: list[WorkspaceChange]) -> None:
         if not self.writable:
@@ -166,7 +196,16 @@ def read_workspace_file(
     _regular_file.validate_path(path)
     if type(maximum) is not int or not 0 <= maximum <= _MAXIMUM:
         raise ValueError("invalid workspace file byte limit")
-    with owner._lock, owner._patch_manager.guard(), owner._world_storage()._publication_ownership.hold():
+    from vcs_core._project_storage import physical_ownership
+
+    # Local capture and its retention checks observe a verified attachment in
+    # the same order as push. Release the writer lock before executing a task.
+    with (
+        owner._lock,
+        physical_ownership(owner.store) if local else nullcontext(),
+        owner._patch_manager.guard(),
+        owner._world_storage()._publication_ownership.hold(),
+    ):
         authority = selected_workspace_authority(owner)
         if authority is None:
             raise InvalidRepositoryStateError("No selected workspace revision.")
@@ -186,6 +225,8 @@ def read_workspace_file(
         else:
             selected = _tree_file(substrate.repo, tree_oid, path, maximum, writable=writable, payload=manifest)
         physical = None
+        permissions = None
+        attachment_id = None
         if local:
             _, baseline = read_checkpoint_identity(scalar._repo)
             identity = baseline["identity"]
@@ -195,11 +236,21 @@ def read_workspace_file(
             original = _tree_file(
                 scalar._repo, identity["tree_oid"], path, maximum, writable=True, allow_missing_parent=True
             )
-            physical = _regular_file.read_regular(owner._workspace, path, maximum)
+            observed = observe(Path(owner._workspace), path, maximum=maximum)
+            if observed.is_unsupported:
+                raise ValueError(
+                    f"unsupported checkout path {path!r}: {observed.detail or observed.kind}. "
+                    "Symbolic links and non-regular files are unsupported."
+                )
+            if observed.kind == "file" and observed.mode != pygit2.GIT_FILEMODE_BLOB:
+                raise ValueError(f"expected a non-executable regular file at {path!r}")
+            permissions = observed.permissions
+            attachment_id = getattr(owner, "_attachment_id", None)
+            physical = observed.content
             if physical is None:
                 raise FileNotFoundError(f"no local file at {path!r}")
             if selected not in (original, physical):
                 raise ValueError(
                     f"local file conflicts with selected changes at {path!r}. Resolve the difference first."
                 )
-        return WorkspaceFileInput(path, maximum, selected, physical, basis, writable)
+        return WorkspaceFileInput(path, maximum, selected, physical, basis, writable, permissions, attachment_id)

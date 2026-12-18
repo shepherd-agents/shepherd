@@ -224,7 +224,7 @@ def repair_seal(
     client: RunControlClient, run_ref: str, *, project: _Projection, cancel: bool = False, resume: bool = False
 ) -> JsonObject:
     """Inspect an exact run or explicitly finish its interrupted seal or publication."""
-    from vcs_core.runtime_api import find_trace_revision, resolve_retained_seal
+    from vcs_core.runtime_api import find_trace_revision, resolve_retained_seal, resolve_seal_handoff
 
     if cancel and resume:
         raise ValueError("Choose either cancellation or resumption.")
@@ -242,7 +242,22 @@ def repair_seal(
             raise ValueError("Only retained output publication can be resumed.")
         return resolve_run_seal(client.mg, run_ref, cancel=cancel)
     root = current.task_resolutions[0]
-    seal = resolve_retained_seal(client.mg, key=seal_owner_key(run_ref, root.resolution_id))
+    key = seal_owner_key(run_ref, root.resolution_id)
+    if current.status == "running":
+        pending = resolve_seal_handoff(client.mg, key=key, resume=resume)
+        if pending is not None and not resume:
+            return {
+                "run_ref": run_ref,
+                "status": current.status,
+                "seal": {
+                    "phase": "handoff",
+                    "scope_ref": pending.scope_ref,
+                    "scope_instance_id": pending.scope_instance_id,
+                    "runtime_operation": pending.runtime_operation,
+                    "discarded": False,
+                },
+            }
+    seal = resolve_retained_seal(client.mg, key=key)
     if seal is None:
         if resume:
             raise ValueError("No verified retained proposal for this run. Inspect the seal before cancelling.")

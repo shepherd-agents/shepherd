@@ -41,7 +41,7 @@ def test_text_bytes_through_selection_and_checkout(tmp_path: Path, backend: str 
     with sp.open(tmp_path, backend=backend) as ws:
         repo = ws.git_repo()
         assert ws.read_text(repo=repo.readonly(), path=name) == "original\n"
-        run = ws.propose(repo=repo, path=name, text=text)
+        run = ws.edit(name, text, repo=repo)
         assert run.output().read_text(name) == text
         assert run.output().changed_paths == (name,)
         assert run.record.enforcement == "advisory"
@@ -81,16 +81,16 @@ def test_invalid_files_refuse_before_registration(tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="NUL"):
             ws.read_text(repo=repo, path="nul")
         with pytest.raises(WorkspaceControlError, match="authority"):
-            ws.propose(repo=repo.readonly(), path="file", text="x")
+            ws.edit("file", "x", repo=repo.readonly())
         foreign = replace(repo, basis=replace(repo.basis, resource_id="another"))
         with pytest.raises(ValueError, match="current selected"):
-            ws.propose(repo=foreign, path="file", text="x")
+            ws.edit("file", "x", repo=foreign)
         for path in (".git/config", ".vcscore/HEAD", ".jj/repo", "a/../b", "./file", "file/", "f//b", "binary", "nul"):
             with pytest.raises(ValueError):
-                ws.propose(repo=repo, path=path, text="file")
+                ws.edit(path, "file", repo=repo)
         for bad in ("x" * (MAX_TEXT_BYTES + 1), "😀" * (MAX_TEXT_BYTES // 4) + "x", "\ud800", "a\x00b"):
             with pytest.raises(ValueError):
-                ws.propose(repo=repo, path="file", text=bad)
+                ws.edit("file", bad, repo=repo)
         edit = prepare_text(ws.mg, {"output_path": "file", "output_text": "😀" * (MAX_TEXT_BYTES // 4 - 1) + "aab"})
         assert edit.byte_length == MAX_TEXT_BYTES - 1
         assert ws.mg.world_oid() == world
@@ -101,7 +101,7 @@ def test_invalid_files_refuse_before_registration(tmp_path: Path) -> None:
 def test_local_edit_keeps_disjoint_selection_and_detects_drift(tmp_path: Path) -> None:
     _init(tmp_path)
     with sp.open(tmp_path, backend="copy") as ws:
-        ws.propose(repo=ws.git_repo(), path="README.md", text="selected").output().select()
+        ws.edit("README.md", "selected").output().select()
     driver = tmp_path / "driver.py"
     driver.write_bytes(b"# v2\r\n")
     readme = tmp_path / "README.md"
@@ -109,8 +109,8 @@ def test_local_edit_keeps_disjoint_selection_and_detects_drift(tmp_path: Path) -
     with sp.open(tmp_path, backend="copy") as ws:
         repo = ws.git_repo()
         with pytest.raises(ValueError, match="conflicts"):
-            ws.propose_local(repo=repo, path="README.md")
-        run = ws.propose_local(repo=repo, path="driver.py")
+            ws.edit("README.md", sp.FROM_CHECKOUT, repo=repo)
+        run = ws.edit("driver.py", sp.FROM_CHECKOUT, repo=repo)
         assert run.output().read_text("driver.py") == "# v2\r\n"
         args = get_run_args(ws.mg, run.record.args_ref)
         assert args["payload"]["content"]["origin"] == "checkout"
@@ -134,10 +134,10 @@ def test_local_edit_keeps_disjoint_selection_and_detects_drift(tmp_path: Path) -
 def test_empty_noop_and_explicit_writer_observe_file_bound(tmp_path: Path) -> None:
     _init(tmp_path)
     with sp.open(tmp_path, backend="copy") as ws:
-        first = ws.propose(repo=ws.git_repo(), path="note", text="")
+        first = ws.edit("note", "")
         assert first.output().read_file("note") == (b"", 0o100644)
         first.output().select()
-        again = ws.propose(repo=ws.git_repo(), path="note", text="")
+        again = ws.edit("note", "")
         assert again.output().changed_paths == ()
         args = get_run_args(ws.mg, again.record.args_ref)
         assert args["payload"]["content"]["changed"] is False
@@ -171,12 +171,12 @@ def test_changed_descriptor_refuses_and_releases_only_owned_file(
         with monkeypatch.context() as fault:
             fault.setattr(TextEdit, "write", changed)
             with pytest.raises(WorkspaceControlError, match="descriptor changed"):
-                ws.propose(repo=repo, path="file", text="original")
+                ws.edit("file", "original", repo=repo)
         failed = ws.runs.show("@latest")
         assert failed.status == "failed"
         _check_released(ws, failed.run_ref)
         assert ws.git_repo().basis.head == repo.basis.head
-        retry = ws.propose(repo=repo, path="file", text="corrected")
+        retry = ws.edit("file", "corrected", repo=repo)
         retry.output().discard()
         assert not (tmp_path / "file").exists()
 
@@ -227,7 +227,7 @@ def test_interrupted_publication_has_atomic_custody(
             else:
                 fault.setattr(ws.runs, "_publish_terminal_record", stop_terminal)
             with pytest.raises(KeyboardInterrupt):
-                ws.propose(repo=repo, path="pending", text="staged\r\n")
+                ws.edit("pending", "staged\r\n", repo=repo)
         (run_ref,) = reached
 
     with sp.open(tmp_path, backend="copy") as ws:
@@ -241,7 +241,7 @@ def test_interrupted_publication_has_atomic_custody(
             out = ws.runs.outputs(run_ref=run_ref)[0]
             assert out.read_text("pending") == "staged\r\n"
             out.discard()
-        ws.propose(repo=ws.git_repo(), path="next", text="ok").output().discard()
+        ws.edit("next", "ok").output().discard()
         assert not (tmp_path / "pending").exists()
         assert not (tmp_path / ".vcscore/prepared-runtime").exists()
 
@@ -269,7 +269,7 @@ with sp.open(sys.argv[1], backend="copy") as ws:
         ws.runs._publish_terminal_record = lambda *args, **kwargs: os._exit(75)
     else:
         ws.mg.seal = lambda *args, **kwargs: os._exit(75)
-    ws.propose(repo=ws.git_repo(), path="pending", text="content")
+    ws.edit("pending", "content")
 """
     result = subprocess.run(
         [sys.executable, "-I", "-c", source, str(tmp_path), point],
@@ -289,7 +289,7 @@ with sp.open(sys.argv[1], backend="copy") as ws:
                 == b"content"
             )
         if point != "seal":
-            other = ws.propose(repo=ws.git_repo(), path="another", text="retry")
+            other = ws.edit("another", "retry")
             other.output().discard()
             assert ws.runs.show("@latest").run_ref == other.run_ref
         if point == "handoff":
@@ -315,7 +315,7 @@ with sp.open(sys.argv[1], backend="copy") as ws:
     with sp.open(tmp_path, backend="copy") as ws:
         assert ws.runs.show(run_ref).status == "cancelled"
         _check_released(ws, run_ref)
-        ws.propose(repo=ws.git_repo(), path="next", text="ok").output().discard()
+        ws.edit("next", "ok").output().discard()
         assert not (tmp_path / "pending").exists()
         assert not (tmp_path / ".vcscore/prepared-runtime").exists()
 
@@ -329,15 +329,15 @@ def test_reverted_local_proposal_blocks_every_checkout_effect(tmp_path: Path, cr
     local.write_bytes(b"reviewed\r\n")
     with sp.open(tmp_path, backend="copy") as ws:
         repo = ws.git_repo()
-        captured = ws.propose_local(repo=repo, path=name)
-        other = ws.propose(repo=repo, path="A.txt", text="pending")
+        captured = ws.edit(name, sp.FROM_CHECKOUT, repo=repo)
+        other = ws.edit("A.txt", "pending", repo=repo)
         if created:
             other.output().select()
             captured.output().refresh().apply()
         else:
             captured.output().select()
             other.output().refresh().apply()
-        ws.propose(repo=ws.git_repo(), path="later", text="later").output().select()
+        ws.edit("later", "later").output().select()
         ws.mg.push(dry_run=True)
     if created:
         local.unlink()
@@ -357,7 +357,7 @@ def test_reverted_local_proposal_blocks_every_checkout_effect(tmp_path: Path, cr
         assert (tmp_path / "A.txt").read_bytes() == b"pending"
         assert (tmp_path / "later").read_bytes() == b"later"
         assert ws.mg.push().total_operations == 0
-        ws.propose(repo=ws.git_repo(), path=name, text="ordinary").output().select()
+        ws.edit(name, "ordinary").output().select()
         ws.mg.push()
         assert local.read_bytes() == b"ordinary"
         assert ws.mg.push().total_operations == 0
@@ -369,8 +369,8 @@ def test_unselected_local_proposal_does_not_constrain_checkout(tmp_path: Path) -
     local.write_bytes(b"unselected")
     with sp.open(tmp_path, backend="copy") as ws:
         repo = ws.git_repo()
-        observed = ws.propose_local(repo=repo, path="driver.py")
-        ws.propose(repo=repo, path="driver.py", text="ordinary").output().select()
+        observed = ws.edit("driver.py", sp.FROM_CHECKOUT, repo=repo)
+        ws.edit("driver.py", "ordinary", repo=repo).output().select()
         with pytest.raises(WorkspaceControlError, match="overlap"):
             observed.output().refresh().apply()
         observed.output().refresh().discard()
@@ -379,7 +379,7 @@ def test_unselected_local_proposal_does_not_constrain_checkout(tmp_path: Path) -
         ws.mg.push()
         assert local.read_bytes() == b"ordinary"
         assert ws.mg.push().total_operations == 0
-        ws.propose_local(repo=ws.git_repo(), path="driver.py").output().select()
+        ws.edit("driver.py", sp.FROM_CHECKOUT).output().select()
         assert ws.mg.push().total_operations == 0
 
 
@@ -393,8 +393,8 @@ def test_frozen_checkout_rechecks_local_observation_during_repair(tmp_path: Path
     local = tmp_path / "driver.py"
     local.write_bytes(b"observed")
     with sp.open(tmp_path, backend="copy") as ws:
-        ws.propose_local(repo=ws.git_repo(), path="driver.py").output().select()
-        ws.propose(repo=ws.git_repo(), path="A.txt", text="pending").output().select()
+        ws.edit("driver.py", sp.FROM_CHECKOUT).output().select()
+        ws.edit("A.txt", "pending").output().select()
         with (
             patch("vcs_core.materialization.apply_workspace", side_effect=OSError("before checkout")),
             pytest.raises(OSError, match="before checkout"),
@@ -402,7 +402,7 @@ def test_frozen_checkout_rechecks_local_observation_during_repair(tmp_path: Path
             ws.mg.push()
     local.write_bytes(b"# initial\n")
     owner = VcsCore.from_config(str(tmp_path))
-    with pytest.raises(RuntimeError, match="local file changed"):
+    with pytest.raises(RuntimeError, match="restore the exact reviewed target"):
         owner.recover_materialization(mode="repair")
     assert not (tmp_path / "A.txt").exists()
     assert local.read_bytes() == b"# initial\n"
@@ -420,8 +420,8 @@ def test_new_local_then_selected_deletion_checks_the_observed_path(tmp_path: Pat
     observed = tmp_path / "new.txt"
     observed.write_bytes(b"observed")
     with sp.open(tmp_path, backend="copy") as ws:
-        ws.propose_local(repo=ws.git_repo(), path="new.txt").output().select()
-        ws.propose(repo=ws.git_repo(), path="A.txt", text="pending").output().select()
+        ws.edit("new.txt", sp.FROM_CHECKOUT).output().select()
+        ws.edit("A.txt", "pending").output().select()
         child = ws.mg.fork(ws.mg.ground, "delete-new", hints={"isolated": True})
         (ws.mg.overlay_mount_path_for_scope(child) / "new.txt").unlink()
         ws.mg.seal(child)
@@ -450,10 +450,133 @@ def test_selected_change_can_return_to_scalar_bytes_before_checkout(tmp_path: Pa
     """Isolation must compare against the selected tree even when physical bytes differ."""
     _init(tmp_path)
     with sp.open(tmp_path, backend="copy") as ws:
-        ws.propose(repo=ws.git_repo(), path="driver.py", text="pending").output().select()
-        revert = ws.propose(repo=ws.git_repo(), path="driver.py", text="# initial\n")
+        ws.edit("driver.py", "pending").output().select()
+        revert = ws.edit("driver.py", "# initial\n")
         assert revert.output().changed_paths == ("driver.py",)
         assert revert.output().read_text("driver.py") == "# initial\n"
         revert.output().select()
         assert ws.read_text(repo=ws.git_repo(), path="driver.py") == "# initial\n"
         assert ws.mg.push().total_operations == 0
+
+
+def test_settings_comparison_pinning_and_reopen(tmp_path: Path) -> None:
+    name = "settings.json"
+    original = '{"theme":"light","language":"fr"}'
+    (tmp_path / name).write_text(original)
+    _init(tmp_path)
+    with sp.open(tmp_path, backend="copy") as ws:
+        base = ws.git_repo()
+        assert ws.read_json(name, repo=base.readonly()) == json.loads(original)
+        first = ws.edit(name, '{"theme":"dark"}', repo=base)
+        second = ws.edit(path=name, value='{"theme":"dark","language":"fr"}', repo=base)
+        assert first.read_json(name) == {"theme": "dark"}
+        assert second.read_json(name) == {"theme": "dark", "language": "fr"}
+        assert first.read_text("README.md") == "original\n"
+        assert ws.read_text(name) == original
+        assert first.changed_paths == second.changed_paths == (name,)
+        assert first.trace() is not None
+        assert first.trace() == ws.runs.trace(first.ref)
+        assert not hasattr(ws, "propose")
+        assert not hasattr(ws, "propose_local")
+    with sp.open(tmp_path, backend="copy") as ws:
+        a, b = ws.runs[first.run_ref], ws.runs[second.ref]
+        assert a.output_state == b.output_state == "unconsumed"
+        old = b.output()
+        b.select()
+        assert old.state == "unconsumed"
+        assert b.status == "retained"
+        assert old.refresh().state == b.output_state == "selected"
+        with pytest.raises(WorkspaceControlError, match="unconsumed"):
+            b.output().discard()
+        a.output().discard()
+        with pytest.raises(WorkspaceControlError, match="unconsumed"):
+            a.select()
+        assert ws.read_json(name) == b.read_json(name)
+        assert a.read_json(name) == {"theme": "dark"}
+        current = ws.mg.world_oid()
+        with pytest.raises(ValueError, match="current selected"):
+            ws.edit(name, original, repo=base)
+        assert ws.mg.world_oid() == current
+        assert len(ws.runs.list()) == 2
+    assert (tmp_path / name).read_text() == original
+
+
+def test_edit_admission_and_checked_read_errors(tmp_path: Path) -> None:
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "kept").write_bytes(b"\xff")
+    (tmp_path / "script").write_text("echo run")
+    (tmp_path / "script").chmod(0o755)
+    _init(tmp_path)
+    (tmp_path / "later").mkdir()
+    (tmp_path / "later" / "new").write_text("local")
+    with sp.open(tmp_path, backend="copy") as ws:
+        before = ws.mg.world_oid()
+        assert ws.read_text("script") == "echo run"
+        for invalid in (None, b"abc", tmp_path, {}, str):
+            with pytest.raises(TypeError, match="text string"):
+                ws.edit("note", invalid)
+        with pytest.raises(TypeError):
+            ws.edit("note")
+        for value in ("replacement", sp.FROM_CHECKOUT):
+            with pytest.raises(FileNotFoundError, match="selected"):
+                ws.edit("later/new", value)
+            with pytest.raises(FileNotFoundError, match="selected"):
+                ws.edit("missing/new", value)
+            with pytest.raises(NotADirectoryError):
+                ws.edit("README.md/child", value)
+            with pytest.raises(ValueError, match="non-executable"):
+                ws.edit("script", value)
+        assert not (tmp_path / "missing").exists()
+        assert ws.mg.world_oid() == before
+        assert not ws.tasks.list()
+        assert not ws.runs.list()
+        run = ws.edit("sub/new", "checkout")
+        assert run.read_text("sub/new") == "checkout"
+        assert run.read_text("script") == "echo run"
+        with pytest.raises(FileNotFoundError):
+            run.read_text("absent")
+        with pytest.raises(FileNotFoundError):
+            run.read_json("no-parent/absent")
+        with pytest.raises(IsADirectoryError):
+            run.read_text("sub")
+        with pytest.raises(NotADirectoryError):
+            run.read_text("sub/new/file")
+        with pytest.raises(UnicodeDecodeError):
+            run.read_text("sub/kept")
+        with pytest.raises(json.JSONDecodeError):
+            run.read_json("sub/new")
+        assert run.output().read_file("absent") is None
+        with pytest.raises(IsADirectoryError):
+            run.output().read_file("sub")
+        for invalid_path in ("./sub/new", "sub//new", "sub/new/", "../driver.py", "/"):
+            with pytest.raises(WorkspaceControlError):
+                run.read_text(invalid_path)
+        run.release()
+        assert run.output().refresh().state == run.output_state == "released"
+    (tmp_path / "sub" / "new").write_bytes(b"local\r\n")
+    with sp.open(tmp_path, backend="copy") as ws:
+        local = ws.edit("sub/new", sp.FROM_CHECKOUT)
+        assert local.read_text("sub/new") == "local\r\n"
+        local.discard()
+
+
+@pytest.mark.parametrize("bytes_match", [True, False])
+def test_foreign_pin_refuses_before_registration(tmp_path: Path, bytes_match: bool) -> None:
+    first, second = tmp_path / "first", tmp_path / "second"
+    _init(first)
+    second.mkdir()
+    if not bytes_match:
+        (second / "extra").write_text("different")
+    _init(second)
+    with sp.open(first, backend="copy") as ws:
+        pin = ws.git_repo()
+    with sp.open(second, backend="copy") as ws:
+        world = ws.mg.world_oid()
+        with pytest.raises(ValueError, match="current selected"):
+            ws.read_text("README.md", repo=pin)
+        with pytest.raises(ValueError, match="current selected"):
+            ws.edit("README.md", "foreign", repo=pin)
+        assert ws.mg.world_oid() == world
+        assert not ws.tasks.list()
+        assert not ws.runs.list()
+        ws.edit("README.md", "local", repo=ws.git_repo()).discard()

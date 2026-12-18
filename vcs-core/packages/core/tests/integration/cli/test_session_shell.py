@@ -17,6 +17,7 @@ from vcs_core.cli import main
 from vcs_core.testing import SessionInfo
 
 from ...support.cli import init_repo as _init
+from ...support.cli import stub_session_launch
 
 
 def _session_info(workspace: Path) -> SessionInfo:
@@ -56,8 +57,8 @@ def test_session_shell_uses_get_state_without_switching(tmp_path: Path, monkeypa
         }
 
     monkeypatch.setattr("vcs_core._ipc.send_request", fake_send_request)
-    monkeypatch.setattr(
-        "subprocess.run",
+    stub_session_launch(
+        monkeypatch,
         lambda argv, cwd, env, check: subprocess.CompletedProcess(argv, 0),
     )
 
@@ -98,8 +99,8 @@ def test_session_shell_switches_scope_before_launching(tmp_path: Path, monkeypat
         }
 
     monkeypatch.setattr("vcs_core._ipc.send_request", fake_send_request)
-    monkeypatch.setattr(
-        "subprocess.run",
+    stub_session_launch(
+        monkeypatch,
         lambda argv, cwd, env, check: subprocess.CompletedProcess(argv, 0),
     )
 
@@ -261,8 +262,8 @@ def test_session_shell_capture_launches_bash_runtime_on_linux(
         pytest.fail("captured shell should launch through Popen so its PID can be leased")
 
     monkeypatch.setattr("vcs_core._ipc.send_request", fake_send_request)
-    monkeypatch.setattr("subprocess.Popen", fake_popen)
-    monkeypatch.setattr("subprocess.run", fail_run)
+    stub_session_launch(monkeypatch, fake_popen, popen=True)
+    stub_session_launch(monkeypatch, fail_run)
 
     result = runner.invoke(main, ["session", "shell", "--capture"])
 
@@ -554,7 +555,7 @@ def test_session_shell_without_capture_does_not_inject_capture_env(
         return subprocess.CompletedProcess(["/bin/bash"], 0)
 
     monkeypatch.setattr("vcs_core._ipc.send_request", fake_send_request)
-    monkeypatch.setattr("subprocess.run", fake_run)
+    stub_session_launch(monkeypatch, fake_run)
 
     result = runner.invoke(main, ["session", "shell"])
 
@@ -612,7 +613,7 @@ def test_session_shell_injects_hook_env_when_available(tmp_path: Path, monkeypat
         return subprocess.CompletedProcess(["/bin/bash"], 0)
 
     monkeypatch.setattr("vcs_core._ipc.send_request", fake_send_request)
-    monkeypatch.setattr("subprocess.run", fake_run)
+    stub_session_launch(monkeypatch, fake_run)
 
     result = runner.invoke(main, ["session", "shell"])
 
@@ -677,8 +678,8 @@ def test_session_shell_create_switches_then_launches(tmp_path: Path, monkeypatch
         }
 
     monkeypatch.setattr("vcs_core._ipc.send_request", fake_send_request)
-    monkeypatch.setattr(
-        "subprocess.run",
+    stub_session_launch(
+        monkeypatch,
         lambda argv, cwd, env, check: subprocess.CompletedProcess(argv, 0),
     )
 

@@ -18,7 +18,6 @@ Substrate ordering contract:
 from __future__ import annotations
 
 import logging
-import os
 import threading
 import uuid
 from contextlib import contextmanager
@@ -33,7 +32,6 @@ if TYPE_CHECKING:
 
     from vcs_core._authority import AuthorityMergeResult, DecisionProvider, RetainedOutputDecisionProvider
     from vcs_core._binding_publication import BindingPublicationPolicy, PreparedBindingsCapability
-    from vcs_core._binding_snapshot import BindingSnapshot
     from vcs_core._command_envelope import CommandExecutionOptions
     from vcs_core._command_values import CommandValueSource
     from vcs_core._image_request import PreparationImageCleanup, PreparationImageRequest
@@ -72,6 +70,7 @@ from vcs_core._authority_inventory import (
     read_valid_authority_settlement_pending_records,
 )
 from vcs_core._binding_contracts import BindingContractResolver
+from vcs_core._binding_snapshot import BindingSnapshotReader
 from vcs_core._binding_surface import BindingSurface
 from vcs_core._capture_reducer import (
     CAPTURE_EVENT_EFFECT,
@@ -142,7 +141,7 @@ from vcs_core.types import (
 logger = logging.getLogger(__name__)
 
 
-class VcsCore:
+class VcsCore(BindingSnapshotReader):
     """Coordination facade: Store + substrates + tree-shaped primitives.
 
     Coordinator mutations are serialized by an ``RLock``. Long-lived
@@ -171,8 +170,13 @@ class VcsCore:
         self._preparation_bootstrap_policy = preparation_bootstrap_policy
         self._publication_capability: PreparedBindingsCapability | None = None
         self._workspace = workspace
-        self._repo_path = os.path.join(workspace, ".vcscore")  # noqa: PTH118 — _repo_path is consumed as str throughout
-        self._store = store or Store(self._repo_path)
+        from vcs_core._project_storage import project_store
+        from vcs_core._workspace_access import Access
+
+        self._store = project_store(workspace, store)
+        self._repo_path = self._store.repo_path
+        self._attachment_id = self._store._attachment_id
+        self._access = Access(self)
         self._seal = SealController(
             store=self._store,
             world_storage=self._world_storage,
@@ -357,6 +361,19 @@ class VcsCore:
 
     # --- Lifecycle ---
 
+    @property
+    def workspace_id(self) -> str | None:
+        return self._store._installation.workspace_id if self._store._installation else None
+
+    def begin_inspection(self) -> None:
+        self._access.inspect()
+
+    def begin_maintenance(self, *, commands: frozenset[tuple[str, str]] = frozenset()) -> None:
+        self._access.maintain(commands)
+
+    def end_control(self) -> None:
+        self._access.close()
+
     def activate(
         self,
         *,
@@ -365,6 +382,7 @@ class VcsCore:
         defer_orphan_detection: bool = False,
         auto_recover_orphaned_operations: bool = False,
     ) -> None:
+        self._access.require_execution()
         _vcscore_lifecycle.activate(
             self,
             recover=recover,
@@ -374,6 +392,7 @@ class VcsCore:
         )
 
     def deactivate(self, *, warn_on_open_scopes: bool = True) -> None:
+        self._access.require_execution()
         _vcscore_lifecycle.deactivate(self, warn_on_open_scopes=warn_on_open_scopes)
 
     def __enter__(self) -> Self:
@@ -397,6 +416,7 @@ class VcsCore:
         return self._ground
 
     def recover_lifecycle(self, mode: str = "resume") -> str | None:
+        self._access.require_execution()
         return _vcscore_lifecycle.recover_lifecycle(self, mode=mode)
 
     def _persist_lifecycle_run(self, run: LifecycleRun) -> None:
@@ -588,6 +608,7 @@ class VcsCore:
         world_id: str | None = None,
         isolated: bool = False,
     ) -> ScopeInfo:
+        self._access.require_write()
         return _vcscore_lifecycle.restore_scope(
             self,
             name,
@@ -622,6 +643,7 @@ class VcsCore:
         )
 
     def clear_restored_scope_state(self) -> None:
+        self._access.require_write()
         _vcscore_lifecycle.clear_restored_scope_state(self)
 
     def restored_scope_names(self) -> frozenset[str]:
@@ -630,6 +652,7 @@ class VcsCore:
 
     def retain_restored_scope(self, name: str) -> None:
         """Promote one restored handle to daemon-owned active state."""
+        self._access.require_write()
         with self._lock:
             self._restored_scopes.discard(name)
 
@@ -641,6 +664,7 @@ class VcsCore:
         retained_names: set[str],
     ) -> None:
         """Clear handles restored for a bounded app view unless retained."""
+        self._access.require_write()
         with self._lock:
             app_restored = restored_names - previous_restored_names - retained_names
             for name in app_restored:
@@ -657,9 +681,11 @@ class VcsCore:
         name: str,
         hints: ForkHints | Mapping[str, Any] | None = None,
     ) -> ScopeInfo:
+        self._access.require_execution()
         return _vcscore_lifecycle.fork(self, parent, name, hints=ForkHints.from_value(hints))
 
     def merge(self, scope: ScopeInfo, parent: ScopeInfo) -> str:
+        self._access.require_execution()
         return _vcscore_lifecycle.merge(self, scope, parent)
 
     def merge_with_authority(
@@ -676,6 +702,7 @@ class VcsCore:
         permission_plan_descriptor: Mapping[str, object] | None = None,
         authority_context: Mapping[str, object] | None = None,
     ) -> AuthorityMergeResult:
+        self._access.require_execution()
         return _vcscore_lifecycle.merge_with_authority(
             self,
             scope,
@@ -696,6 +723,7 @@ class VcsCore:
         Providers use the same internal ``validate_command_invocation`` shape as
         substrates and are consulted before the substrate-local hook.
         """
+        self._access.require_execution()
         validator = getattr(provider, "validate_command_invocation", None)
         if not callable(validator):
             raise TypeError("command admission provider must define validate_command_invocation(...)")
@@ -708,6 +736,7 @@ class VcsCore:
         output_binding: str | None = None,
         seal_origin: tuple[str, str] | None = None,
     ) -> SealResult:
+        self._access.require_write()
         if isinstance(scope, str):
             resolved = self.lookup_scope(scope)
             if resolved is None:
@@ -717,14 +746,17 @@ class VcsCore:
         return _vcscore_lifecycle.seal(self, resolved, output_binding=output_binding, seal_origin=seal_origin)
 
     def discard(self, scope: ScopeInfo) -> str:
+        self._access.require_write()
         return _vcscore_lifecycle.discard(self, scope)
 
     # --- Orphaned scope management ---
 
     def archive_orphaned_scopes(self, *, exclude_refs: Collection[str] = ()) -> list[str]:
+        self._access.require_write()
         return _vcscore_lifecycle.archive_orphaned_scopes(self, exclude_refs=exclude_refs)
 
     def archive_orphaned_operations(self) -> list[str]:
+        self._access.require_write()
         return _vcscore_lifecycle.archive_orphaned_operations(self)
 
     def list_orphaned_scope_refs(self) -> tuple[str, ...]:
@@ -890,6 +922,7 @@ class VcsCore:
         operation_metadata: dict[str, object] | None = None,
         allowed_blocker_item_ids: tuple[str, ...] = (),
     ) -> Iterator[OperationRefInfo | None]:
+        self._access.require_execution()
         with _vcscore_runtime.runtime_activity(
             self,
             scope=scope,
@@ -956,6 +989,7 @@ class VcsCore:
         execution_options: CommandExecutionOptions | None = None,
         **params: Any,
     ) -> RecordedCommandOutcome:
+        self._access.command(binding_name, command, scope)
         return _vcscore_runtime.exec_command(
             self,
             binding_name,
@@ -995,6 +1029,7 @@ class VcsCore:
         operation_metadata: dict[str, object] | None = None,
     ) -> RecordedCommandOutcome:
         """Record one child-scope workspace write under the current parent activity."""
+        self._access.require_execution()
         if not _vcscore_runtime._nested_operations_enabled():
             raise RuntimeError("child workspace writes require VCS_CORE_NESTED_OPERATIONS=1")
         current_operation = self._pipeline.current_operation()
@@ -1343,7 +1378,10 @@ class VcsCore:
         from vcs_core._world_storage_installation import open_or_init_default_world_storage
 
         if self._world_storage_manager is None:
-            self._world_storage_manager = open_or_init_default_world_storage(self._repo_path)
+            from vcs_core._world_storage_installation import open_existing_default_world_storage
+
+            opener = open_existing_default_world_storage if self._access.control else open_or_init_default_world_storage
+            self._world_storage_manager = opener(self._repo_path)
         return self._world_storage_manager
 
     def _shadow_workspace_capture_reduction(
@@ -1750,6 +1788,7 @@ class VcsCore:
         self._release_workspace_authority(pending)
 
     def recover_workspace_authority(self, mode: str = "resume") -> tuple[str, ...]:
+        self._access.require_write()
         return workspace_recovery.recover(self, mode)
 
     def _recover_workspace_authority_pending(self, pending: WorkspaceAuthorityPending) -> None:
@@ -1834,6 +1873,7 @@ class VcsCore:
         self._finish_workspace_authority(pending, self._current_v2_world_oid(manager, scope.ref))
 
     def recover_authority_settlements(self) -> tuple[str, ...]:
+        self._access.require_write()
         return _vcscore_lifecycle.recover_authority_settlements(self)
 
     def _python_runtime_capture_candidate(
@@ -2036,27 +2076,6 @@ class VcsCore:
                 f"Failed to publish v2 workspace selection {operation_id!r}: {exc}"
             ) from exc
 
-    @staticmethod
-    def _current_v2_world_oid(manager: WorldStorageManager, ref: str) -> str | None:
-        if ref not in manager.world_store.repo.references:
-            return None
-        return str(manager.world_store.repo.references[ref].target)
-
-    @staticmethod
-    def _current_v2_workspace_heads(manager: WorldStorageManager, ref: str) -> tuple[str, ...]:
-        return VcsCore._current_v2_binding_heads(manager, ref, "workspace")
-
-    @staticmethod
-    def _current_v2_binding_heads(manager: WorldStorageManager, ref: str, binding: str) -> tuple[str, ...]:
-        world_oid = VcsCore._current_v2_world_oid(manager, ref)
-        if world_oid is None:
-            return ()
-        world = manager.read_world(world_oid)
-        try:
-            return (world.snapshot.head_for(binding).head,)
-        except KeyError:
-            return ()
-
     def _selected_workspace_tree(self) -> SelectedWorkspaceTree | None:
         return selected_workspace_tree(self)
 
@@ -2189,6 +2208,8 @@ class VcsCore:
 
         Raises OpenScopeError if a child scope is still live.
         """
+        if not dry_run:
+            self._access.require_write()
         return self._materialization.push(dry_run=dry_run, up_to=up_to)
 
     def plan_push(self) -> MaterializationPlan:
@@ -2201,6 +2222,7 @@ class VcsCore:
 
     def reset_to_materialized(self) -> int:
         """Abandon unpushed work. Returns commits discarded."""
+        self._access.require_execution()
         return self._materialization.reset_to_materialized()
 
     def recover_dirty_push(self, mode: str = "repair") -> None:
@@ -2217,6 +2239,7 @@ class VcsCore:
 
     def recover_materialization(self, mode: str = "repair") -> MaterializationRecoveryReport:
         """Recover dirty-push and materialization-run recovery state."""
+        self._access.require_write()
         return self._materialization.recover_materialization(mode=mode)
 
     def _make_ground_scope(self) -> ScopeInfo:
@@ -2275,6 +2298,7 @@ class VcsCore:
 
     def binding_publication_capability(self, policy: BindingPublicationPolicy) -> PreparedBindingsCapability:
         """Issue the configured active owner's bounded evidence publication surface."""
+        self._access.require_write()
         from vcs_core._binding_publication import issue_binding_publication_capability
 
         return issue_binding_publication_capability(self, policy)
@@ -2283,6 +2307,7 @@ class VcsCore:
         self, publication: BindingPublicationPolicy, bootstrap: PreparationBootstrapPolicy | None = None
     ) -> None:
         """Install exact publication policy and optionally add bootstrap authority once."""
+        self._access.configure_existing(publication.control_root, bootstrap)
         from vcs_core._preparation_bootstrap import configure_registration_preparation
 
         configure_registration_preparation(self, publication, bootstrap)
@@ -2291,6 +2316,7 @@ class VcsCore:
         self, policy: PreparationPolicy, request: PreparationImageRequest
     ) -> PreparationCapability:
         """Bind configured fixed-image permission to one exact image attempt."""
+        self._access.require_write()
         from vcs_core._preparation import issue_preparation_capability
 
         return issue_preparation_capability(self, policy, request)
@@ -2310,6 +2336,7 @@ class VcsCore:
         cancelled: Callable[[], bool] | None = None,
     ) -> PreparationImageLease:
         """Verify stored bytes and issue attempt-bound custody under bootstrap authority."""
+        self._access.require_execution()
         from vcs_core._image_custody import lease_stored_image
         from vcs_core._preparation import admit_image
 
@@ -2320,6 +2347,7 @@ class VcsCore:
         self, operation_ref: str, request: PreparationImageRequest, authority: PreparationBootstrapPolicy
     ) -> PreparationCapability:
         """Bind exact staged images under independently recorded host bootstrap permission."""
+        self._access.require_write()
         from vcs_core._preparation_bootstrap import bind_registration_preparation
 
         return bind_registration_preparation(self, operation_ref, request, authority)
@@ -2330,6 +2358,7 @@ class VcsCore:
         authority: PreparationCapability,
     ) -> PreparationImageCleanup:
         """Close an exact image attempt, foreclosing acquisition and retaining durable pins."""
+        self._access.require_write()
         from vcs_core._preparation import PreparationCapability
         from vcs_core._preparation_records import reference_context
 
@@ -2341,29 +2370,6 @@ class VcsCore:
         if residue_ref != custody.residue_ref:
             raise PermissionError("image cleanup belongs to another attempt")
         return custody.cleanup()
-
-    def world_oid(self, scope: ScopeInfo | None = None) -> str | None:
-        """Durable v2 world-commit OID for ``scope`` (ground when ``None``).
-
-        The run-identity readback ("``run`` returns identity" —
-        containment-and-carriers.md §5 step 12): read before a run for the
-        input/rewind handle, after for the output identity. ``None`` before the
-        first world publication on the ref. Identity *composition* stays
-        run-internal (runtime-call-api.md §2 Group E).
-
-        Ground reads are intentionally available before activation so
-        query-only facades can inspect selected-world state without taking the
-        session lock. Non-ground scope reads still require the caller to supply
-        an explicit scope value.
-        """
-        target_ref = GROUND_REF if scope is None else scope.ref
-        return VcsCore._current_v2_world_oid(self._world_storage(), target_ref)
-
-    def read_binding_snapshot(self, bindings: tuple[str, ...], *, scope: ScopeInfo | None = None) -> BindingSnapshot:
-        """Capture one world and retain exact revisions for coherent dependent reads."""
-        from vcs_core._binding_snapshot import BindingSnapshot
-
-        return BindingSnapshot(self._world_storage(), self.world_oid(scope), bindings)
 
     def read_workspace_input(
         self, path: str, *, maximum: int, basis: tuple[str, str, str, str], writable: bool = False, local: bool = False
@@ -2489,6 +2495,7 @@ class VcsCore:
         Provisional control-plane seed below the generalized RunOutput
         boundary-verb surface.
         """
+        self._access.require_execution()
         from vcs_core._retained_output_selection import select_retained_output
 
         return select_retained_output(
@@ -2530,6 +2537,7 @@ class VcsCore:
         no receipt). Never routes through ``merge_with_authority``; whole-output only
         (sub-root apply is gated on the commit_prepared keystone).
         """
+        self._access.require_execution()
         from vcs_core._retained_output_application import apply_retained_output
 
         return apply_retained_output(
@@ -2554,6 +2562,7 @@ class VcsCore:
         binding: str = "workspace",
     ) -> RetainedOutputSettlementResult:
         """Consume one retained binding output without selecting it."""
+        self._access.require_execution()
         from vcs_core._retained_output_settlement_ops import release_retained_output
 
         return release_retained_output(self, scope_or_handle, parent=parent, binding=binding)
@@ -2566,6 +2575,7 @@ class VcsCore:
         binding: str = "workspace",
     ) -> RetainedOutputSettlementResult:
         """Consume one retained binding output as discarded without lifecycle discard."""
+        self._access.require_execution()
         from vcs_core._retained_output_settlement_ops import discard_retained_output
 
         return discard_retained_output(self, scope_or_handle, parent=parent, binding=binding)
@@ -2740,6 +2750,7 @@ class VcsCore:
         return describe_operation_selector_match(summary)
 
     def rebase(self, source: ScopeInfo, onto: ScopeInfo) -> RebaseResult:
+        self._access.require_execution()
         return self._store.rebase(source, onto.ref)
 
     def coverage(self) -> list[SubstrateAuthority]:
@@ -2903,6 +2914,7 @@ class VcsCore:
         return mount_path
 
     def working_directory_for_scope(self, scope: ScopeInfo) -> Path:
+        self._access.require_execution()
         return self._working_directory_for_scope(scope)
 
     def _parent_scope(self, scope: ScopeInfo) -> ScopeInfo | None:
@@ -2927,6 +2939,7 @@ class VcsCore:
         execution_options: CommandExecutionOptions | None = None,
         **params: Any,
     ) -> RecordedCommandOutcome:
+        self._access.require_execution()
         return self._execute_recorded(
             binding_name,
             command,
@@ -2936,6 +2949,7 @@ class VcsCore:
         )
 
     def overlay_mount_path_for_scope(self, scope: ScopeInfo) -> Path:
+        self._access.require_execution()
         filesystem = self._filesystem_overlay_substrate()
         if filesystem is None:
             return Path(self._workspace).resolve()
@@ -2952,6 +2966,7 @@ class VcsCore:
         return mount_path
 
     def overlay_changes_for_scope(self, scope: ScopeInfo) -> list[WorkspaceChange]:
+        self._access.require_execution()
         filesystem = self._filesystem_overlay_substrate()
         if filesystem is None:
             return []
@@ -3060,24 +3075,12 @@ class VcsCore:
         workspace: str,
         additional_substrates: list[object] | None = None,
     ) -> VcsCore:
-        """Create VcsCore from config files, with optional programmatic substrates.
-
-        Config-driven substrates are discovered and instantiated from
-        vcscore.toml + .vcscore/config.toml. additional_substrates are
-        appended after config-driven substrates.
-
-        A single Store instance is shared between VcsCore and all substrates.
-
-        Built-in substrates are instantiated through discovery with an
-        internal construction context carrying Store/workspace/config.
-        Third-party plugins receive only the public minimal init
-        context. The cls() call below then creates the coordinator-owned
-        runtime and binds it to built-ins before activation.
-        """
+        """Resolve new bindings from configuration against a verified existing store."""
+        from vcs_core._project_storage import repository_path
         from vcs_core.config import load_config
         from vcs_core.discovery import resolve_bindings
 
-        repo_path = os.path.join(workspace, ".vcscore")  # noqa: PTH118 — repo_path stays str for downstream string use
+        repo_path = str(repository_path(workspace))
         store = Store.open_existing(repo_path)
 
         config = load_config(workspace)

@@ -208,7 +208,9 @@ def _trace_record(
             )
         return None
     payload = mg.read_trace_revision(record.operation_refs.trace_head)
-    return None if payload is None else RunTrace(payload)
+    if payload is None:
+        raise TraceNotMaterializedError(f"run {record.run_ref!r} cites a missing trace revision")
+    return RunTrace(payload)
 
 
 def run_vcscore_projection_for_exact_run(mg: Any, run_ref: str, *, scope: Any = None) -> Mapping[str, object] | None:

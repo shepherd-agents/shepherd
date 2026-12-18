@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from shepherd_runtime.nucleus import GitRepo
 from vcs_core.spi import RawFilePut
 
+from shepherd_dialect.workspace_control.edit_source import FROM_CHECKOUT, EditSource
 from shepherd_dialect.workspace_control.errors import WorkspaceControlError
 from shepherd_dialect.workspace_control.gitrepo_handles import selected_workspace_git_repo
 from shepherd_dialect.workspace_control.ledger_contracts import RUN_ARGS, RUN_LEDGER_BINDING, RUN_RECORDS
@@ -195,22 +196,20 @@ def prepare_text(mg: VcsCore, args: Mapping[str, object], *, repo: GitRepo | Non
     return TextEdit(mg, source, data)
 
 
-def propose(
-    ws: ShepherdWorkspace, *, repo: GitRepo, path: str, text: str | None = None, local: bool = False
-) -> WorkspaceRun:
+def edit(ws: ShepherdWorkspace, *, repo: GitRepo, path: str, value: str | EditSource) -> WorkspaceRun:
     """Validate before registration, then use ordinary task admission and retention."""
     from shepherd_dialect.workspace_control.agent_spec import writer_spec
 
-    if type(repo) is not GitRepo:
-        raise WorkspaceControlError("proposal requires a selected workspace GitRepo")
-    value: object = text
-    if local:
+    supplied: str | _LocalText
+    if value is FROM_CHECKOUT:
         physical = _source(ws.mg, repo, path, writable=True, local=True).local
         assert physical is not None
-        value = _LocalText(physical)
-    elif type(text) is not str:
-        raise ValueError("proposal text must be a string")
-    args = {"output_path": path, "output_text": value}
+        supplied = _LocalText(physical)
+    elif type(value) is str:
+        supplied = value
+    else:
+        raise TypeError("edit value must be a text string or sp.FROM_CHECKOUT")
+    args = {"output_path": path, "output_text": supplied}
     prepare_text(ws.mg, args, repo=repo)
     task = ws.tasks._register_writer(writer_spec())
     return task.run(repo=repo, args=args, placement="advisory", runtime={"provider": "static"})

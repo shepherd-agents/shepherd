@@ -387,17 +387,28 @@ def test_archive_orphaned_scopes_does_not_archive_registry_live_scope(tmp_path: 
     assert VcsCore.from_config(str(tmp_path)).store.ref_exists(entry.ref)
 
 
-def test_status_does_not_report_registry_live_scope_as_orphaned(tmp_path: Path) -> None:
+def test_status_does_not_report_registry_live_scope_as_orphaned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     runner = CliRunner()
     _init(runner, tmp_path)
     branch = runner.invoke(main, ["branch", "task"])
     assert branch.exit_code == 0, branch.output
 
+    def unexpected_restore(*args: object, **kwargs: object) -> None:
+        pytest.fail("An inert view must not restore a live execution scope.")
+
+    before = _scope_registry_entry(tmp_path, "task")
+    monkeypatch.setattr(VcsCore, "restore_scope", unexpected_restore)
     result = runner.invoke(main, ["status"])
 
     assert result.exit_code == 0, result.output
     assert "Recovery:" not in result.output
     assert "orphan" not in result.output.lower()
+    preview = runner.invoke(main, ["push", "--dry-run"])
+    assert preview.exit_code == 1
+    assert "Live scope 'task'" in preview.output
+    assert _scope_registry_entry(tmp_path, "task") == before
 
 
 def test_status_reports_orphaned_operations(tmp_path: Path) -> None:

@@ -446,7 +446,7 @@ def test_prepared_host_interrupt_releases_admission_and_allows_next_run(tmp_path
         assert interrupted is not None
         assert admission_closed
         assert workspace.mg.list_orphaned_operations() == ()
-        followup = workspace.propose(repo=workspace.git_repo(), path="recovered.txt", text="ok")
+        followup = workspace.edit("recovered.txt", "ok")
         assert followup.status == "retained"
     finally:
         workspace.close()

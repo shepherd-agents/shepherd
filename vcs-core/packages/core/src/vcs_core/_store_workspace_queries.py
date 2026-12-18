@@ -20,6 +20,7 @@ from vcs_core._pygit2_helpers import (
     tree_entry_id,
 )
 from vcs_core.git_store import (
+    causal_interval,
     count_between,
     diff_workspace_trees,
     read_effect_json,
@@ -31,7 +32,7 @@ if TYPE_CHECKING:
     from vcs_core.store import Store
 
 
-def walk_pending(owner: Store, *, max_count: int = 500) -> list[CommitInfo]:
+def walk_pending(owner: Store, *, max_count: int | None = None) -> list[CommitInfo]:
     """Walk commits between materialized and ground (oldest first)."""
     ground = owner._repo.references[owner.GROUND_REF].peel(pygit2.Commit)
     materialized = owner._repo.references[owner.MAT_REF].peel(pygit2.Commit)
@@ -39,13 +40,15 @@ def walk_pending(owner: Store, *, max_count: int = 500) -> list[CommitInfo]:
         return []
 
     commits: list[CommitInfo] = []
-    for commit in topological_commits(owner._repo, ground.id):
-        if commit.id == materialized.id:
-            break
-        commits.append(owner._commit_info(commit))
-        if len(commits) >= max_count:
-            break
-    commits.reverse()
+    from vcs_core._errors import InvalidRepositoryStateError
+
+    for commit in causal_interval(owner._repo, materialized, ground):
+        entry = owner._commit_info(commit)
+        if not isinstance(entry.metadata, dict) or not isinstance(entry.metadata.get("type"), str):
+            raise InvalidRepositoryStateError(f"Missing or invalid effect metadata at {commit.id}.")
+        commits.append(entry)
+    if max_count is not None and len(commits) > max_count:
+        raise InvalidRepositoryStateError("Pending interval exceeds requested limit. Refusing incomplete history.")
     return commits
 
 

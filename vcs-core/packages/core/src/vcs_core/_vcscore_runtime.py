@@ -1058,11 +1058,21 @@ def _execute_execution_bound_driver(
     operation_metadata = {**(operation_metadata or {}), "reversible_run": not non_reversible}
     seal_owner = execution_options.seal_owner
 
+    from vcs_core._seatbelt_containment import SeatbeltContainmentBackend
+
+    containment = detect_containment_backend()
+    installation = owner.store._installation
+    denied = (
+        (str(installation.data_home),)
+        if installation is not None and isinstance(containment, SeatbeltContainmentBackend)
+        else ()
+    )
     capability = ExecutionCapability(
         identity=ExecutionContext.from_scope(run_scope, session_id=owner._session_id),
         working_path=Path(owner.overlay_mount_path_for_scope(run_scope)),
         isolation=isolation,
-        _containment=detect_containment_backend(),
+        _containment=containment,
+        denied_read_roots=denied,
     )
     runtime_operation_id: str | None = None
     try:

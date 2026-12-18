@@ -186,7 +186,7 @@ def _citation_descriptor_resolves(
     path = Path(trace_store_path)
     if str(path) != ":memory:" and not path.exists():
         return False
-    store = SQLiteTraceStore(path)
+    store = SQLiteTraceStore.open_readonly(path)
     try:
         RunOutputResolver(mg, trace_store=store, read_context=TRUSTED_READ_CONTEXT).resolve((citation,))
     except TraceDescriptorNotResolvedError:
