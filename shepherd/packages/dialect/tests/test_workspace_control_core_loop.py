@@ -1499,8 +1499,10 @@ def fix_bug(repo: GitRepo, issue: str) -> None:
         assert selected.state == "selected"
         assert selected.settlement_ref == selection.settlement.settlement_ref
         _assert_readonly_git_repo_for_output(selected, git_repo)
-        with pytest.raises(InvalidRepositoryStateError, match="already settled"):
+        with pytest.raises(WorkspaceControlError, match="unconsumed output; got 'selected'"):
             workspace.select(output)
+        assert output.refresh().settlement_ref == selection.settlement.settlement_ref
+        assert workspace.mg.read_selected_binding_revision(RUN_LEDGER_BINDING) == ledger_before
     finally:
         workspace.close()
 
@@ -2590,8 +2592,10 @@ def fix_bug(repo: GitRepo, issue: str) -> None:
         changeset = workspace.runs.changeset(RunRef(id=record.run_ref), state=expected_state)
         assert changeset.stat().state == expected_state
         assert changeset.read_file("candidate.txt") == (b"selected candidate: parser\n", 0o100644)
-        with pytest.raises(InvalidRepositoryStateError, match="already settled"):
+        with pytest.raises(WorkspaceControlError, match=f"unconsumed output; got '{expected_state}'"):
             getattr(workspace, method_name)(output)
+        assert output.refresh().settlement_ref == settlement.settlement.settlement_ref
+        assert workspace.mg.read_selected_binding_revision(RUN_LEDGER_BINDING) == ledger_before
     finally:
         workspace.close()
 
