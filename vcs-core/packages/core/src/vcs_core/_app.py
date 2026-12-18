@@ -285,6 +285,25 @@ class ScopeIndex:
             raise AppScopeTerminalState(name=name, status=entry.status, ref=entry.ref)
 
 
+def configured_core(workspace_path: str) -> VcsCore:
+    """Map configuration refusals at the app boundary without exposing arbitrary configuration values."""
+    import tomllib
+    from pydantic import ValidationError
+
+    from vcs_core.discovery import SubstrateResolutionError
+
+    try:
+        return VcsCore.from_config(workspace_path)
+    except SubstrateResolutionError as exc:
+        raise AppRepositoryError(
+            f"Cannot resolve configured bindings. Review vcscore.toml and installed drivers. {exc}"
+        ) from exc
+    except (tomllib.TOMLDecodeError, ValidationError, UnicodeDecodeError) as exc:
+        raise AppRepositoryError(
+            "Invalid configuration. Check vcscore.toml and local config.toml before retrying."
+        ) from exc
+
+
 class VcsCoreApp:
     """Internal domain service for control-plane command semantics."""
 
@@ -351,7 +370,7 @@ class VcsCoreApp:
     ) -> Iterator[VcsCoreApp]:
         workspace_path = os.path.abspath(workspace)
         try:
-            mg = VcsCore.from_config(workspace_path)
+            mg = configured_core(workspace_path)
         except FileNotFoundError as exc:
             raise AppRepositoryError("not a vcs-core repository. Run `vcs-core init` first.") from exc
         except InvalidRepositoryStateError as exc:
@@ -570,6 +589,14 @@ class VcsCoreApp:
         return projected, plan
 
     def push(self, *, dry_run: bool = False, up_to: str | None = None) -> PushResult:
+        if dry_run and self._mg.store._inspection:
+            from vcs_core._workspace_assessment import active_session
+
+            item = self._mg.store._installation
+            if item is not None and active_session(item):
+                raise AppRepositoryError(
+                    "Another session is active or ownership is uncertain. Close the owning session before preview or push."
+                )
         blockers = list(self.push_blockers())
         if up_to is not None:
             blockers.append(

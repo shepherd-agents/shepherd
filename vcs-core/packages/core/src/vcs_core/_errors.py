@@ -195,9 +195,17 @@ class OverlayDirtyError(VcsCoreError):
 class UnsupportedOverlayEntryError(VcsCoreError):
     """Overlay diff encountered a filesystem entry vcs-core cannot represent safely."""
 
+    _REPLACEMENTS = frozenset({"file-to-directory", "directory-to-file"})
+
     def __init__(self, *, path: str, kind: str) -> None:
         self.path = path
         self.kind = kind
+        if kind in self._REPLACEMENTS:
+            super().__init__(
+                f"Unsupported {kind} replacement at {path!r}. "
+                "Keep the existing path type or write the replacement at a new, non-conflicting path."
+            )
+            return
         super().__init__(
             f"Unsupported overlay filesystem entry at {path!r}: {kind}. "
             "Only regular files, directories, and overlay whiteouts are supported."

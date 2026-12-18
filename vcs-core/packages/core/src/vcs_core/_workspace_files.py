@@ -15,6 +15,7 @@ from vcs_core._errors import InvalidRepositoryStateError
 from vcs_core._physical_files import observe
 from vcs_core._pygit2_helpers import require_blob, require_tree
 from vcs_core._selected_workspace_input import selected_workspace_authority
+from vcs_core._workspace_checkout import CheckoutRequirement, pending_checkout
 from vcs_core._workspace_materialization import read_checkpoint_identity
 from vcs_core._workspace_snapshot import workspace_tree_metadata
 
@@ -209,7 +210,7 @@ def read_workspace_file(
         authority = selected_workspace_authority(owner)
         if authority is None:
             raise InvalidRepositoryStateError("No selected workspace revision.")
-        _, _, current, substrate = authority
+        manager, world, current, substrate = authority
         if (current.binding, current.store_id, current.resource_id, current.head) != basis:
             raise ValueError("workspace file requires the current selected workspace binding state")
         tree_oid, manifest = workspace_tree_metadata(
@@ -245,12 +246,28 @@ def read_workspace_file(
             if observed.kind == "file" and observed.mode != pygit2.GIT_FILEMODE_BLOB:
                 raise ValueError(f"expected a non-executable regular file at {path!r}")
             permissions = observed.permissions
+            modes = identity["physical_modes"]
+            assert isinstance(modes, dict)
+            saved = modes.get(path)
+            if original is not None and saved not in (0o600, 0o644):
+                raise InvalidRepositoryStateError(f"Invalid saved permissions at {path!r}.")
+            if original is None and selected is not None:
+                # A creation captured before a first push already carries a mode.
+                prior = pending_checkout(world, identity.get("world_oid"), manager.read_world).get(path)
+                if prior is not None:
+                    saved = CheckoutRequirement.parse(prior).permissions
+            if permissions is not None and saved is not None and permissions != saved:
+                raise ValueError(
+                    f"Permission drift at {path!r}: found {permissions:04o}, expected {saved:04o}. "
+                    "Review the local permissions and restore the saved mode before capturing this edit."
+                )
             attachment_id = getattr(owner, "_attachment_id", None)
             physical = observed.content
             if physical is None:
                 raise FileNotFoundError(f"no local file at {path!r}")
             if selected not in (original, physical):
                 raise ValueError(
-                    f"local file conflicts with selected changes at {path!r}. Resolve the difference first."
+                    f"local file conflicts with selected changes at {path!r}. Save your local edit outside the project, "
+                    "review the selected version and finish its checkout before capturing the saved edit."
                 )
         return WorkspaceFileInput(path, maximum, selected, physical, basis, writable, permissions, attachment_id)

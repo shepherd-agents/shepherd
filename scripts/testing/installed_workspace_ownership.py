@@ -1,4 +1,4 @@
-"""Subprocess controls for managed checkout exclusion and daemon handoff.
+"""Subprocess controls for checkout exclusion, daemon handoff, cache and disposal.
 
 Run with an isolated client interpreter. Barriers intercept a specific operation
 but delegate the original command, setup, ownership and publication to production.
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fcntl
 import importlib.util
 import json
 import os
@@ -31,6 +32,9 @@ SP = BINDIR / "shepherd"
 INIT = (SP, "init", "--backend", "copy")
 CHILD = (sys.executable, "-I", str(SCRIPT), "--child")
 STOP = 74
+CASES = ("daemon", "writers", "repair", "setup", "disposal", "cache", "disposal-retry")
+DELETE = (SP, "workspace", "delete")
+ASSET_SIZE = 3 * 1024 * 1024
 
 
 def _env(root: Path) -> dict[str, str]:
@@ -43,12 +47,16 @@ def _env(root: Path) -> dict[str, str]:
     return result
 
 
-def _run(directory: Path, env: dict, *argv: str | Path, refuse: str = "") -> str:
-    result = subprocess.run(argv, cwd=directory, env=env, check=False, capture_output=True, text=True, timeout=90)
+def _run(directory: Path, env: dict, *argv: str | Path, refuse: str = "", answer: str = "") -> str:
+    result = subprocess.run(
+        argv, cwd=directory, env=env, check=False, input=answer, capture_output=True, text=True, timeout=90
+    )
     output = result.stdout + result.stderr
     if refuse:
         assert result.returncode != 0, (argv, output)
         assert refuse.lower() in output.lower(), (argv, output)
+        if argv[0] in (CORE, SP):
+            assert "Traceback" not in output, output
     else:
         assert result.returncode == 0, (argv, output)
     return result.stdout
@@ -64,7 +72,75 @@ def _wait(path: Path, process: subprocess.Popen | None = None) -> None:
         time.sleep(0.05)
 
 
+def _interrupt_disposal(boundary: str) -> None:
+    """Exit the deleting process at an exact transition in the installed owner."""
+    from vcs_core import _workspace_disposal as disposal
+
+    update = disposal.Maintenance.update
+    check = disposal._check_store
+    release = disposal.release_locator
+    finish = disposal._finish
+
+    def stop(at: str) -> None:
+        if boundary == at:
+            os._exit(STOP)
+
+    def start(owner, **fields: object) -> object:
+        if "pending_disposal" in fields:
+            stop("confirm")
+        return update(owner, **fields)
+
+    def erase(item, *, erase: bool = False) -> None:
+        if erase:
+            stop("erase")
+        check(item, erase=erase)
+        if erase:
+            stop("erased")
+
+    def unlink(*args: object, **kwargs: object) -> None:
+        stop("locator")
+        release(*args, **kwargs)
+        stop("unlinked")
+
+    def retire(*args: object, **kwargs: object) -> None:
+        stop("retired")
+        finish(*args, **kwargs)
+
+    disposal.Maintenance.update = start
+    disposal._check_store = erase
+    disposal.release_locator = unlink
+    disposal._finish = retire
+
+
 def _child(action: str, *args: str) -> None:
+    if action in {"cache", "inspect-cache", "pending"}:
+        import shepherd as sp
+
+        with sp.open(".", backend="copy") as ws:
+            if action == "pending":
+                print(ws.edit("future", "undecided").run_ref)
+            elif action == "cache":
+                scratch = Path(os.environ["TMPDIR"]) / "vcs-core-overlay"
+                (live,) = scratch.glob(ws.ref.id + "-att-*")
+                assert (live / "clones").is_dir()
+                run = ws.edit("note", args[0])
+                run.select()
+                print(run.run_ref)
+            else:
+                pending, *decisions = args
+                assert ws.read_text("note") == str(len(decisions))
+                asset = "x" * ASSET_SIZE
+                for index, selected in enumerate(decisions, start=1):
+                    run = ws.runs[selected]
+                    assert run.output_state == "selected"
+                    assert run.read_text("note") == str(index)
+                    assert run.read_text("asset") == asset
+                proposal = ws.runs[pending]
+                assert proposal.output_state == "unconsumed"
+                assert proposal.read_text("future") == "undecided"
+                assert proposal.read_text("note") == "original"
+                assert proposal.read_text("asset") == asset
+        return
     if action in {"select", "capture"}:
         import shepherd as sp
 
@@ -95,7 +171,19 @@ def _child(action: str, *args: str) -> None:
         (root / "blocked").touch()
         _wait(root / "proceed")
 
-    if action == "init":
+    if action == "dispose":
+        _interrupt_disposal(barrier)
+    elif action == "stale":
+        import click
+
+        prompt = click.prompt
+
+        def change(*args: object, **kwargs: object) -> str:
+            _run(root, dict(os.environ), *CHILD, "select", "note", "second")
+            return prompt(*args, **kwargs)
+
+        click.prompt = change
+    elif action == "init":
         from vcs_core import _project_storage as project
 
         run = project.subprocess.run
@@ -318,29 +406,236 @@ def _daemon(root: Path, first: dict, second: dict) -> None:
     assert (project / "new").read_text() == "saved"
 
 
+def _info(root: Path, env: dict, identifier: str) -> dict:
+    return json.loads(_run(root, env, SP, "workspace", "info", identifier, "--json"))
+
+
+def _marker(project: Path) -> Path:
+    (path,) = (project / ".git/vcs-core/projects").iterdir()
+    return path
+
+
+def _managed(project: Path, env: dict, *, asset: bool = False) -> tuple[str, Path]:
+    project.mkdir()
+    (project / "note").write_text("original")
+    if asset:
+        (project / "asset").write_bytes(b"x" * ASSET_SIZE)
+    _run(project, env, *INIT)
+    identifier = _marker(project).read_text().strip()
+    info = _info(project.parent, env, identifier)
+    assert info["workspace_id"] == identifier
+    assert info["state"] == "attached"
+    return identifier, Path(info["store_path"])
+
+
+def _files(directory: Path) -> dict:
+    return {path: (path.stat().st_mtime_ns, path.read_bytes()) for path in directory.rglob("*") if path.is_file()}
+
+
+def _fresh_after(root: Path, env: dict, initializer: tuple) -> str:
+    project = root / Path(initializer[0]).name
+    key, store = _managed(project, env)
+    saved = project.with_suffix(".saved")
+    project.rename(saved)
+    project.mkdir()
+    (project / "own").write_text("replacement")
+    _run(project, env, "git", "init", "--quiet", "--template=")
+    _run(project, env, *initializer, refuse=key)
+    _run(project, env, *initializer, "--fresh-after", key)
+    successor = _marker(project).read_text().strip()
+    assert successor != key
+    assert _info(root, env, key)["state"] == "detached"
+    active = _info(root, env, successor)
+    assert active["state"] == "attached"
+    assert active["runs"] == []
+    before = _files(project)
+    _run(root, env, *DELETE, key, answer=key + "\n")
+    assert not store.parent.exists()
+    assert _files(project) == before
+    assert _info(root, env, successor)["selected_head"] == active["selected_head"]
+    assert (saved / "note").read_text() == "original"
+    return successor
+
+
+def _disposal(root: Path, env: dict) -> dict:
+    project = root / "attached"
+    key, store = _managed(project, env)
+    marker = _marker(project)
+    neighbor, other = _managed(root / "neighbor", env)
+    _run(project, env, *CHILD, "select", "note", "first")
+    pending = _run(project, env, *CHILD, "pending").strip()
+    delete = (*DELETE, key)
+    declined = _run(root, env, *delete, answer=neighbor + "\n", refuse="did not match")
+    assert pending in declined
+    assert "unpushed files: ['note']" in declined
+    before = _info(root, env, key)
+    stale = _run(root, env, *CHILD, "stale", project, *delete, answer=key + "\n", refuse="stale")
+    assert pending in stale
+    assert store.is_dir()
+    assert marker.read_text().strip() == key
+    after = _info(root, env, key)
+    assert before["pending_runs"] == after["pending_runs"] == [pending]
+    assert before["selected_head"] != after["selected_head"]
+    preserved = _files(project)
+    del preserved[marker]
+    assert pending in _run(root, env, *delete, answer=key + "\n")
+    assert not store.parent.exists()
+    assert _files(project) == preserved
+    assert (project / "note").read_text() == "original"
+    assert (project / ".git/HEAD").is_file()
+    assert other.is_dir()
+    assert _info(root, env, neighbor)["state"] == "attached"
+    fresh = [_fresh_after(root, env, cli) for cli in (INIT, (CORE, "init", "--adopt", "worktree", "--all"))]
+    return {"attached": key, "stale_confirmation": "refused", "successors": fresh}
+
+
+def _retry(root: Path, first: dict, second: dict, boundary: str, *, detached: bool) -> None:
+    project = root / (("detached-" if detached else "attached-") + boundary)
+    key, store = _managed(project, first)
+    marker = _marker(project)
+    if detached:
+        project.rename(project.with_suffix(".saved"))
+    stopped = subprocess.run(
+        [*CHILD, "dispose", boundary, *DELETE, key],
+        cwd=root,
+        env=first,
+        input=key + "\n",
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    assert stopped.returncode == STOP, (boundary, stopped.stdout, stopped.stderr)
+    assert store.exists() == (boundary in {"confirm", "erase"})
+    retired = store.parent.with_name(".disposed-" + key)
+    record = (retired if boundary == "retired" else store.parent) / "installation.json"
+    pending = json.loads(record.read_bytes()).get("pending_disposal")
+    if boundary == "confirm":
+        assert pending is None
+        _run(root, first, *DELETE, key, answer="wrong\n", refuse="did not match")
+        assert store.is_dir()
+    else:
+        assert pending["workspace_id"] == key
+        assert pending["token"]
+        assert pending["association"] == ("detached" if detached else "attached")
+
+    released = detached or boundary in {"unlinked", "retired"}
+    assert marker.exists() != released
+    if detached:
+        project.mkdir()
+        (project / "own").write_text("successor")
+    for initializer in (INIT, (CORE, "init")):
+        _run(project, second, *initializer, refuse="" if released else "VCS_CORE_HOME")
+    if released:
+        successor = _marker(project).read_text().strip()
+        assert successor != key
+        before = _files(project)
+    # Another home cannot prove the replacement belongs to its own installation.
+    # An interrupted prompt alone gives it no right to start a deletion.
+    uncertain = detached and pending is None
+    if uncertain:
+        _run(root, first, *DELETE, key, answer=key + "\n", refuse="workspace association")
+        assert store.is_dir()
+        assert _files(project) == before
+        project.rename(project.with_suffix(".successor"))
+    resumed = _run(root, first, *DELETE, key, answer=key + "\n" if pending is None else "")
+    assert ("Resuming the previously confirmed removal" in resumed) == (pending is not None)
+    assert not store.parent.exists()
+    assert not retired.exists()
+    if uncertain:
+        assert not project.exists()
+        project.with_suffix(".successor").rename(project)
+    if released:
+        assert before == _files(project)
+        assert _info(root, second, successor)["state"] == "attached"
+    else:
+        assert not marker.exists()
+    original = project.with_suffix(".saved") if detached else project
+    assert (original / "note").read_text() == "original"
+    assert (original / ".git/HEAD").is_file()
+
+
+def _disposal_retries(root: Path, first: dict, second: dict) -> dict:
+    receipts = {}
+    for association in ("attached", "detached"):
+        detached = association == "detached"
+        stops = ["confirm", "erase", "erased"]
+        if not detached:
+            stops.extend(("locator", "unlinked"))
+        stops.append("retired")
+        for boundary in stops:
+            _retry(root, first, second, boundary, detached=detached)
+        receipts[association] = stops
+    return receipts
+
+
+def _cache(root: Path, env: dict) -> dict:
+    project = root / "project"
+    identifier, store = _managed(project, env, asset=True)
+    cache = store / "runtime/snapshots"
+    scratch = Path(env["TMPDIR"]) / "vcs-core-overlay"
+    pending = _run(project, env, *CHILD, "pending").strip()
+    (initial,) = cache.iterdir()
+    decisions = []
+    fd = os.open(initial, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        for revision in ("1", "2", "3"):
+            decisions.append(_run(project, env, *CHILD, "cache", revision).strip())
+            assert (initial / "root/note").read_text() == "original"
+            assert not list(scratch.glob(identifier + "-*"))
+        _run(root, env, *DELETE, identifier, answer=identifier + "\n", refuse="active workspace renders")
+    finally:
+        os.close(fd)
+    assert len({pending, *decisions}) == 4
+    reopen = (*CHILD, "inspect-cache", pending, *decisions)
+    _run(project, env, *reopen)
+    (idle,) = cache.iterdir()
+    assert idle != initial
+    assert (idle / "root/note").read_text() == "3"
+    logical = sum(path.stat().st_size for path in cache.rglob("asset"))
+    assert logical == ASSET_SIZE
+    cache.rename(root / "lost-renders")
+    _run(project, env, *reopen)
+    assert list(cache.iterdir()) == [idle]
+    assert (idle / "root/asset").read_bytes() == b"x" * ASSET_SIZE
+    assert (project / "note").read_text() == "original"
+    assert not (project / "future").exists()
+    assert not list(scratch.glob(identifier + "-*"))
+    return {"idle_renders": 1, "asset_logical_bytes": logical, "pending": pending, "decisions": decisions}
+
+
 def main() -> None:
     """Run one or all ownership schedules in independent generated homes."""
     parser = argparse.ArgumentParser()
-    parser.add_argument("--case", choices=("daemon", "writers", "repair", "setup"))
+    parser.add_argument("--case", choices=CASES)
     args = parser.parse_args()
     if not __debug__:
         raise RuntimeError("Assertions must be enabled for release evidence.")
-    cases = ("daemon", "writers", "repair", "setup") if args.case is None else (args.case,)
+    cases = CASES if args.case is None else (args.case,)
     for name in cases:
         with tempfile.TemporaryDirectory(prefix="ownership-check-") as temp:
             root = Path(temp).resolve()
             first = _env(root / "first")
             second = _env(root / "second")
+            evidence: dict = {}
             if name == "daemon":
                 _daemon(root, first, second)
             elif name == "setup":
                 _setup_and_restore(root, first, second)
+            elif name == "cache":
+                evidence = _cache(root, first)
+            elif name == "disposal":
+                evidence = _disposal(root, first)
+            elif name == "disposal-retry":
+                evidence = _disposal_retries(root, first, second)
             else:
                 _writers(root, first, first if name == "writers" else second, repair=name == "repair")
             print(
                 json.dumps(
                     {
                         "case": name,
+                        **evidence,
                         "result": "passed",
                         "psutil_installed": importlib.util.find_spec("psutil") is not None,
                     }

@@ -127,12 +127,7 @@ def list_workspaces(machine: bool) -> None:
 
 
 def _info(identifier: str) -> dict[str, object]:
-    result = workspace_info(identifier)
-    if result["setup_phase"] == "complete" and result["state"] != "disposing":
-        try:
-            result.update(_history(identifier))
-        except (ValueError, RuntimeError, OSError, KeyError) as exc:
-            result.update(runs=None, pending_runs=None, diagnostic=str(exc))
+    result = workspace_info(identifier, history=_history)
     if "rollback" in str(result.get("diagnostic", "")):
         result["next"] = f"shepherd run repair --workspace {identifier} --trace"
     elif result["state"] == "disposing":
@@ -144,7 +139,7 @@ def _info(identifier: str) -> dict[str, object]:
     elif result["state"] == "unknown":
         result["next"] = (
             "Verify the original volume, checkout and Git administration before continuing. "
-            "Only for a replaced prefix in the original worktree, confirm its former attachment with "
+            "Only for a missing or replaced prefix in the original worktree, confirm its former attachment with "
             f"shepherd workspace restore {identifier} NEW_DIRECTORY --retire-attachment {result.get('attachment_id')}."
         )
     elif result.get("diagnostic") or result.get("selection_diagnostic"):
@@ -155,6 +150,10 @@ def _info(identifier: str) -> dict[str, object]:
         result["next"] = "Resolve outstanding recovery before attempting workspace maintenance."
     elif result.get("adoption") == "none":
         result["next"] = "No adopted files. Use shepherd init in a fresh Git project to save existing files."
+    elif result.get("restore_blocker"):
+        result["next"] = (
+            "Preserve this installation. Inspect pending effects and verify their owners before restoration."
+        )
     elif result["state"] == "detached":
         result["next"] = f"shepherd workspace restore {identifier} NEW_DIRECTORY"
     elif isinstance(result.get("restore"), dict):
@@ -201,6 +200,11 @@ def restore(
             retire_attachment=retire_attachment,
         )
     )
+    if result.get("disposition") == "retired":
+        result.update(
+            preserved="This retirement preserved history and project files.",
+            next=f"For a detached workspace, start a new restore with shepherd workspace restore {identifier} NEW_DIRECTORY.",
+        )
     _print(result, machine=machine)
 
 

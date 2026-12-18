@@ -33,6 +33,47 @@ def _init(project: Path) -> str:
     return setup.workspace_id
 
 
+def test_workspace_info_rejects_publication_during_observation(tmp_path: Path) -> None:
+    """An active writer can advance an existing execution between the two reads."""
+    project = tmp_path / "project"
+    identifier = _init(project)
+    with sp.open(project, backend="copy") as ws:
+        proposal = ws.edit("note", "updated")
+
+        def publish(key: str) -> dict[str, object]:
+            assert key == identifier
+            proposal.select()
+            return {"pending_runs": []}
+
+        with pytest.raises(RuntimeError, match="changed during inspection"):
+            workspace_info(identifier, history=publish)
+        current = json.loads(_run(tmp_path, "shepherd", "workspace", "info", identifier, "--json"))
+        assert current["unpushed_files"] == ["note"]
+        assert current["pending_runs"] == []
+
+
+def test_cli_preview_respects_a_live_python_owner(tmp_path: Path) -> None:
+    """Refuse a competing checkout while retaining inspection and the owner's own preview."""
+    project = tmp_path / "project"
+    identifier = _init(project)
+    with sp.open(project, backend="copy") as ws:
+        ws.edit("note", "selected").select()
+        assert ws.mg.plan_push().physical_writes == 1
+        assert identifier in _run(tmp_path, "shepherd", "workspace", "info", identifier)
+        assert "Physical writes: 1" in _run(project, "vcs-core", "status")
+        for flags in (("--dry-run",), ()):
+            error = _run(project, "vcs-core", "push", *flags, refused=True)
+            assert "session is active" in error
+        result = json.loads(_run(project, "vcs-core", "push", "--dry-run", "--json", refused=True))
+        assert result["blocked"]
+        assert "session is active" in str(result["blockers"])
+        assert result["physical_writes"] is None
+        assert (project / "note").read_bytes() == b"keep\n"
+    assert "Physical writes: 1" in _run(project, "vcs-core", "push", "--dry-run")
+    _run(project, "vcs-core", "push")
+    assert (project / "note").read_bytes() == b"selected"
+
+
 def test_confirmed_deletion_binds_pending_and_selected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Refuse a changed selection between display and confirmation, even with the same pending ID."""
     project = tmp_path / "user"
@@ -120,7 +161,8 @@ def test_both_initializers_report_unadopted_store(tmp_path: Path) -> None:
     assert (project / "note").read_text() == "private"
 
 
-def test_recreated_project_prefix_requires_exact_separation(tmp_path: Path) -> None:
+@pytest.mark.parametrize("recreated", [True, False])
+def test_recreated_project_prefix_requires_exact_separation(tmp_path: Path, recreated: bool) -> None:
     """Only a proven replacement under unchanged Git administration can release a prefix."""
     root = tmp_path / "main"
     root.mkdir()
@@ -133,15 +175,23 @@ def test_recreated_project_prefix_requires_exact_separation(tmp_path: Path) -> N
     args = ["shepherd", "workspace", "restore", key, str(target)]
     _run(tmp_path, *args, "--retire-attachment", old, refused=True)
     project.rename(tmp_path / "preserved")
-    project.mkdir()
-    (project / "other").write_text("keep too")
+    if recreated:
+        project.mkdir()
+        (project / "other").write_text("keep too")
+    report = _run(tmp_path, "shepherd", "workspace", "info", key)
+    assert f"--retire-attachment {old}" in report
+    _run(tmp_path, "shepherd", "workspace", "delete", key, answer=key + "\n", refused=True)
     _run(tmp_path, *args, refused=True)
     _run(tmp_path, *args, "--retire-attachment", "att-" + "0" * 32, refused=True)
     assert not target.exists()
     assert workspace_info(key)["state"] == "unknown"
     _run(tmp_path, *args, "--retire-attachment", old)
     assert (target / "note").read_bytes() == b"keep\n"
-    assert (project / "other").read_text() == "keep too"
+    if recreated:
+        assert (project / "other").read_text() == "keep too"
+    else:
+        assert not project.exists()
+        project.mkdir()
     assert (tmp_path / "preserved/note").read_text() == "keep\n"
     assert workspace_info(key)["state"] == "attached"
     assert workspace_info(key)["attachment_id"] != old

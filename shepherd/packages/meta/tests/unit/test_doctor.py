@@ -25,6 +25,40 @@ def _find(checks, name):
     return next(c for c in checks if c["name"] == name)
 
 
+@pytest.mark.parametrize("verified", [True, False])
+def test_preinit_doctor_checks_optional_seatbelt_guard(tmp_path, monkeypatch, verified):
+    import json
+    import sys
+
+    from click.testing import CliRunner
+    from shepherd.cli import main
+
+    user = tmp_path / "user"
+    project = tmp_path / "project"
+    user.mkdir()
+    project.mkdir()
+    monkeypatch.setenv("HOME", str(user))
+    monkeypatch.delenv("VCS_CORE_HOME", raising=False)
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(doctor_module, "sys", SimpleNamespace(platform="darwin", version_info=sys.version_info))
+    calls = []
+
+    def probe():
+        calls.append(True)
+        return verified
+
+    monkeypatch.setattr(shepherd_dialect, "native_jail_available", probe)
+    result = CliRunner().invoke(main, ["doctor", "--json"])
+    assert result.exit_code == 1  # Setup is still required.
+    checks = json.loads(result.output)["checks"]
+    assert _find(checks, "vcscore")["ok"] is False
+    guard = _find(checks, "private-storage-read-guard")
+    assert calls == [True]
+    assert guard["ok"] is verified
+    assert guard["required"] is False
+    assert not (user / ".vcs-core").exists()
+
+
 def test_claude_check_hard_fails_on_expired_login(monkeypatch) -> None:
     monkeypatch.setattr(shepherd_dialect, "native_jail_available", lambda: True)
     monkeypatch.setattr(

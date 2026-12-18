@@ -167,17 +167,35 @@ def _prefix_loss(item: ResolvedInstallation, confirmation: str, *, claimed: bool
     prior = item.record.active_attachment
     if prior is None or prior.attachment_id != confirmation or not prior.prefix:
         raise InstallationError("Use the exact replaced prefix attachment ID. Whole checkouts must be detached.")
-    location = discover_workspace(prior.project)
+    missing = not exists(prior.project)
+    location = discover_workspace(prior.project.parent if missing else prior.project)
     if location is None or location.git_dir != prior.git_dir:
         raise InstallationError("Reconnect the original worktree and its Git administration.")
     ensure_no_pending_restore(location)
-    actual = Attachment.capture(location, attachment_id=confirmation)
-    if (
-        actual.project_identity == prior.project_identity
-        or actual.project_identity.device != prior.project_identity.device
-        or actual.model_copy(update={"project_identity": prior.project_identity}) != prior
-    ):
-        raise InstallationError("Cannot prove replacement of this project prefix. Preserve both histories.")
+    if missing:
+        # Only the leaf may have disappeared. Verify its original parent and
+        # all administration before deriving the original locator from the prefix.
+        if (
+            location.project != prior.project.parent
+            or location.worktree != prior.worktree
+            or location.common_dir != prior.common_dir
+            or PhysicalIdentity.observe(location.project) != prior.parent_identity
+            or prior.parent_identity.device != prior.project_identity.device
+            or PhysicalIdentity.observe(location.worktree) != prior.worktree_identity
+            or PhysicalIdentity.observe(location.common_dir) != prior.common_identity
+            or PhysicalIdentity.observe(location.git_dir) != prior.git_identity
+            or prior.project != prior.worktree / prior.prefix
+        ):
+            raise InstallationError("Cannot verify the original project parent and Git administration.")
+        location = replace(location, project=prior.project, git_prefix=prior.prefix)
+    else:
+        actual = Attachment.capture(location, attachment_id=confirmation)
+        if (
+            actual.project_identity == prior.project_identity
+            or actual.project_identity.device != prior.project_identity.device
+            or actual.model_copy(update={"project_identity": prior.project_identity}) != prior
+        ):
+            raise InstallationError("Cannot prove replacement of this project prefix. Preserve both histories.")
     locator = read_locator(location)
     if not (claimed and locator is None) and (
         locator != item.workspace_id or PhysicalIdentity.observe(location.locator) != item.record.locator_identity
@@ -203,7 +221,7 @@ def _retire_prefix(owner: Maintenance, attempt: Attempt, *, first: bool) -> None
         owner.update(active_attachment=None, predecessor_ids=(*item.record.predecessor_ids, identifier))
 
 
-def _store_check(core: VcsCore) -> None:
+def check_restore_history(core: VcsCore) -> None:
     if core._selected_workspace_tree() is None:
         raise InstallationError("Restore requires intact selected workspace history. Inspect the original adoption.")
     if core.list_workspace_authority_pending() or core.list_authority_settlement_pending():
@@ -391,8 +409,26 @@ def _retirement_proof(core: VcsCore, attempt: Attempt) -> tuple[str, dict[str, s
     destination = attempt.destination
     store = core.store
     run = read_materialization_run(store.repo_path)
-    if attempt.render_granted:
-        if not attempt.reserved or exists(destination) or exists(attempt.staging) or run is None:
+    if attempt.reserved or attempt.render_granted:
+        if (
+            not attempt.reserved
+            or attempt.directory is None
+            or attempt.marker is None
+            or attempt.admin is None
+            or attempt.administration is None
+            or run is None
+        ):
+            raise InstallationError("Incomplete reservation evidence. Preserve the original restore.")
+        if not attempt.render_granted and (
+            run.phase != MaterializationRunPhase.INPUTS_PROTECTED
+            or run.completed_unit_ids
+            or attempt.locator is not None
+        ):
+            raise InstallationError("Inconsistent evidence before the render grant. Preserve the original restore.")
+    # A verified move can be lost before rendering. A move without a
+    # durable acknowledgement cannot prove that the destination was ours.
+    if attempt.render_granted or (attempt.reserved and not exists(attempt.staging)):
+        if exists(destination) or exists(attempt.staging):
             raise InstallationError("Cannot prove loss of the reserved destination. Resume this exact restore.")
         _prepare(core, attempt, verify_only=True)
         reason = "lost"
@@ -448,7 +484,7 @@ def inspect_restore(item: ResolvedInstallation) -> dict[str, object]:
         core = detached_core(item.workspace_id, substrates=[])
         core.begin_inspection()
         try:
-            _store_check(core)
+            check_restore_history(core)
             facts["eligible_reason"] = _retirement_proof(core, pending)[0]
         finally:
             core.end_control()
@@ -585,7 +621,7 @@ def restore_installation(
         core = detached_core(workspace_id, substrates=[])
         core.begin_inspection()
         try:
-            _store_check(core)
+            check_restore_history(core)
             if pending is None:
                 prior = item.record.active_attachment
                 if (

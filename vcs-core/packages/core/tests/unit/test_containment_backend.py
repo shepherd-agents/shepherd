@@ -246,6 +246,31 @@ if sys.argv[3] == "True":
 
 
 @_macos
+def test_preinit_guard_probes_existing_temporary_canary(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from vcs_core.runtime_api import native_jail_available
+
+    user = tmp_path / "user"
+    user.mkdir()
+    monkeypatch.setenv("HOME", str(user))
+    monkeypatch.delenv("VCS_CORE_HOME", raising=False)
+    observed = []
+    prove = SeatbeltContainmentBackend._prove_read_denial
+
+    def observe(self, profile, working_root, target):
+        assert target.is_file()
+        assert target.is_relative_to(working_root)
+        assert not (user / ".vcs-core").exists()
+        observed.append(target)
+        prove(self, profile, working_root, target)
+
+    monkeypatch.setattr(SeatbeltContainmentBackend, "_prove_read_denial", observe)
+    assert native_jail_available(verify_read_guard=True)
+    assert len(observed) == 1
+    assert not observed[0].exists()
+    assert not (user / ".vcs-core").exists()
+
+
+@_macos
 def test_preflight_must_observe_eperm_and_preserve_absent_home(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     from vcs_core.runtime_api import native_jail_available
 

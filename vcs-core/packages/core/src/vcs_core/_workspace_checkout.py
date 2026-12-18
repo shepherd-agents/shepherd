@@ -21,8 +21,10 @@ from vcs_core._substrate_tree_read import read_substrate_workspace_file
 from vcs_core.git_store import read_effect_json
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from vcs_core._vcscore_seal import ValidatedRetainedWorkspace
-    from vcs_core._workspace_snapshot import SelectedWorkspaceTree
+    from vcs_core._world_types import WorldCommit
     from vcs_core.store import Store
 
 
@@ -116,16 +118,17 @@ def checkout_transition(
     return {"checkout": requirement.to_json()}
 
 
-def pending_checkout(selected: SelectedWorkspaceTree, completed: object) -> dict[str, object]:
+def pending_checkout(
+    current: str | None, completed: object, read_world: Callable[[str], WorldCommit] | None
+) -> dict[str, object]:
     """Walk only input worlds, excluding sibling, discarded and archived candidates."""
-    if selected.read_world is None:
+    if read_world is None:
         raise InvalidRepositoryStateError("Missing selected workspace history.")
     pending: dict[str, object] = {}
-    current: str | None = selected.world_oid
     while current != completed:
         if current is None:
             raise InvalidRepositoryStateError("Workspace checkpoint is outside selected history.")
-        world = selected.read_world(current)
+        world = read_world(current)
         if "checkout" in world.transition:
             requirement = CheckoutRequirement.parse(world.transition["checkout"])
             pending.setdefault(requirement.path, requirement.to_json())

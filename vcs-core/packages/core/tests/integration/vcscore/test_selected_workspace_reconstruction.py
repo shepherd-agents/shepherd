@@ -6,11 +6,12 @@ import json
 import stat
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pygit2
 import pytest
-from vcs_core import Store, VcsCore, build_builtin_substrate_context
+from vcs_core import Store, UnsupportedOverlayEntryError, VcsCore, build_builtin_substrate_context
 from vcs_core.runtime_substrate import TaskTraceSubstrateDriver
 from vcs_core.substrates import FilesystemSubstrate, MarkerSubstrate
 from vcs_core.testing import SUBSTRATE_REVISION_METADATA_PATH
@@ -38,6 +39,82 @@ def _read_input(mg: VcsCore, name: str) -> dict[str, tuple[bytes, int]]:
         }
     finally:
         mg.discard(reader)
+
+
+@pytest.mark.parametrize("leaf", ["data", "data/item"])
+def test_unrepresentable_child_never_seals_or_merges(tmp_path: Path, leaf: str) -> None:
+    root = tmp_path / "workspace"
+    with _coordinator(root, "copy") as initial:
+        initial.exec("filesystem", "write", scope=initial.ground, path=leaf, content=b"old")
+        initial.push()
+    with _coordinator(root, "copy") as mg:
+        before = mg.world_oid(mg.ground)
+        child = mg.fork(mg.ground, "rejected", hints={"isolated": True})
+        layer = mg.overlay_mount_path_for_scope(child)
+        data = layer / "data"
+        # No earlier unrelated effect may sneak into the child before refusal.
+        (layer / "a").write_text("unrelated")
+        (layer / leaf).unlink()
+        if leaf == "data":
+            data.mkdir()
+            (data / "item").write_text("new")
+        else:
+            data.rmdir()
+            data.write_text("new")
+        child_before = mg.store.resolve_to_commit(child.ref).id
+        with pytest.raises(UnsupportedOverlayEntryError, match="replacement at 'data'"):
+            mg.seal(child)
+        with pytest.raises(UnsupportedOverlayEntryError, match="replacement at 'data'"):
+            mg.merge(child, mg.ground)
+        assert mg.store.resolve_to_commit(child.ref).id == child_before
+        assert mg.world_oid(mg.ground) == before
+        assert not mg.list_retained_outputs(parent=mg.ground)
+        assert mg.discard(child) == child.name
+        assert not layer.exists()
+        assert not mg.store.ref_exists(child.ref)
+        assert mg.store.scope_registry_entry(child.name, status="discarded") is not None
+        assert not mg.recovery_inventory().items
+        assert mg.world_oid(mg.ground) == before
+    assert (root / leaf).read_bytes() == b"old"
+    assert not (root / "a").exists()
+    with _coordinator(root, "copy") as reopened:
+        successor = reopened.fork(reopened.ground, "successor", hints={"isolated": True})
+        (reopened.overlay_mount_path_for_scope(successor) / leaf).write_bytes(b"ordinary")
+        assert reopened.seal(successor).handoff.changed_paths == (leaf,)
+        reopened.select_retained_output(successor.name, parent=reopened.ground)
+        reopened.push()
+        assert (root / leaf).read_bytes() == b"ordinary"
+        assert reopened.plan_push().physical_writes == 0
+
+
+def test_discard_refuses_a_different_child_until_original_evidence_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "workspace"
+    with _coordinator(root, "copy") as initial:
+        initial.exec("filesystem", "write", scope=initial.ground, path="data", content=b"old")
+        initial.push()
+    with _coordinator(root, "copy") as mg:
+        child = mg.fork(mg.ground, "rejected", hints={"isolated": True})
+        layer = mg.overlay_mount_path_for_scope(child)
+        data = layer / "data"
+        data.unlink()
+        data.mkdir()
+        (data / "item").write_text("replacement")
+        registry = mg.store.require_scope_registry_projection()
+        different = replace(registry.entries_by_ref[child.ref], instance_id="different")
+        stale = replace(registry, entries_by_ref={child.ref: different})
+        with monkeypatch.context() as patch:
+            patch.setattr(mg.store, "require_scope_registry_projection", lambda: stale)
+            with pytest.raises(UnsupportedOverlayEntryError, match="file-to-directory"):
+                mg.discard(child)
+            assert mg.store.ref_exists(child.ref)
+            assert (data / "item").read_text() == "replacement"
+        assert mg.recover_lifecycle() == child.name
+        assert mg.recover_lifecycle() is None
+        assert not mg.store.ref_exists(child.ref)
+        assert not layer.exists()
+        assert (root / "data").read_bytes() == b"old"
 
 
 def _select_workspace(root: Path, backend: str) -> tuple[str, str]:

@@ -233,8 +233,8 @@ def recover_materialization(path: str, mode: str) -> None:
         "recover-materialization",
         guidance="Run recovery from the active session, or stop the session before using direct CLI recovery.",
     )
+    from vcs_core._app import configured_core
     from vcs_core._errors import InvalidRepositoryStateError
-    from vcs_core.vcscore import VcsCore
 
     try:
         from vcs_core._materialization_run import read_materialization_run
@@ -248,7 +248,7 @@ def recover_materialization(path: str, mode: str) -> None:
         ):
             mg = file_control_core(os.path.abspath(path))
         else:
-            mg = VcsCore.from_config(os.path.abspath(path))
+            mg = configured_core(os.path.abspath(path))
         report = mg.recover_materialization(mode=mode)
     except (InvalidRepositoryStateError, ValueError, OSError, RuntimeError) as exc:
         raise click.ClickException(str(exc)) from exc

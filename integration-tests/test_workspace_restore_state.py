@@ -257,6 +257,7 @@ owner, field = {
     "intent": (protocol, "_prepare"),
     "staged": (protocol, "rename_exclusive"),
     "moved": (protocol, "rename_exclusive"),
+    "reserved": (protocol, "_publish"),
     "files": (protocol, "render_restore"),
     "checkpoint": (Store, "_advance_materialized_to"),
     "locator": (protocol, "publish_locator"),
@@ -354,6 +355,8 @@ class PendingRestore:
                 assert run is not None
                 assert run.run_id == attempt
         receipt = self.restore(*args)
+        assert "preserved history and project files" in receipt["preserved"]
+        assert f"shepherd workspace restore {self.identifier} NEW_DIRECTORY" in receipt["next"]
         assert receipt["reason"] == reason
         assert receipt["attempt_id"] == attempt
         assert receipt["workspace_id"] == self.identifier
@@ -416,14 +419,14 @@ class PendingRestore:
 
 
 def test_pending_origins_survive_competing_retirement_retries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Retire at three physical boundaries. Retry A during B and C and after later publication."""
+    """Retire at four physical boundaries. Retry A during B and C and after later publication."""
     fixture = PendingRestore(tmp_path, monkeypatch)
-    for point in ("checkpoint", "files", "locator"):
+    for point in ("reserved", "checkpoint", "files", "locator"):
         dest = tmp_path / point
         baseline = fixture.cursor()
         attempt = fixture.restore(dest, stop=point)["attempt_id"]
         current = fixture.cursor()
-        if point == "files":
+        if point in {"reserved", "files"}:
             assert current == baseline
         else:
             assert current[0] != baseline[0]

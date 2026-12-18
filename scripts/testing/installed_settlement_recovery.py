@@ -21,7 +21,7 @@ from unittest.mock import patch
 
 import pygit2
 import vcs_core
-from shepherd_dialect.workspace_control import WorkspaceControlError
+from shepherd_dialect.workspace_control import RunStartError, WorkspaceControlError
 from vcs_core import _retained_output_selection as selection
 from vcs_core.cli import main as vcs_cli
 from vcs_core.runtime_api import repository_path
@@ -46,7 +46,18 @@ from shepherd import GitRepo
 
 def write(repo: GitRepo, step: str) -> None:
     folder = Path("src/data")
-    if step == "prepare":
+    seed = folder / "keep.txt"
+    if step == "file-to-directory":
+        seed.unlink()
+        seed.mkdir()
+        (seed / "item").write_text("new")
+    elif step == "directory-to-file":
+        seed.unlink()
+        folder.rmdir()
+        folder.write_text("new")
+    elif step == "replace":
+        seed.write_text("keep")
+    elif step == "prepare":
         for name in ("A", "B", "C"):
             (folder / (name + ".txt")).write_text(name)
     elif step == "continue":
@@ -136,6 +147,51 @@ def _cli(*args: str, refused: bool = False) -> str:
 
 def _files() -> dict[str, tuple[bytes, int, int]]:
     return {p.name: (p.read_bytes(), p.stat().st_ino, p.stat().st_mtime_ns) for p in FOLDER.iterdir()}
+
+
+def _replacements(backend: str | None) -> None:
+    """Refuse type replacements at seal and admit a subsequent ordinary edit."""
+    original = _files()
+    for kind, path in (("file-to-directory", FOLDER / "keep.txt"), ("directory-to-file", FOLDER)):
+        with _opened(backend) as ws:
+            basis = ws.git_repo()
+            before = set(ws.mg.store.scope_registry_entries())
+            try:
+                ws.run("writer", repo=basis, step=kind, placement="jail")
+            except RunStartError as error:
+                cause = error.__cause__
+            else:
+                raise AssertionError(f"Admitted {kind} replacement")
+            assert isinstance(cause, vcs_core.UnsupportedOverlayEntryError)
+            assert cause.kind == kind
+            assert cause.path == str(path)
+            record = ws.runs.show("@latest")
+            assert record is not None
+            assert record.status == "failed"
+            assert record.error == {"type": "UnsupportedOverlayEntryError", "message": str(cause)}
+            assert not record.outputs
+            assert record.terminalization.world_disposition == "discarded"
+            (child,) = set(ws.mg.store.scope_registry_entries()) - before
+            assert child.status == "discarded"
+            assert not ws.mg.store.ref_exists(child.ref)
+            assert not ws.mg.recovery_inventory().items
+            assert ws.git_repo().basis.head == basis.basis.head
+            print(json.dumps({"replacement": kind, "run": record.run_ref, "disposition": child.status}))
+        assert _files() == original
+        assert str(cause) in _cli("shepherd", "run", "show", record.run_ref)
+        machine = json.loads(_cli("shepherd", "run", "show", record.run_ref, "--json"))
+        assert machine["error"] == record.error
+        assert not machine["outputs"]
+    with _opened(backend) as ws:
+        replacement = ws.run("writer", repo=ws.git_repo(), step="replace", placement="jail")
+        assert replacement.record.enforcement == "jail"
+        assert replacement.changed_paths == ("src/data/keep.txt",)
+        replacement.select()
+    assert _files() == original
+    assert "Physical writes: 1" in _cli("vcs-core", "push")
+    assert (FOLDER / "keep.txt").read_text() == "keep"
+    assert "Physical writes: 0" in _cli("vcs-core", "push")
+    print(json.dumps({"replacement": "regular", "run": replacement.run_ref, "disposition": "selected"}))
 
 
 def _selection(run: str, mode: str, before: str, backend: str | None) -> str:
@@ -377,11 +433,13 @@ def main() -> None:
         (project / FOLDER).mkdir(parents=True)
         os.chdir(project)
         try:
-            (FOLDER / "keep.txt").write_text("keep")
+            (FOLDER / "keep.txt").write_text("seed")
             _cli("shepherd", "init", *(["--backend", args.backend] if args.backend else []))
             with _opened(args.backend) as ws:
                 print(json.dumps({"carrier": type(ws.mg._filesystem_overlay_substrate()._backend).__name__}))
                 ws.tasks.register_source(task_id="writer", module="write_test", source_text=TASK, entrypoint="write")
+            _replacements(args.backend)
+            with _opened(args.backend) as ws:
                 run = ws.run("writer", repo=ws.git_repo(), step="prepare", placement="jail")
                 assert run.record.enforcement == "jail"
                 assert run.changed_paths == ("src/data/A.txt", "src/data/B.txt", "src/data/C.txt")

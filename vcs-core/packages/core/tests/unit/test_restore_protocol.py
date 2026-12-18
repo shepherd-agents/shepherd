@@ -42,6 +42,7 @@ key, dest, name = sys.argv[1:]
 obj, field = {
     "intent": (protocol, "_stage"),
     "move": (protocol, "rename_exclusive"),
+    "reserved": (protocol, "_publish"),
     "grant": (protocol, "render_restore"),
     "files": (protocol, "complete_workspace"),
     "checkpoint": (Store, "_advance_materialized_to"),
@@ -60,7 +61,7 @@ protocol.restore_installation(key,Path(dest),retire_attempt=None,validate=lambda
     return attempt
 
 
-@pytest.mark.parametrize("at", ["intent", "move", "grant", "checkpoint", "locator", "cleanup"])
+@pytest.mark.parametrize("at", ["intent", "move", "reserved", "grant", "checkpoint", "locator", "cleanup"])
 def test_resume_exact_attempt_after_exit(tmp_path: Path, at: str) -> None:
     key = _new(tmp_path)
     dest = tmp_path / "after"
@@ -106,7 +107,7 @@ def test_unused_retirement_does_not_touch_destination(
     assert _retire(key, attempt) == receipt
 
 
-@pytest.mark.parametrize("at", ["grant", "checkpoint", "locator"])
+@pytest.mark.parametrize("at", ["reserved", "grant", "checkpoint", "locator"])
 def test_lost_reservation_retirement_and_later_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, at: str) -> None:
     key = _new(tmp_path)
     dest = tmp_path / "after"
@@ -115,6 +116,11 @@ def test_lost_reservation_retirement_and_later_slot(tmp_path: Path, monkeypatch:
         _retire(key, attempt)
     parked = tmp_path / "parked"
     dest.rename(parked)
+    assert workspace_info(key)["restore"]["eligible_reason"] == "lost"
+    dest.mkdir()
+    with pytest.raises(RuntimeError):
+        _retire(key, attempt)
+    dest.rmdir()
 
     def fail_finish(*args: object) -> None:
         raise InterruptedError
@@ -136,6 +142,23 @@ def test_lost_reservation_retirement_and_later_slot(tmp_path: Path, monkeypatch:
     assert _resume(key, next_dest)["attempt_id"] == successor
     assert _retire(key, attempt) == receipt
     assert (next_dest / "note").read_bytes() == b"saved\r\n"
+
+
+@pytest.mark.parametrize("at", ["reserved", "grant"])
+def test_returned_staging_depends_on_render_grant(tmp_path: Path, at: str) -> None:
+    key = _new(tmp_path)
+    dest = tmp_path / "after"
+    attempt = _stop(key, dest, at)
+    staging = tmp_path / (".vcs-core-restore-" + attempt)
+    dest.rename(staging)
+    if at == "reserved":
+        assert _retire(key, attempt)["reason"] == "unused"
+        assert not staging.exists()
+    else:
+        with pytest.raises(RuntimeError):
+            _retire(key, attempt)
+        staging.rename(dest)
+        assert _resume(key, dest)["disposition"] == "published"
 
 
 def test_lost_move_reply_and_returned_staging(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

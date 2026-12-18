@@ -67,15 +67,30 @@ def doctor_claude(json_output: bool, backend: WorkspaceBackendOption, probe: boo
 
 def _run_doctor(*, mode: DoctorMode, json_output: bool, backend: WorkspaceBackendOption, probe: bool = False) -> None:
     checks = _core_checks(backend=backend)
+    initialized = any(check["name"] == "vcscore" and check["ok"] for check in checks)
     if mode == "claude":
         checks.extend(_claude_checks(probe=probe))
     else:
+        if sys.platform == "darwin" and not initialized:
+            from shepherd_dialect import native_jail_available
+
+            # Verify the Seatbelt read guard before setup without provisioning
+            # storage or making a native jail a portable workflow requirement.
+            verified = native_jail_available()
+            checks.append(
+                _check(
+                    "private-storage-read-guard",
+                    verified,
+                    "Seatbelt denied private storage reads" if verified else "could not verify Seatbelt read denial",
+                    required=False,
+                )
+            )
         checks.append(_check("claude", None, "run shepherd doctor claude", required=False))
     if mode == "python":
         from shepherd_dialect.workspace_control.runtime_readiness import prepared_runtime_checks
 
         checks.extend(_check(item.name, item.ok, item.detail) for item in prepared_runtime_checks())
-        if any(check["name"] == "vcscore" and check["ok"] for check in checks):
+        if initialized:
             checks.append(_workspace_image_check(Path.cwd()))
     else:
         checks.append(_check("prepared-python", None, "run shepherd doctor python", required=False))

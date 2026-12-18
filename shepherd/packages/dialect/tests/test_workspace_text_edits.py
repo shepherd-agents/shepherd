@@ -98,6 +98,41 @@ def test_invalid_files_refuse_before_registration(tmp_path: Path) -> None:
         assert not ws.runs.list()
 
 
+@pytest.mark.parametrize(("saved", "drift"), [(0o600, 0o644), (0o644, 0o600)])
+@pytest.mark.parametrize("origin", ["adopted", "creation"])
+def test_capture_cannot_change_saved_permissions(tmp_path: Path, saved: int, drift: int, origin: str) -> None:
+    note = tmp_path / "note"
+    if origin == "adopted":
+        note.write_bytes(b"same")
+        note.chmod(saved)
+    _init(tmp_path)
+    if origin == "creation":
+        note.write_bytes(b"same")
+        note.chmod(saved)
+        with sp.open(tmp_path, backend="copy") as ws:
+            ws.edit("note", sp.FROM_CHECKOUT).select()
+    note.chmod(drift)
+    for contents in (b"same", b"edited"):
+        note.write_bytes(contents)
+        with sp.open(tmp_path, backend="copy") as ws:
+            before = ws.mg.world_oid()
+            runs = ws.runs.list()
+            with pytest.raises(ValueError, match=f"note.*{drift:04o}.*{saved:04o}"):
+                ws.edit("note", sp.FROM_CHECKOUT)
+            assert note.read_bytes() == contents
+            assert note.stat().st_mode & 0o777 == drift
+            assert ws.mg.world_oid() == before
+            assert ws.runs.list() == runs
+    note.write_bytes(b"same")
+    note.chmod(saved)
+    with sp.open(tmp_path, backend="copy") as ws:
+        run = ws.edit("note", sp.FROM_CHECKOUT)
+        assert run.changed_paths == ()
+        run.select()
+        ws.mg.push()
+        assert note.stat().st_mode & 0o777 == saved
+
+
 def test_local_edit_keeps_disjoint_selection_and_detects_drift(tmp_path: Path) -> None:
     _init(tmp_path)
     with sp.open(tmp_path, backend="copy") as ws:

@@ -226,9 +226,13 @@ Retiring an unused or lost **restore attempt** cannot redirect an ordinary push.
 The restored selection has a fresh Git repository, empty index and no commits.
 Git may hide restored files matching ignore rules. Check `git status --ignored`
 and review which files to stage. Restore cannot recover uncaptured local edits,
-old Git history or a removed installation. If a branch switch replaced the
-project directory, preserve that directory and inspect the old workspace by ID.
-Use a fresh destination once detachment is verified. Reopen there and compare
+old Git history or a removed installation.
+
+If a branch switch removed or replaced just the project subdirectory, preserve
+any new contents and inspect the old workspace by ID. Only after verifying
+the loss inside the original Git worktree, confirm the exact attachment with
+`shepherd workspace restore WORKSPACE_ID NEW_DIRECTORY --retire-attachment ATTACHMENT_ID`.
+Use a fresh destination. Reopen there and compare
 `ws.ref.id` before using a saved run ID. A new workspace at the old path has
 its own history. `shepherd workspace delete WORKSPACE_ID` requests confirmation
 before permanently disposing of the saved workspace.
@@ -346,8 +350,12 @@ For Python tasks you can give each repository its own grant.
 
 Assign disjoint roots to named bindings and inspect each change with
 `run.changeset(name="backend")`. The supervisor settles the entire proposal once.
-A jailed run enforces writable roots through Seatbelt or Landlock. Advisory execution
-does not enforce them at the OS boundary. Declare local tasks directly and use only trusted code.
+A jailed run enforces writable roots through Seatbelt or Landlock. On macOS,
+Seatbelt also denies the worker read access to the private history under
+`VCS_CORE_HOME`. On Linux, the Landlock policy limits writes. A worker can
+still read files accessible to your user account, including local history.
+Advisory execution gives no OS enforcement. Declare local tasks directly
+and use only trusted code.
 Loading task classes from source text is disabled for local calls, provider responses and cache
 restoration. Producer attribution
 and linked workspace execution are unsupported in this release.

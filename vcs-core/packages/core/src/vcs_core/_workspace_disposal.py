@@ -29,7 +29,7 @@ from vcs_core._posix_primitives import (
     sync_directory,
 )
 from vcs_core._snapshot_cache import require_idle_renders
-from vcs_core._workspace_assessment import association_state, exists, require_idle
+from vcs_core._workspace_assessment import association_state, exists, history_heads, require_idle
 from vcs_core._workspace_association import (
     InstallationError,
     PhysicalIdentity,
@@ -38,7 +38,6 @@ from vcs_core._workspace_association import (
     release_locator,
 )
 from vcs_core._workspace_materialization import read_checkpoint
-from vcs_core._world_storage_installation import default_world_storage_exists, open_existing_default_world_storage
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -80,30 +79,9 @@ def _pending(item: ResolvedInstallation) -> _Disposal:
     return pending
 
 
-def _refs(repo: pygit2.Repository) -> dict[str, str]:
-    result: dict[str, str] = {}
-    for name in repo.references:
-        if name.startswith("refs/vcscore/readers/"):
-            raise InstallationError("Close retained readers before deleting a workspace.")
-        value = repo.references[name].resolve().target
-        if not isinstance(value, pygit2.Oid) or not repo.odb.exists(value):
-            raise InstallationError(f"Cannot verify workspace history at {name!r}.")
-        result[name] = str(value)
-    return result
-
-
 def _history(item: ResolvedInstallation, dialect: object) -> str:
-    """Cover unselected runs, retention, tasks, registration and both completion cursors."""
-    repo = pygit2.Repository(str(item.store_path))
-    checkpoint = read_checkpoint(repo)[0]
-    heads = {"coordination": _refs(repo)}
-    if default_world_storage_exists(item.store_path):
-        worlds = open_existing_default_world_storage(item.store_path)
-        heads["world"] = _refs(worlds.world_store.repo)
-        for identifier, store in worlds.stores.items():
-            heads[identifier] = _refs(store.repo)
-    elif item.record.adoption:
-        raise InstallationError("Missing selected world history, preserve the workspace.")
+    heads = history_heads(item, disposal=True)
+    checkpoint = read_checkpoint(pygit2.Repository(str(item.store_path)))[0]
     # The dialect validates its cited traces using its pinned SQLite reader.
     # Never open SQLite files independently while another handle owns a lock.
     return _digest([heads, checkpoint, dialect])

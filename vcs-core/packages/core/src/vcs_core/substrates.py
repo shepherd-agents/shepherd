@@ -887,6 +887,21 @@ class FilesystemSubstrate:
             return []
 
         changes = self._backend.diff_layer(scope.name)
+        if changes:
+            import pygit2
+
+            from vcs_core._pygit2_helpers import require_tree
+            from vcs_core.git_store import validate_file_transitions
+
+            # Per-effect recording cannot recover a partially applied type
+            # change. Validate the entire diff against each tree it will use.
+            store = self._pipeline.store
+            scalar = store._get_workspace_tree_oid(scope.ref)
+            tree = require_tree(store._repo, scalar, context="overlay input") if scalar else None
+            validate_file_transitions(tree, changes)
+            if selected is not None and selected.tree_oid != str(scalar):
+                tree = require_tree(selected.repo, pygit2.Oid(hex=selected.tree_oid), context="selected overlay input")
+                validate_file_transitions(tree, changes)
         fallback_metadata = self._capture_reconcile_fallback_metadata_by_path(scope)
         effects: list[EffectRecord] = []
         for path, content, mode in changes:

@@ -43,6 +43,7 @@ from vcs_core._errors import (
     InvalidRepositoryStateError,
     ScopeAdmissionError,
     StaleScopeError,
+    UnsupportedOverlayEntryError,
 )
 from vcs_core._fork_hints import ForkHints
 from vcs_core._identity import read_ground_world_id
@@ -840,7 +841,33 @@ def _snapshot_discard_effects_locked(owner: VcsCore, scope: ScopeInfo, parent: S
         substrate_name = _lifecycle_substrate_name(substrate)
         if owner._lifecycle_run is not None and substrate_name in owner._lifecycle_run.prepared_substrates:
             continue
-        effects = tuple(cast("ContainmentSubstrate", substrate).prepare_merge(scope, parent))
+        try:
+            effects = tuple(cast("ContainmentSubstrate", substrate).prepare_merge(scope, parent))
+        except UnsupportedOverlayEntryError as exc:
+            # A rejected type replacement has no representable snapshot.
+            # Only the owning discard may close that isolated child without
+            # recording a misleading subset of the rejected changes.
+            run = owner._lifecycle_run
+            snapshot = owner._store.require_scope_registry_projection()
+            entry = snapshot.entries_by_ref.get(scope.ref)
+            if (
+                exc.kind not in UnsupportedOverlayEntryError._REPLACEMENTS
+                or not isinstance(substrate, FilesystemSubstrate)
+                or not substrate.has_overlay_layer(scope.name)
+                or run is None
+                or run.operation != "discard"
+                or not run.scope.isolated
+                or run.scope != _scope_state(owner, scope)
+                or run.parent != _scope_state(owner, parent)
+                or run.scope_registry_head_oid != snapshot.head_oid
+                or owner._store.scope_registry_projection_mismatches()
+                or not owner._store.ref_exists(scope.ref)
+                or entry is None
+                or entry.isolation_mode != "isolated"
+                or not _scope_registry_status_converged(entry, scope=scope, parent=parent, status="live")
+            ):
+                raise
+            effects = ()
         already_recorded = max(
             _prepared_effect_count(owner, substrate_name),
             _recover_prepared_effect_count_from_scope_tip(

@@ -61,17 +61,15 @@ def test_public_floor_absence_guards_are_component_checks(monkeypatch: pytest.Mo
     assert not hasattr(GitRepo, "run")
     assert not hasattr(WorkspaceTask, "best_of_n")
     assert not hasattr(WorkspaceTask, "gather")
-    assert not hasattr(WorkspaceRun, "select")
-    assert not hasattr(WorkspaceRun, "release")
-    assert not hasattr(WorkspaceRun, "discard")
-    # 0.3.0: `apply` joined the settlement vocabulary (T1) — the absence guard flips
-    # to a placement assertion: the verb lives on the settlement surfaces
-    # (RunOutput / workspace), never on the value noun or the view (guards adjacent).
-    assert hasattr(RunOutput, "apply")
-    assert not hasattr(Changeset, "apply")
-    assert not hasattr(Changeset, "select")
-    assert not hasattr(Changeset, "release")
-    assert not hasattr(Changeset, "discard")
+    assert callable(ShepherdWorkspace.edit)
+    assert not hasattr(ShepherdWorkspace, "propose")
+    assert not hasattr(ShepherdWorkspace, "propose_local")
+    for decision in ("select", "apply", "release", "discard"):
+        assert callable(getattr(WorkspaceRun, decision))
+        assert callable(getattr(RunOutput, decision))
+        assert callable(getattr(ShepherdWorkspace, decision))
+        assert not hasattr(Changeset, decision)
+        assert not hasattr(GitRepo, decision)
 
     # P-030 v0.2 fence: path-scoped GitRepo grants are not part of the claim. GitRepoPath is not a
     # public facade symbol, and a public May[...] carrying a path-scoped clause is refused at the

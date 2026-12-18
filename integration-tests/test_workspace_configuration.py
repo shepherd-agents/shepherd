@@ -72,6 +72,22 @@ def test_correct_managed_config_after_interruption_and_restore(tmp_path: Path, c
     assert "Physical writes: 0" in _core(restored, "push", "--dry-run")
     # Prove the fixture really prevents execution through current configuration.
     # Unknown top-level TOML tables alone are ignored by the config model.
+    if config != VALID:
+        failed = subprocess.run(
+            [Path(sys.executable).with_name("vcs-core"), "activate"],
+            cwd=restored,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=90,
+        )
+        assert failed.returncode == 1
+        diagnostic = failed.stdout + failed.stderr
+        assert "vcscore.toml" in diagnostic
+        assert "Traceback" not in diagnostic
+        if config == MISSING:
+            assert "absent_test_driver" in diagnostic
+        assert (restored / "vcscore.toml").read_text() == config
     if config == MISSING:
         with pytest.raises(SubstrateResolutionError, match="absent_test_driver"):
             VcsCore.from_config(str(restored))

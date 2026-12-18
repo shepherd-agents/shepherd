@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any, cast
 from vcs_core._command_admission import admit_command_invocation
 from vcs_core._command_contract import CommandContract, CommandContractError, normalize_command_params
 from vcs_core._command_envelope import CommandEnvelopeError, CommandExecutionOptions, validate_command_execution_options
-from vcs_core._errors import InvalidRepositoryStateError
+from vcs_core._errors import InvalidRepositoryStateError, UnsupportedOverlayEntryError
 from vcs_core._execution_capability import (
     ExecutionBoundDriver,
     ExecutionCapability,
@@ -1164,7 +1164,12 @@ def _execute_execution_bound_driver(
                 oids=(),
                 value=AuthorityExecutionOutcome(driver_result=result, authority_result=authority_result),
             )
-        owner.merge(run_scope, scope)
+        try:
+            owner.merge(run_scope, scope)
+        except UnsupportedOverlayEntryError as exc:
+            if exc.kind in UnsupportedOverlayEntryError._REPLACEMENTS and owner._lifecycle_run is None:
+                _discard_execution_run_scope_after_terminalization_failure(owner, run_scope, "merge")
+            raise
     return RecordedCommandOutcome(oids=(), value=result)
 
 

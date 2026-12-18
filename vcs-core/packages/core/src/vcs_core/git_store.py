@@ -37,18 +37,22 @@ import threading
 import time
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import pygit2
 
-from vcs_core._errors import InvalidRepositoryStateError
+from vcs_core._errors import InvalidRepositoryStateError, UnsupportedOverlayEntryError
 from vcs_core._pygit2_helpers import (
     lookup_path,
     require_object,
     require_tree,
+    tree_entry_filemode,
     tree_entry_id,
 )
 from vcs_core.types import FileChange, WorkspaceChange, normalize_git_filemode
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 _logger = logging.getLogger(__name__)
 
@@ -185,6 +189,29 @@ def _unpack_change(change: WorkspaceChange) -> tuple[str, bytes | None, int]:
     return path, content, mode
 
 
+def validate_file_transitions(parent_tree: pygit2.Tree | None, changes: Sequence[WorkspaceChange]) -> None:
+    """Reject type replacements before recording any prefix of a child diff.
+
+    Copy carriers report both sides of a replacement. A native overlay can
+    report only the new side, so also check its ancestors in the input tree.
+    """
+    targets = {change[0]: change[1] is not None for change in changes}
+    for path, present in targets.items():
+        parts = path.split("/")
+        for index in range(1, len(parts)):
+            ancestor = "/".join(parts[:index])
+            if ancestor in targets:
+                kind = "directory-to-file" if targets[ancestor] else "file-to-directory"
+                raise UnsupportedOverlayEntryError(path=ancestor, kind=kind)
+            if parent_tree is not None and tree_entry_filemode(parent_tree, ancestor) not in (
+                None,
+                pygit2.GIT_FILEMODE_TREE,
+            ):
+                raise UnsupportedOverlayEntryError(path=ancestor, kind="file-to-directory")
+        if present and parent_tree is not None and tree_entry_filemode(parent_tree, path) == pygit2.GIT_FILEMODE_TREE:
+            raise UnsupportedOverlayEntryError(path=path, kind="directory-to-file")
+
+
 def build_tree(
     repo: pygit2.Repository,
     parent_tree_oid: pygit2.Oid | None,
@@ -199,6 +226,14 @@ def build_tree(
 
     Complexity: O(changed files), not O(total files).
     """
+    parent_tree = require_tree(repo, parent_tree_oid, context="build_tree parent tree") if parent_tree_oid else None
+    validate_file_transitions(parent_tree, changes)
+    return _write_tree(repo, parent_tree, changes)
+
+
+def _write_tree(
+    repo: pygit2.Repository, parent_tree: pygit2.Tree | None, changes: Sequence[WorkspaceChange]
+) -> pygit2.Oid:
     nested: dict[str, list[WorkspaceChange]] = defaultdict(list)
     flat: list[tuple[str, bytes | None, int]] = []
 
@@ -213,7 +248,6 @@ def build_tree(
         else:
             flat.append((path, content, mode))
 
-    parent_tree = require_tree(repo, parent_tree_oid, context="build_tree parent tree") if parent_tree_oid else None
     tb = repo.TreeBuilder(parent_tree) if parent_tree is not None else repo.TreeBuilder()
 
     for path, content, mode in flat:
@@ -233,7 +267,8 @@ def build_tree(
         existing_oid = None
         if parent_tree:
             existing_oid = tree_entry_id(parent_tree, dirname)
-        sub_tree_oid = build_tree(repo, existing_oid, sub_changes)
+        existing = require_tree(repo, existing_oid, context="build_tree parent tree") if existing_oid else None
+        sub_tree_oid = _write_tree(repo, existing, sub_changes)
         insert_tree_entry(repo, tb, dirname, sub_tree_oid, pygit2.GIT_FILEMODE_TREE)
 
     # Downstream consumers (insert_tree_entry on this OID, create_commit_with_recovery)

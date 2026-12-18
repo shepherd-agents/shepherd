@@ -653,6 +653,12 @@ def _emit_run_show(value: Any) -> None:
     click.echo(f"  enforcement:  {record.get('enforcement')} ({execution.get('enforcement_basis')})")
     click.echo(f"  terminal:     {terminal.get('body_status')} / {terminal.get('world_disposition')}")
     click.echo(f"  publication:  {terminal.get('output_publication_status')}")
+    # Keep the recorded path and remedy visible without dumping arbitrary task errors.
+    error = record.get("error")
+    if isinstance(error, dict) and error.get("type") == "UnsupportedOverlayEntryError":
+        message = error.get("message")
+        if isinstance(message, str) and message.startswith("Unsupported "):
+            click.echo(f"  filesystem refusal: {message}")
     if outputs:
         click.echo("  outputs:")
         for name, output in outputs.items():

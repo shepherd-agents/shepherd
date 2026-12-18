@@ -368,7 +368,10 @@ def _planned_modes(
             if mode is None:
                 raise InvalidRepositoryStateError(f"Adoption source missing file {path!r}.")
         elif path in captures:
-            mode = CheckoutRequirement.parse(captures[path]).permissions
+            captured = CheckoutRequirement.parse(captures[path]).permissions
+            if mode is not None and mode != captured:
+                raise InvalidRepositoryStateError(f"Local capture would change saved permissions at {path!r}.")
+            mode = captured
         if mode is None:
             if mask is None:
                 mask = physical.creation_mask()
@@ -426,7 +429,9 @@ def plan_workspace_input(
     previous = _mapping(baseline["identity"])
     if any(previous[key] != identity[key] for key in ("binding", "resource_id")):
         raise InvalidRepositoryStateError("Selected workspace resource differs from its completed physical baseline.")
-    if selected is not None and (pending := pending_checkout(selected, previous.get("world_oid"))):
+    if selected is not None and (
+        pending := pending_checkout(selected.world_oid, previous.get("world_oid"), selected.read_world)
+    ):
         identity["checkout"] = pending
     original_attachment = getattr(store, "_attachment_id", None)
     identity["attachment_id"] = restore_attachment_id or original_attachment

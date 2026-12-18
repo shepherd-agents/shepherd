@@ -1536,7 +1536,7 @@ def test_sqlite_verify_recovery_fails_closed_on_divergence(workspace: Path, monk
 
 @pytest.mark.parametrize("markers", [0, 503])
 def test_detached_restore_cannot_skip_non_file_obligation(workspace: Path, markers: int) -> None:
-    from vcs_core.runtime_api import initialize_project, restore_installation
+    from vcs_core.runtime_api import initialize_project, restore_installation, workspace_info
 
     project = workspace / "git"
     project.mkdir()
@@ -1558,6 +1558,10 @@ def test_detached_restore_cannot_skip_non_file_obligation(workspace: Path, marke
     shutil.rmtree(project)
     target = workspace / "restore"
     before = (setup.repository.parent / "installation.json").read_bytes()
+    report = workspace_info(setup.workspace_id)
+    assert report["state"] == "detached"
+    assert report["unpushed_files"] == []
+    assert "file-only" in str(report["restore_blocker"])
     with pytest.raises(RuntimeError, match=r"non-file|file-only"):
         restore_installation(setup.workspace_id, target, retire_attempt=None, validate=lambda _: None)
     assert (setup.repository.parent / "installation.json").read_bytes() == before

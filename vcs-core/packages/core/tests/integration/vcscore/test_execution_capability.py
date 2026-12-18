@@ -26,7 +26,7 @@ from typing import Any, Literal
 
 import pytest
 import vcs_core._vcscore_lifecycle as lifecycle
-from vcs_core import InvalidRepositoryStateError
+from vcs_core import InvalidRepositoryStateError, UnsupportedOverlayEntryError
 from vcs_core._command_admission import CommandAdmissionError
 from vcs_core._execution_capability import (
     ExecutionAuthorityRequired,
@@ -265,6 +265,9 @@ class _RunDriver(BaseSubstrateDriver):
             self.backend.write_file(execution.identity.scope_name, "run-artifact.txt", b"from the body\n")
         if behavior == "write-then-fail":
             raise RuntimeError("body failed after a write")
+        if behavior == "replace-directory":
+            assert self.backend is not None
+            self.backend.write_file(execution.identity.scope_name, "data", b"replacement")
         return _result(context, request, reached="prepare_bound")
 
     def validate_command_invocation(
@@ -434,6 +437,19 @@ def test_reversible_run_forks_isolated_and_merges_on_success(
     # implicit (the carrier's merge diff IS the capture), nothing left live.
     assert (call["scope_name"], "ground") in backend.committed
     assert call["scope_name"] not in mg._scope_parents
+
+
+def test_implicit_child_rejected_before_merge_is_discarded(env: tuple[VcsCore, _RunDriver, MockOverlayBackend]) -> None:
+    mg, driver, backend = env
+    mg.exec("filesystem", "write", scope=mg.ground, path="data/item", content=b"old")
+    original = mg.world_oid(mg.ground)
+    with pytest.raises(UnsupportedOverlayEntryError, match="directory-to-file"):
+        mg.execute_recorded("runprobe", "run", scope=mg.ground, behavior="replace-directory")
+    (call,) = driver.seen
+    assert backend.discarded == [call["scope_name"]]
+    assert not backend.committed
+    assert mg.world_oid(mg.ground) == original
+    assert not mg.recovery_inventory().items
 
 
 def test_plain_activity_cannot_supply_seal_ownership(env: tuple[VcsCore, _RunDriver, MockOverlayBackend]) -> None:

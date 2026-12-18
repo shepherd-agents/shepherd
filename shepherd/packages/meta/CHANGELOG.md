@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.4.0]
 
+Start with a fresh workspace and keep older stores separately. There is no
+migration from earlier workspace formats. On the same host, you can restore
+a saved selection after losing the checkout if the local history is intact.
+An interrupted checkout update can still require the original directory.
+Keep separate backups of your Git history and any uncaptured edits.
+
 Propose an edit, review it and keep working from the accepted result
 before changing your local files. Two proposals can start from the same
 snapshot. Select one, apply a disjoint edit and read both in a fresh
@@ -60,8 +66,6 @@ in a temporary project.
 - Replacement and recovery preserve modes `0600`, `0644`, `0700` and `0755`.
   Other file modes are unsupported.
 
-- Start with a fresh workspace. Preserve older stores separately. This
-  early alpha provides no migration for previous workspace formats.
 - Registration returns an exact versioned task handle. Repeating an
   identical active definition reuses it. A changed definition requires an
   explicit update against the current version. Producer attribution and

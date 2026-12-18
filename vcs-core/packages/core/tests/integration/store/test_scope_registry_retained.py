@@ -219,6 +219,18 @@ def test_no_untriaged_live_status_comparisons() -> None:
         # _build_scope_index restores only live scopes as runtime handles; retained is
         # surfaced separately via ScopeIndex.retained (see the comment there).
         ("_app.py::_build_scope_index", 'remaining = [entry for entry in snapshot.entries if entry.status == "live"]'),
+        # Before a seal publishes, only the original live scope at the saved
+        # registry head can resume. The retained handoff is checked separately.
+        (
+            "_seal_recovery.py::resolve_seal_handoff",
+            'or (entry.status == "live" and run.scope_registry_head_oid == registry.head_oid)',
+        ),
+        # A runtime-open scope blocks maintenance. Retained outputs remain
+        # recoverable history and are included in the disposal confirmation.
+        (
+            "_workspace_assessment.py::recovery_reasons",
+            'if any(entry.status == "live" for entry in store.require_scope_registry_projection().entries):',
+        ),
         # The JSON parser enumerates every supported registry status literal; this is
         # validation of the wire format, not an active-status policy decision.
         (

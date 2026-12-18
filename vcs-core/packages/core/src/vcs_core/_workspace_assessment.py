@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from vcs_core._host_locks import installation_lock
+import pygit2
+
+from vcs_core._host_locks import WorkspaceBusyError, installation_lock
 from vcs_core._installation import installation_ids, open_installation, verify_attachment
 from vcs_core._lock import _holder_is_gone, _read_lock
 from vcs_core._materialization_run import read_materialization_run
@@ -15,10 +17,11 @@ from vcs_core._workspace_association import (
     discover_workspace,
     read_locator,
 )
+from vcs_core._world_storage_installation import default_world_storage_exists, open_existing_default_world_storage
 from vcs_core.store import Store
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
     from pathlib import Path
 
     from vcs_core._installation import ResolvedInstallation
@@ -50,7 +53,7 @@ def association_state(item: ResolvedInstallation) -> str:
         if not exists(prior.project):
             if prior.project_identity.device != prior.parent_identity.device:
                 return "unknown"
-            if prior.project == prior.worktree and exists(prior.git_dir):
+            if prior.prefix or exists(prior.git_dir):
                 return "unknown"
             return "detached"
         location = discover_workspace(prior.project)
@@ -174,7 +177,35 @@ def _sizes(item: ResolvedInstallation) -> dict[str, int | None]:
     return dict(sizes)
 
 
-def _selection(identifier: str) -> dict[str, object]:
+def _refs(repo: pygit2.Repository, *, disposal: bool) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for name in repo.references:
+        if name.startswith("refs/vcscore/readers/"):
+            if disposal:
+                raise InstallationError("Close retained readers before deleting a workspace.")
+            continue
+        value = repo.references[name].resolve().target
+        if not isinstance(value, pygit2.Oid) or not repo.odb.exists(value):
+            raise InstallationError(f"Cannot verify workspace history at {name!r}.")
+        result[name] = str(value)
+    return result
+
+
+def history_heads(item: ResolvedInstallation, *, disposal: bool = False) -> dict[str, dict[str, str]]:
+    """Cover unselected runs, retention, tasks, registration and both completion cursors."""
+    repo = pygit2.Repository(str(item.store_path))
+    heads = {"coordination": _refs(repo, disposal=disposal)}
+    if default_world_storage_exists(item.store_path):
+        worlds = open_existing_default_world_storage(item.store_path)
+        heads["world"] = _refs(worlds.world_store.repo, disposal=disposal)
+        for identifier, store in worlds.stores.items():
+            heads[identifier] = _refs(store.repo, disposal=disposal)
+    elif item.record.adoption:
+        raise InstallationError("Missing selected world history, preserve the workspace.")
+    return heads
+
+
+def _selection(identifier: str, *, detached: bool) -> dict[str, object]:
     from vcs_core._project_storage import detached_core
     from vcs_core._workspace_materialization import plan_workspace_input
 
@@ -185,16 +216,28 @@ def _selection(identifier: str) -> dict[str, object]:
         if selection is None:
             raise InstallationError("Missing selected history.")
         frozen = plan_workspace_input(core.store, selection)
-        return {
+        result: dict[str, object] = {
             "selected_head": selection.head,
             "selected_tree": selection.tree_oid,
             "unpushed_files": [change.path for change in frozen.changes()],
         }
+        if detached:
+            from vcs_core._effect_coverage import verify_file_coverage
+            from vcs_core._restore_protocol import check_restore_history
+
+            try:
+                check_restore_history(core)
+                verify_file_coverage(frozen, files_only=True)
+            except (RuntimeError, ValueError, KeyError) as exc:
+                result["restore_blocker"] = str(exc)
+        return result
     finally:
         core.end_control()
 
 
-def workspace_info(workspace_id: str) -> dict[str, object]:
+def workspace_info(
+    workspace_id: str, *, history: Callable[[str], dict[str, object]] | None = None
+) -> dict[str, object]:
     """Report what can be verified without claiming an attachment or a session."""
     from vcs_core._workspace_materialization import read_checkpoint
 
@@ -205,8 +248,12 @@ def workspace_info(workspace_id: str) -> dict[str, object]:
         result["store_path"] = str(item.store_path)
         if item.record.setup_phase == "complete" and item.record.pending_disposal is None:
             store = Store.open_existing(str(item.store_path))
+            # New sessions cannot open under the shared installation lock.
+            # An already active owner can publish, so verify its revisions too.
+            active = active_session(item)
+            before = history_heads(item) if active else None
             result.update(
-                active=active_session(item),
+                active=active,
                 recovery=recovery_reasons(item),
                 sizes=_sizes(item),
                 checkpoint=read_checkpoint(store._repo)[0],
@@ -221,11 +268,18 @@ def workspace_info(workspace_id: str) -> dict[str, object]:
                 ]
             if item.record.adoption and not item.record.pending_restore:
                 try:
-                    result.update(_selection(workspace_id))
+                    result.update(_selection(workspace_id, detached=result["state"] == "detached"))
                 except (RuntimeError, OSError, ValueError, KeyError) as exc:
                     result.update(unpushed_files=None, selection_diagnostic=str(exc))
             if item.record.pending_restore:
                 from vcs_core._restore_protocol import inspect_restore
 
                 result["restore"] = inspect_restore(item)
+            if history:
+                try:
+                    result.update(history(workspace_id))
+                except (ValueError, RuntimeError, OSError, KeyError) as exc:
+                    result.update(runs=None, pending_runs=None, diagnostic=str(exc))
+            if active and (not active_session(item) or history_heads(item) != before):
+                raise WorkspaceBusyError("Workspace changed during inspection. Retry workspace info.")
         return result
