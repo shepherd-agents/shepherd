@@ -1336,17 +1336,27 @@ def fix_bug(repo: GitRepo, issue: str) -> None:
 
     # Reopen at the same vcs-core root but with a DIFFERENT, empty trace store: retained custody persists
     # in vcs-core, but the trace descriptor is gone -- the clean "trace lost, custody survived" split.
-    reopened = _make_workspace(root, trace_store_path_override=tmp_path / "empty-trace.sqlite")
+    from shepherd2.trace_store import SQLiteTraceStore
+
+    empty = tmp_path / "empty-trace.sqlite"
+    with SQLiteTraceStore(empty):
+        pass
+    before = (empty.stat().st_mtime_ns, empty.read_bytes())
+    reopened = _make_workspace(root, trace_store_path_override=empty)
     try:
         with pytest.raises(TraceDescriptorNotResolvedError):
             reopened.runs.outputs(run_ref=run_ref)
+        assert (empty.stat().st_mtime_ns, empty.read_bytes()) == before
     finally:
         reopened.close()
 
 
+@pytest.mark.parametrize("existing", [False, True], ids=["missing-store", "empty-store"])
 def test_runs_publish_retained_workspace_output_repairs_missing_trace_descriptor(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing: bool
 ) -> None:
+    from shepherd2.trace_store import SQLiteTraceStore, TraceStoreError
+
     from shepherd_dialect.workspace_control.outputs import TraceDescriptorNotResolvedError
 
     source = _write_task_module(
@@ -1373,16 +1383,29 @@ def fix_bug(repo: GitRepo, issue: str) -> None:
     finally:
         workspace.close()
 
+    if existing:
+        with SQLiteTraceStore(repair_trace_path):
+            pass
+    before = repair_trace_path.read_bytes() if existing else None
     repair_workspace = _make_workspace(root, trace_store_path_override=repair_trace_path)
     try:
-        with pytest.raises(TraceDescriptorNotResolvedError):
-            repair_workspace.runs.outputs(run_ref=run_ref)
+        if existing:
+            with pytest.raises(TraceDescriptorNotResolvedError):
+                repair_workspace.runs.outputs(run_ref=run_ref)
+        else:
+            with pytest.raises(TraceStoreError, match="Cannot open trace database") as missing:
+                repair_workspace.runs.outputs(run_ref=run_ref)
+            assert isinstance(missing.value.__cause__, FileNotFoundError)
+            assert not repair_trace_path.exists()
 
         with pytest.raises(WorkspaceControlError, match="exact run identity"):
             repair_workspace.runs.publish_retained_workspace_output("@latest")
         with pytest.raises(WorkspaceControlError, match="exact run identity"):
             repair_workspace.runs.publish_retained_workspace_output(run_ref[:8])
 
+        assert repair_trace_path.exists() is existing
+        if existing:
+            assert repair_trace_path.read_bytes() == before
         repaired = repair_workspace.runs.publish_retained_workspace_output(RunRef(id=run_ref))
 
         assert repaired.operation_refs.run_finish_revision == original_finish_revision
