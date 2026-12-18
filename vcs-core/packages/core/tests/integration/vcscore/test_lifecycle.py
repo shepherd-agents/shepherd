@@ -752,8 +752,8 @@ def test_activate_rejects_pre_cutover_open_operation_ref(workspace: Path) -> Non
         m2.activate()
 
 
-def test_ground_not_activated() -> None:
-    m = VcsCore("/tmp/nonexistent")
+def test_ground_not_activated(tmp_path: Path) -> None:
+    m = VcsCore(str(tmp_path))
     with pytest.raises(RuntimeError, match="not activated"):
         _ = m.ground
 

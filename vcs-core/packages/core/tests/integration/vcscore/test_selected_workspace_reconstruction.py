@@ -87,8 +87,9 @@ def test_unrepresentable_child_never_seals_or_merges(tmp_path: Path, leaf: str) 
         assert reopened.plan_push().physical_writes == 0
 
 
+@pytest.mark.parametrize("mismatch", ["different-instance", "retained"])
 def test_discard_refuses_a_different_child_until_original_evidence_returns(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mismatch: str
 ) -> None:
     root = tmp_path / "workspace"
     with _coordinator(root, "copy") as initial:
@@ -102,7 +103,12 @@ def test_discard_refuses_a_different_child_until_original_evidence_returns(
         data.mkdir()
         (data / "item").write_text("replacement")
         registry = mg.store.require_scope_registry_projection()
-        different = replace(registry.entries_by_ref[child.ref], instance_id="different")
+        original = registry.entries_by_ref[child.ref]
+        different = (
+            replace(original, instance_id="different")
+            if mismatch == "different-instance"
+            else replace(original, status="retained")
+        )
         stale = replace(registry, entries_by_ref={child.ref: different})
         with monkeypatch.context() as patch:
             patch.setattr(mg.store, "require_scope_registry_projection", lambda: stale)

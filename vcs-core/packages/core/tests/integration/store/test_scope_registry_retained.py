@@ -210,6 +210,13 @@ def test_no_untriaged_live_status_comparisons() -> None:
         # fork/restore write a freshly-created scope as "live" — correct by definition.
         ("_vcscore_lifecycle.py::_publish_scope_registry_fork_locked", 'status="live",'),
         ("_vcscore_lifecycle.py::_publish_scope_registry_status_locked", 'status="live",'),
+        # Rejecting a type replacement can drop the unsupported snapshot only
+        # during discard of the original live isolated child. A retained
+        # sibling still owns its ref and must keep its settlement rights.
+        (
+            "_vcscore_lifecycle.py::_snapshot_discard_effects_locked",
+            'or not _scope_registry_status_converged(entry, scope=scope, parent=parent, status="live")',
+        ),
         # the fork gate is intentionally live-only: a retained sibling must NOT block a
         # new fork (G3 free).
         (

@@ -58,7 +58,7 @@ def _modes(root: Path, paths: set[str]) -> dict[str, int]:
     return {path: stat.S_IMODE((root / path).stat().st_mode) for path in paths}
 
 
-def _signature(*roots: Path, active: Path) -> dict[Path, tuple[int, int | None, int, bytes | None]]:
+def _signature(*roots: Path, active: Path | None = None) -> dict[Path, tuple[int, int | None, int, bytes | None]]:
     result = {}
     for root in roots:
         for path in sorted(root.rglob("*")):
