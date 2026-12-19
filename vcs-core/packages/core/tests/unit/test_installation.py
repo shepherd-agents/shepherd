@@ -387,3 +387,52 @@ class InstallationMachine(RuleBasedStateMachine):
 
 TestInstallation = InstallationMachine.TestCase
 TestInstallation.settings = settings(max_examples=4, stateful_step_count=5, deadline=None)
+
+
+def test_claim_scan_isolates_foreign_schema_and_vanished_neighbors_while_failing_closed_on_corrupt_v1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv(installations.DATA_HOME_ENV, str(home))
+    first = _project(tmp_path / "first")
+    sub = first / "sub"
+    sub.mkdir()
+    done = _finish(first)
+
+    # Inject a future-schema neighbor (e.g. from a later pre-1.0 version).
+    future_id = "ws-" + "f" * 32
+    future_root = home / "workspaces" / future_id
+    future_root.mkdir(mode=0o700)
+    (future_root / "installation.json").write_text(json.dumps({"version": 99, "workspace_id": future_id}) + "\n")
+    (future_root / "installation.json").chmod(0o600)
+
+    # Direct inspection still fails closed on the unsupported schema.
+    with pytest.raises(installations.InstallationError, match=future_id):
+        installations.open_installation(future_id)
+
+    # Unrelated fresh setup and enclosing discovery ignore the unsupported schema neighbor.
+    second = _project(tmp_path / "second")
+    assert installations.resolve_installation(second) is None
+    assert installations.resolve_installation(sub, enclosing=True) == done
+    second_done = _finish(second)
+    assert second_done.workspace_id != done.workspace_id
+
+    # Simulate a peer disposal removing an entry after installation_ids() observed it.
+    vanished_id = "ws-" + "e" * 32
+    real_ids = installations.installation_ids
+    monkeypatch.setattr(installations, "installation_ids", lambda: (*real_ids(), vanished_id))
+    third = _project(tmp_path / "third")
+    assert installations.resolve_installation(third) is None
+    monkeypatch.setattr(installations, "installation_ids", real_ids)
+
+    # A corrupt or missing-JSON v1 record must still fail closed.
+    corrupt_id = "ws-" + "c" * 32
+    corrupt_root = home / "workspaces" / corrupt_id
+    corrupt_root.mkdir(mode=0o700)
+    (corrupt_root / "installation.json").write_text(json.dumps({"version": 1, "workspace_id": corrupt_id}) + "\n")
+    (corrupt_root / "installation.json").chmod(0o600)
+    with pytest.raises(installations.InstallationError, match=corrupt_id):
+        installations.resolve_installation(third)
+    (corrupt_root / "installation.json").unlink()
+    with pytest.raises(installations.InstallationError, match=corrupt_id):
+        installations.resolve_installation(third)

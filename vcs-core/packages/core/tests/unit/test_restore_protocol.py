@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -410,3 +411,30 @@ def test_terminal_evidence_is_exact(tmp_path: Path, damage: str) -> None:
         _retire(key, attempt)
     assert repo[ref.target].data == corrupted
     assert workspace_info(key)["state"] == "detached"
+
+
+def test_fresh_git_allows_portable_core_flags_and_refuses_hooks_or_extra_keys(tmp_path: Path) -> None:
+    root = tmp_path / "fresh"
+    root.mkdir()
+    subprocess.run(
+        ["git", "init", "--quiet", "--template=", "--initial-branch=main"],
+        cwd=root,
+        check=True,
+        env={"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull},
+    )
+    config = root / ".git" / "config"
+    config.write_bytes(
+        b"[core]\n"
+        b"\trepositoryformatversion = 0\n"
+        b"\tfilemode = false\n"
+        b"\tbare = false\n"
+        b"\tlogallrefupdates = true\n"
+        b"\tsymlinks = false\n"
+    )
+    workspace_id = "ws-" + "a" * 32
+    assert protocol.fresh_git(root, workspace_id, staged=True)
+
+    for extra in (b"\tfsmonitor = true\n", b"\texcludesfile = /tmp/x\n", b"[hooks]\n\tpost-checkout = true\n"):
+        config.write_bytes(b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n" + extra)
+        with pytest.raises(RuntimeError, match="Unexpected restore Git configuration"):
+            protocol.fresh_git(root, workspace_id, staged=True)

@@ -52,6 +52,7 @@ def test_preinit_doctor_checks_optional_seatbelt_guard(tmp_path, monkeypatch, ve
     assert result.exit_code == 1  # Setup is still required.
     checks = json.loads(result.output)["checks"]
     assert _find(checks, "vcscore")["ok"] is False
+    assert _find(checks, "vcscore")["detail"] == "run `shepherd init`"
     guard = _find(checks, "private-storage-read-guard")
     assert calls == [True]
     assert guard["ok"] is verified

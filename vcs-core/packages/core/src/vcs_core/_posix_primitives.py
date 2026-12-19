@@ -95,7 +95,8 @@ def directory_info(path: Path, *, private: bool = False) -> os.stat_result:
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
         raise PermissionError(f"expected a directory owned by this user at {path}")
-    if private and stat.S_IMODE(info.st_mode) not in (0o700, 0o500):
+    # Permit kernel-inherited S_ISGID on owner-only directories (Linux setgid parents).
+    if private and stat.S_IMODE(info.st_mode) not in (0o700, 0o500, 0o2700, 0o2500):
         raise PermissionError(f"expected an owner-only directory at {path}")
     return info
 

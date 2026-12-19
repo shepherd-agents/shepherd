@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 
 import pytest
-from vcs_core._posix_primitives import _linux_process_identity, process_identity, rename_exclusive
+from vcs_core._posix_primitives import _linux_process_identity, directory_info, process_identity, rename_exclusive
 
 
 def test_exclusive_move_preserves_an_existing_empty_directory(tmp_path: Path) -> None:
@@ -74,3 +74,21 @@ def test_zombie_is_distinct_from_an_unobservable_live_holder() -> None:
         else:
             pytest.fail("zombie was not identified by the kernel")
     assert process_identity(child.pid) is None
+
+
+def test_private_directory_permits_owner_only_setgid_and_rejects_wider_modes(tmp_path: Path) -> None:
+    target = tmp_path / "private"
+    target.mkdir(mode=0o700)
+    for allowed in (0o700, 0o500, 0o2700, 0o2500):
+        target.chmod(allowed)
+        try:
+            assert directory_info(target, private=True).st_ino == target.lstat().st_ino
+        finally:
+            target.chmod(0o700)
+    for refused in (0o750, 0o755, 0o2755, 0o1700):
+        target.chmod(refused)
+        try:
+            with pytest.raises(PermissionError, match="owner-only"):
+                directory_info(target, private=True)
+        finally:
+            target.chmod(0o700)

@@ -31,8 +31,11 @@ proposed files and see which decision changed the workspace.
 
 **Early alpha, fresh projects only.** Start in a new directory. Keep earlier stores and ordinary
 files intact. An unsupported schema requires a fresh workspace. No migration is provided.
-Shepherd adopts regular files (including executables) in directories. Keep symbolic links and
-Git submodules outside the adopted files. Git-ignored untracked files are excluded.
+Shepherd adopts regular files (including executables) in directories as a one-shot baseline at
+`shepherd init` and does not automatically follow subsequent `git checkout` or `git pull` branch
+switches (use `sp.FROM_CHECKOUT` for individual local edits, or start a fresh workspace after
+switching branches). Keep symbolic links and Git submodules outside the adopted files.
+Git-ignored untracked files are excluded.
 
 ## Installation
 
@@ -209,6 +212,8 @@ A disjoint merge cannot check what your editor read.
 ### Find a lost checkout
 
 Initialization saves local history independently of the Git working tree.
+Keep an initialized checkout at its original path: renaming or moving the directory (`mv`)
+breaks its verified attachment, leaving it detached until restored elsewhere.
 Removing the project leaves selected files, runs and undecided proposals in
 that history. For a detached workspace on this host, inspect its full ID and
 restore to a new, nonexistent directory.

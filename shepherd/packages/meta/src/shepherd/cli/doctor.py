@@ -129,7 +129,7 @@ def _core_checks(*, backend: WorkspaceBackendOption) -> list[dict[str, object]]:
     except WorkspaceInitError as exc:
         checks.append(_check("vcscore", False, str(exc)))
     else:
-        checks.append(_check("vcscore", vcscore.exists(), str(vcscore) if vcscore.exists() else "run `sp init`"))
+        checks.append(_check("vcscore", vcscore.exists(), str(vcscore) if vcscore.exists() else "run `shepherd init`"))
     if checks[-1]["ok"]:
         checks.append(_workspace_activation_check(cwd, backend=backend))
     else:

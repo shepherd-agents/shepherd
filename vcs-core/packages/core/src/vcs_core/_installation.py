@@ -305,14 +305,32 @@ def list_installations() -> tuple[ResolvedInstallation, ...]:
     return tuple(result)
 
 
+def _unsupported_schema_version(root: Path) -> bool:
+    """True only for an owned installation record declaring a non-v1 integer schema."""
+    try:
+        raw = json.loads(read_owned_file(root / _RECORD, maximum=_MAX_RECORD))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        return False
+    return isinstance(raw, dict) and type(raw.get("version")) is int and raw["version"] != 1
+
+
 def _claim_for(project: Path) -> ResolvedInstallation | None:
     matches = []
     home = data_home()
     for workspace_id in installation_ids():
         # Read the atomic identity only. An unrelated installation may be busy
         # executing a task. A matching identity is rechecked under its own lock.
-        root = _installation_root(home, workspace_id)
-        item = _load(root)
+        try:
+            root = _installation_root(home, workspace_id)
+        except FileNotFoundError:
+            # A peer disposal may have retired this entry since installation_ids().
+            continue
+        try:
+            item = _load(root)
+        except InstallationError:
+            if not _exists(root) or _unsupported_schema_version(root):
+                continue
+            raise
         record = item.record
         attachment = record.active_attachment if record.setup_phase == "complete" else record.original_attachment
         if record.setup_phase != "retired" and attachment is not None and attachment.project == project:

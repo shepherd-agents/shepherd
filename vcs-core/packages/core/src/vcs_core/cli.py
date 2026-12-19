@@ -41,7 +41,13 @@ from vcs_core._signals import terminate_as_interrupt
 
 def _reject_if_session_running(command_name: str, *, guidance: str) -> None:
     """Fail closed for commands intentionally unsupported during a live session."""
-    if _cli_ipc.live_session_info() is None:
+    from vcs_core._errors import VcsCoreError
+
+    try:
+        info = _cli_ipc.live_session_info()
+    except VcsCoreError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if info is None:
         return
     click.echo(f"Error: `{command_name}` is not supported while a persistent session is active.")
     click.echo(f"  {guidance}")
@@ -272,16 +278,20 @@ def recover_materialization(path: str, mode: str) -> None:
 @main.command()
 def status() -> None:
     """Show pending changes and materialization state."""
-    from vcs_core._app import VcsCoreApp
-
-    if _cli_ipc.live_session_info() is not None:
-        _cli_session_group.render_live_session_status()
-        return
+    from vcs_core._app import AppError, VcsCoreApp
+    from vcs_core._errors import VcsCoreError
 
     try:
+        if _cli_ipc.live_session_info() is not None:
+            _cli_session_group.render_live_session_status()
+            return
         with VcsCoreApp.inspect_existing(".") as app:
             summary = app.repo_status()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
+        if isinstance(exc, AppError):
+            _exit_app_error(exc)
+        if isinstance(exc, VcsCoreError):
+            raise click.ClickException(str(exc)) from exc
         _exit_app_error(exc)
     else:
         click.echo(managed_workspace_line(Path(summary.workspace)))

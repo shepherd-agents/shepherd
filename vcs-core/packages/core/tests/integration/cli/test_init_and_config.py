@@ -975,3 +975,30 @@ def test_config_path_project() -> None:
     result = runner.invoke(main, ["config", "path", "--project"])
     assert result.exit_code == 0
     assert "vcscore.toml" in result.output
+
+
+def test_status_and_log_render_installation_error_cleanly_without_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _run_git(tmp_path, "init", "-q", "--template=")
+    home = Path(os.environ["VCS_CORE_HOME"])
+    corrupt_id = "ws-" + "b" * 32
+    corrupt_root = home / "workspaces" / corrupt_id
+    corrupt_root.mkdir(parents=True, mode=0o700)
+    (home / "workspaces").chmod(0o700)
+    home.chmod(0o700)
+    (corrupt_root / "installation.json").write_text(json.dumps({"version": 1, "workspace_id": corrupt_id}) + "\n")
+    (corrupt_root / "installation.json").chmod(0o600)
+    monkeypatch.chdir(tmp_path)
+
+    for args in (["status"], ["diff"], ["log"]):
+        completed = subprocess.run(
+            [Path(sys.executable).with_name("vcs-core"), *args],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert completed.returncode != 0, completed
+        assert "Traceback" not in completed.stderr, completed
+        assert corrupt_id in (completed.stdout + completed.stderr), completed

@@ -79,9 +79,11 @@ def fresh_git(root: Path, workspace_id: str, *, staged: bool = False) -> dict[st
         - {
             b"repositoryformatversion = 0",
             b"filemode = true",
+            b"filemode = false",
             b"bare = false",
             b"logallrefupdates = true",
             b"ignorecase = true",
+            b"symlinks = false",
             b"precomposeunicode = true",
             b"precomposeunicode = false",
         }
