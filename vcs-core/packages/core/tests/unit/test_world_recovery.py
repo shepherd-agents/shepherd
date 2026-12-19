@@ -16,7 +16,6 @@ from vcs_core._world_recovery import (
     cleanup_stale_publication_leases,
     complete_committed_operation,
     complete_journaled_operation,
-    reconcile_open_operation_journal_index,
 )
 from vcs_core._world_refs import world_publication_lease_prefix
 from vcs_core._world_types import OperationFinalRecord
@@ -323,30 +322,6 @@ def test_recovery_prunes_stale_open_ref_for_already_archived_operation(tmp_path)
         "operation_already_archived",
     ]
     assert operation_journal_ref("open", "op-stale-archived") not in manager.world_store.repo.references
-    # the recovery cleanup co-write left the open-journal index consistent with the authority
-    assert manager.verify_open_operation_journal_index().status == "fresh"
-
-
-def test_recovery_reconcile_open_operation_journal_index_heals_out_of_model_drift(tmp_path) -> None:
-    manager = _manager(tmp_path)
-    _, p0 = _published_base(manager)
-    manager.open_operation_journal(
-        operation_id="op-live",
-        operation_kind="merge",
-        target_ref=DEFAULT_GROUND_REF,
-        input_world_oid=p0,
-    )
-    # An out-of-model writer leaves an open ref the co-write never indexed -> stale under-report.
-    live_tip = manager.read_operation_journal("op-live", family="open").tip.oid
-    manager.world_store.repo.references.create(operation_journal_ref("open", "op-drift"), pygit2.Oid(hex=live_tip))
-    assert manager.verify_open_operation_journal_index().status == "stale"
-
-    report = reconcile_open_operation_journal_index(manager)
-
-    assert report.ok
-    assert [action.code for action in report.actions] == ["open_operation_journal_index_reconciled"]
-    assert manager.verify_open_operation_journal_index().status == "fresh"
-    assert operation_journal_ref("open", "op-drift") in manager._open_journal_index().read_open_refs()
 
 
 def test_recovery_cleans_stale_publication_lease_after_successful_publish(tmp_path, monkeypatch) -> None:
@@ -537,8 +512,6 @@ def test_recovery_prunes_stale_open_ref_for_already_closed_operation(tmp_path) -
         "operation_already_closed",
     ]
     assert operation_journal_ref("open", "op-stale-closed") not in manager.world_store.repo.references
-    # the recovery cleanup co-write left the open-journal index consistent with the authority
-    assert manager.verify_open_operation_journal_index().status == "fresh"
 
 
 def test_recovery_blocks_world_committed_when_publish_succeeded_before_publication_intent(tmp_path) -> None:
@@ -863,3 +836,168 @@ def test_recovery_blocks_when_authority_moved_to_unrelated_world(tmp_path) -> No
 
     assert [action.code for action in report.actions] == ["operation_complete_blocked"]
     assert manager.read_operation_journal("op-blocked").tip.payload["status"] == "world_committed"
+
+
+@pytest.mark.parametrize("cleanup_first", [False, True])
+def test_real_pin_cleanup_and_preparation_share_ownership(tmp_path, monkeypatch, cleanup_first):
+    """Both observation orders preserve live protection; a refused publisher can retry."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    manager = _manager(tmp_path)
+    workspace, base = _published_base(manager)
+    candidate, commit = _prepared_workspace_candidate(manager, "owned-pin", workspace)
+    oid = manager.create_unsafe_world(
+        snapshot=WorldSnapshot(
+            (manager.substrate_head("store_workspace", binding="workspace", head=candidate.head, role="r"),)
+        ),
+        transition=_transition("owned-pin", parents=[base]),
+        operation_final=_operation_final(
+            "owned-pin",
+            {"workspace": candidate.head},
+            outcomes=[_candidate_outcome(manager, commit, final_operation_id="owned-pin")],
+            candidate_commits=[commit],
+        ),
+        parents=(base,),
+    )
+    closure = manager.compute_publish_retention_closure(oid)
+    pins = manager.pin_world_closure(closure)
+    plan = manager.build_advance_publication_plan(
+        ref=DEFAULT_GROUND_REF,
+        world_oid=oid,
+        input_world_oid=base,
+        expected_oid=base,
+    )
+    observed = []
+
+    def compete():
+        other = _manager(tmp_path)
+        if cleanup_first:
+            return other.prepare_publication(plan)
+        other.rebuild_active_lease_index()
+        return other.cleanup_orphan_pins(oid)
+
+    def refused():
+        with (
+            ThreadPoolExecutor(max_workers=1) as pool,
+            pytest.raises(InvalidRepositoryStateError, match="writer is active"),
+        ):
+            pool.submit(compete).result(timeout=10)
+        observed.append("blocked")
+
+    if cleanup_first:
+        original = manager._pubret.classify_world_closure_retention
+
+        def classify_then_prepare(*args, **kwargs):
+            result = original(*args, **kwargs)
+            refused()
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(manager._pubret, "classify_world_closure_retention", classify_then_prepare)
+            assert set(pins) <= set(manager.cleanup_orphan_pins(oid))
+        manager.prepare_publication(plan)  # Retry validates the candidate and restores its pins.
+    else:
+        original = manager._pubret._record_lease_index
+
+        def create_after_cleanup(*args, **kwargs):
+            result = original(*args, **kwargs)
+            refused()
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(manager._pubret, "_record_lease_index", create_after_cleanup)
+            manager.prepare_publication(plan)
+    assert observed
+    reopened = _manager(tmp_path)
+    assert not reopened.cleanup_orphan_pins(oid)
+    assert set(pins) <= set(reopened.classify_world_closure_retention(closure)["published"])
+    expected = reopened.store("store_workspace").read_revision_payload(candidate.head)
+    for ref in pins:
+        store = reopened.store("store_workspace")
+        assert store.read_revision_payload(str(store.repo.references[ref].target)) == expected
+
+
+def _publishing_recovery_case(tmp_path):
+    manager = _manager(tmp_path)
+    workspace, base = _published_base(manager)
+    operation_id = "terminal-preflight"
+    candidate, commit = _prepared_workspace_candidate(manager, operation_id, workspace)
+    oid = manager.create_unsafe_world(
+        snapshot=WorldSnapshot(
+            (manager.substrate_head("store_workspace", binding="workspace", head=candidate.head, role="r"),)
+        ),
+        transition=_transition(operation_id, parents=[base]),
+        operation_final=_operation_final(
+            operation_id,
+            {"workspace": candidate.head},
+            outcomes=[_candidate_outcome(manager, commit, final_operation_id=operation_id)],
+            candidate_commits=[commit],
+        ),
+        parents=(base,),
+    )
+    manager.open_operation_journal(
+        operation_id=operation_id, operation_kind="merge", target_ref=DEFAULT_GROUND_REF, input_world_oid=base
+    )
+    _record_prepared_world(manager, operation_id, oid, input_world_oid=base, candidate_refs=(candidate,))
+    _record_finalized_world(manager, operation_id, oid, input_world_oid=base, candidate_refs=(candidate,))
+    manager.record_operation_world_committed(operation_id, world_oid=oid)
+    _record_publishing(manager, operation_id, world_oid=oid, input_world_oid=base)
+    return manager, candidate, operation_id
+
+
+def _recovery_refs(manager):
+    return {
+        name: {ref: str(repo.references[ref].target) for ref in repo.references}
+        for name, repo in [("world", manager.world_store.repo), ("workspace", manager.store("store_workspace").repo)]
+    }
+
+
+@pytest.mark.parametrize("action", [complete_committed_operation, archive_failed_operation])
+@pytest.mark.parametrize("family", ["closed", "archived"])
+@pytest.mark.parametrize("damage", ["wrong_family", "missing_payload"])
+def test_recovery_refuses_invalid_terminal_before_mutation(tmp_path, action, family, damage):
+    manager, candidate, operation_id = _publishing_recovery_case(tmp_path)
+    if action is archive_failed_operation:
+        manager.fail_operation_journal(operation_id, error="cancelled")
+    repo = manager.world_store.repo
+    ref = operation_journal_ref(family, operation_id)
+    if damage == "wrong_family":
+        target = pygit2.Oid(hex=manager.read_operation_journal(operation_id).tip.oid)
+    else:
+        sig = pygit2.Signature("test", "test@example.invalid")
+        target = repo.create_commit(None, sig, sig, "invalid terminal", repo.TreeBuilder().write(), [])
+    repo.references.create(ref, target)
+    before = _recovery_refs(manager)
+    with pytest.raises(InvalidRepositoryStateError, match="terminal"):
+        action(manager, operation_id)
+    assert _recovery_refs(manager) == before
+    assert manager.store("store_workspace").read_revision_payload(candidate.head)
+    # This test owns the synthetic obstruction and all writers.
+    repo.references.delete(ref)
+    assert action(manager, operation_id).ok
+    assert action(manager, operation_id).ok
+
+
+@pytest.mark.parametrize("action", [complete_committed_operation, archive_failed_operation])
+def test_recovery_refuses_conflicting_valid_terminals_before_stale_open_cleanup(tmp_path, action):
+    manager, candidate, operation_id = _publishing_recovery_case(tmp_path)
+    repo = manager.world_store.repo
+    open_ref = operation_journal_ref("open", operation_id)
+    publishing = manager.read_operation_journal(operation_id).tip.oid
+    manager.fail_operation_journal(operation_id, error="cancelled")
+    manager.archive_operation_journal(operation_id)
+    repo.references.create(open_ref, pygit2.Oid(hex=publishing))
+    # Construct two individually valid alternative terminal histories. Production
+    # must refuse their coexistence rather than choosing whichever family it reads first.
+    archived_ref = operation_journal_ref("archived", operation_id)
+    archived = repo.references[archived_ref].target
+    repo.references.delete(archived_ref)
+    assert complete_committed_operation(manager, operation_id).ok
+    closed = manager.read_operation_journal(operation_id, family="closed")
+    repo.references.create(archived_ref, archived)
+    repo.references.create(open_ref, pygit2.Oid(hex=closed.tip.parent_oid))
+    before = _recovery_refs(manager)
+    with pytest.raises(InvalidRepositoryStateError, match="conflicting terminal"):
+        action(manager, operation_id)
+    assert _recovery_refs(manager) == before
+    assert manager.store("store_workspace").read_revision_payload(candidate.head)

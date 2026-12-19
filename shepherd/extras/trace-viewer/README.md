@@ -1,5 +1,8 @@
 # shepherd-trace-viewer
 
+This component is available in the [contributor workspace](../../../CONTRIBUTING.md)
+and is outside the `shepherd-ai` 0.4.0 distribution.
+
 A read-only local webapp for durable Shepherd task-trace revisions and projected
 `shepherd2.TraceStore` slices.
 

@@ -328,6 +328,11 @@ def observations_from_provider_events(events: tuple[ProviderEvent, ...]) -> tupl
     return tuple(observation_from_provider_event(event) for event in events)
 
 
+def _coerce_provider_sequence(value: Any) -> int:
+    """Apply the existing int conversion to heterogeneous JSON values."""
+    return int(value)
+
+
 def provider_events_from_observations(observations: tuple[ObservationDraft, ...]) -> tuple[ProviderEvent, ...]:
     """Rehydrate provider events from provider observations emitted by ShepherdRunDriver."""
     events: list[ProviderEvent] = []
@@ -337,16 +342,18 @@ def provider_events_from_observations(observations: tuple[ObservationDraft, ...]
         payload = observation.stable_observation
         raw_payload = payload.get("payload", {})
         caused_by = payload.get("caused_by_event_ids", ())
+        model = payload.get("model")
+        tool_call_id = payload.get("tool_call_id")
         events.append(
             ProviderEvent(
                 kind=str(payload["kind"]),
                 provider_id=str(payload["provider_id"]),
                 invocation_id=str(payload["invocation_id"]),
                 event_id=str(payload["event_id"]),
-                sequence=int(payload["sequence"]),
+                sequence=_coerce_provider_sequence(payload["sequence"]),
                 call_surface=str(payload.get("call_surface") or CALL_SURFACE_EXECUTION_PROVIDER),
-                model=payload.get("model") if isinstance(payload.get("model"), str) else None,
-                tool_call_id=payload.get("tool_call_id") if isinstance(payload.get("tool_call_id"), str) else None,
+                model=model if isinstance(model, str) else None,
+                tool_call_id=tool_call_id if isinstance(tool_call_id, str) else None,
                 caused_by_event_ids=tuple(str(item) for item in caused_by)
                 if isinstance(caused_by, list | tuple)
                 else (),

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 from vcs_core._dirty_flag import clear_dirty_flag, read_dirty_flag, write_dirty_flag
@@ -10,6 +10,7 @@ from vcs_core._errors import InvalidRepositoryStateError
 from vcs_core._materialization_recovery import MaterializationRecoveryState, probe_materialization_recovery_state
 from vcs_core._materialization_run import (
     MaterializationRun,
+    MaterializationRunPhase,
     clear_materialization_run,
     mark_materialization_units_completed,
     materialization_run_directory,
@@ -19,6 +20,9 @@ from vcs_core._materialization_run import (
 from vcs_core._mutation_admission import MutationAdmission
 from vcs_core._workspace_external_state import assert_workspace_admissible
 from vcs_core.materialization import (
+    InternalCompletionProvider,
+    InternalRunRestorationProvider,
+    InternalWorkspacePathProvider,
     MaterializationAssessment,
     MaterializationPlanningStore,
     apply_materialization,
@@ -35,6 +39,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from vcs_core._query_readiness import ReadinessOperationAuthority
+    from vcs_core._workspace_materialization import FrozenWorkspaceInput
     from vcs_core.materialization import (
         InternalMaterializer,
         MaterializationUnit,
@@ -159,8 +164,15 @@ class FileMaterializationState:
         write_dirty_flag(self.repo_path, session_id)
 
     def clear(self) -> None:
-        clear_materialization_run(self.repo_path)
+        run = self.read_run()
         clear_dirty_flag(self.repo_path)
+        if run is not None and any(unit_id.startswith("filesystem:workspace:") for unit_id in run.planned_unit_ids):
+            from vcs_core._workspace_materialization import release_run_retention
+
+            release_run_retention(self.repo_path, run.run_id)
+        if run is not None and run.phase == MaterializationRunPhase.COMPLETION_PUBLISHED:
+            self.write_run(replace(run, phase=MaterializationRunPhase.CLEANUP_COMPLETED))
+        clear_materialization_run(self.repo_path)
 
 
 @dataclass(frozen=True)
@@ -176,6 +188,8 @@ class MaterializationDependencies:
     patch_guard: Callable[[], AbstractContextManager[None]]
     ground: GroundScopeAccess
     is_external_workspace_path_admitted: Callable[[Path], bool] = field(default=lambda _path: False)
+    coordination_cursors: Callable[[], tuple[str, str] | None] = field(default=lambda: None)
+    advance_coordination_target: Callable[[str, str], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -222,30 +236,25 @@ class MaterializationCoordinator:
             materializers = self._build_materializers()
 
             run = self._create_run(planned)
-            run_dir = self._run_directory(run.run_id)
-            unit_state = prepare_run_artifacts(
-                planned,
-                materializers=materializers,
-                run_directory=run_dir,
-            )
-            if unit_state:
-                run = MaterializationRun(
-                    session_id=run.session_id,
-                    run_id=run.run_id,
-                    timestamp=run.timestamp,
-                    planned_unit_ids=run.planned_unit_ids,
-                    completed_unit_ids=run.completed_unit_ids,
-                    unit_state=unit_state,
-                )
-            self._write_run(run)
+            if (
+                not planned.units
+                and run.scalar_baseline_oid == run.scalar_target_oid
+                and not planned.plan.commits_ahead
+            ):
+                if self._probe_recovery_state().required:
+                    raise InvalidRepositoryStateError("Cannot bypass incomplete materialization.")
+                return planned.plan
+            run = self._prepare_run(run, planned, materializers)
             self._write_dirty_flag()
+            run = replace(run, phase=MaterializationRunPhase.EFFECTS_ATTEMPTED)
+            self._write_run(run)
 
             apply_materialization(
                 planned,
                 materializers=materializers,
                 on_units_completed=self._mark_units_completed,
             )
-            self._deps.store.advance_materialized()
+            self._finalize_run(run, planned, materializers)
             self.clear_materialization_state()
         return planned.plan
 
@@ -259,20 +268,28 @@ class MaterializationCoordinator:
 
     def _assess_push(self, *, preflight_mode: PreflightMode) -> MaterializationAssessment:
         self._deps.admission.require_push_allowed()
-        assert_workspace_admissible(
-            self._deps.store,
-            self._deps.workspace,
-            action="materialize",
-            is_path_admitted=self._deps.is_external_workspace_path_admitted,
-        )
-
         with self._guard():
             materializers = self._build_materializers()
-            return assess_materialization(
+            assessment = assess_materialization(
                 self._deps.store,
                 materializers=materializers,
                 preflight_mode=preflight_mode,
             )
+            checked_paths = frozenset(
+                path
+                for materializer in materializers
+                if isinstance(materializer, InternalWorkspacePathProvider)
+                for path in materializer.admitted_workspace_paths()
+            )
+            assert_workspace_admissible(
+                self._deps.store,
+                self._deps.workspace,
+                action="materialize",
+                is_path_admitted=lambda path: (
+                    path in checked_paths or self._deps.is_external_workspace_path_admitted(path)
+                ),
+            )
+            return assessment
 
     def reset_to_materialized(self) -> int:
         self._deps.admission.require_reset_allowed()
@@ -284,31 +301,49 @@ class MaterializationCoordinator:
         if not state.required:
             return _recovery_report(recovery_mode, state)
 
-        if recovery_mode == "verify":
-            return self._recover_materialization_verify(state, mode=recovery_mode)
+        if state.run.validity != "valid" or state.run.run is None:
+            raise InvalidRepositoryStateError(
+                "Cannot recover materialization without its original versioned run ledger; "
+                "preserve old or corrupt pre-1.0 artifacts for inspection."
+            )
+        run = state.run.run
+        if state.dirty_present and (state.dirty.validity != "valid" or state.dirty.session_id != run.session_id):
+            raise InvalidRepositoryStateError("Dirty marker does not identify this materialization run.")
+        if "filesystem:workspace" in run.planned_unit_ids:
+            raise InvalidRepositoryStateError("Unbound old-format filesystem materialization run cannot be recovered.")
+        if run.phase == MaterializationRunPhase.INTENT_RECORDED:
+            if state.dirty_present or run.completed_unit_ids or run.unit_state:
+                raise InvalidRepositoryStateError("Materialization intent conflicts with recorded progress.")
+            # No writer authority was issued. Retire the owned incomplete preparation.
+            self.clear_materialization_state()
+            return _recovery_report(
+                recovery_mode, state, cleared_run=True, warnings=("Unfinished preparation cleared. Retry push.",)
+            )
+        if any(unit_id.startswith("filesystem:workspace:") for unit_id in run.planned_unit_ids):
+            if recovery_mode == "force":
+                raise InvalidRepositoryStateError(
+                    "Force cannot safely abandon an incomplete filesystem materialization run; original evidence is retained."
+                )
+            return self._recover_frozen_workspace(run, state, mode=recovery_mode)
 
-        advanced_materialized = False
-        reset_ground = False
-        changed_refs: tuple[str, ...] = ()
-        if state.dirty_present:
-            if recovery_mode == "repair":
-                self._deps.store.advance_materialized()
-                advanced_materialized = True
-                changed_refs = ("refs/vcscore/materialized",)
-            elif recovery_mode == "force":
-                self._deps.store.reset_ground_to_materialized()
-                reset_ground = True
-                changed_refs = ("refs/vcscore/ground",)
-        self.clear_materialization_state()
-        return _recovery_report(
-            recovery_mode,
-            state,
-            advanced_materialized=advanced_materialized,
-            reset_ground=reset_ground,
-            cleared_dirty=state.dirty_present,
-            cleared_run=state.run_present,
-            changed_refs=changed_refs,
-        )
+        if recovery_mode == "force":
+            raise InvalidRepositoryStateError("Cannot force a materialization with unverified external effects.")
+        if not run.planned_unit_ids:
+            if run.scalar_baseline_oid is None or run.scalar_target_oid is None:
+                raise InvalidRepositoryStateError("Missing frozen coordination evidence.")
+            if self._deps.coordination_cursors() == (run.scalar_baseline_oid, run.scalar_target_oid):
+                materializers = self._build_materializers()
+                planned = plan_materialization(self._deps.store, materializers=materializers, skip_preflight=True)
+                if planned.units:
+                    raise InvalidRepositoryStateError("Unexpected pending effects in a coordination-only run.")
+                self._advance_recorded_coordination(run)
+            elif self._deps.coordination_cursors() != (run.scalar_target_oid, run.scalar_target_oid):
+                raise InvalidRepositoryStateError("Coordination evidence changed during recovery.")
+            self.clear_materialization_state()
+            return _recovery_report(
+                recovery_mode, state, cleared_run=True, cleared_dirty=state.dirty_present, advanced_materialized=True
+            )
+        return self._recover_materialization_verify(state, mode=recovery_mode)
 
     def recover_dirty_push(self, mode: str = "repair") -> None:
         self.recover_materialization(mode=mode)
@@ -317,11 +352,8 @@ class MaterializationCoordinator:
         self,
         state: MaterializationRecoveryState,
         *,
-        mode: Literal["verify"],
+        mode: Literal["verify", "repair"],
     ) -> MaterializationRecoveryReport:
-        if not state.dirty_present:
-            self.clear_materialization_state()
-            return _recovery_report(mode, state, cleared_run=state.run_present)
         if not state.run_present:
             raise InvalidRepositoryStateError(
                 "Cannot verify materialization recovery because the materialization run ledger is missing. "
@@ -369,7 +401,7 @@ class MaterializationCoordinator:
                 run_state=run.unit_state,
                 run_directory=self._run_directory(run.run_id),
             )
-            self._deps.store.advance_materialized()
+            self._advance_recorded_coordination(run)
             self.clear_materialization_state()
         finally:
             if temporary_ground:
@@ -385,11 +417,217 @@ class MaterializationCoordinator:
         return self._deps.materializer_source.build()
 
     def _create_run(self, planned: PlannedMaterialization) -> MaterializationRun:
+        cursors = self._deps.coordination_cursors()
         return MaterializationRun(
             session_id=self._deps.session_id,
             run_id=uuid.uuid4().hex[:12],
             timestamp=time.time(),
             planned_unit_ids=tuple(unit.unit_id for unit in planned.units),
+            scalar_baseline_oid=None if cursors is None else cursors[0],
+            scalar_target_oid=None if cursors is None else cursors[1],
+        )
+
+    def _prepare_run(
+        self, run: MaterializationRun, planned: PlannedMaterialization, materializers: Sequence[InternalMaterializer]
+    ) -> MaterializationRun:
+        run_dir = self._run_directory(run.run_id)
+        if run_dir.exists() or run_dir.is_symlink():
+            raise InvalidRepositoryStateError("New materialization run collides with existing recovery artifacts.")
+        if isinstance(self._deps.state, FileMaterializationState) and any(
+            unit.unit_id.startswith("filesystem:workspace:") for unit in planned.units
+        ):
+            from vcs_core._workspace_materialization import preflight_run_retention
+
+            # This check precedes the unpublished-artifact cleanup region: unknown
+            # refs from an earlier run are never owned by this preparation attempt.
+            preflight_run_retention(self._deps.state.repo_path, run_id=run.run_id)
+        self._write_run(run)
+        try:
+            unit_state = prepare_run_artifacts(planned, materializers=materializers, run_directory=run_dir)
+        except BaseException as exc:
+            try:
+                self.clear_materialization_state()
+            except BaseException as cleanup:  # noqa: BLE001
+                exc.add_note(f"Interrupted materialization preparation needs recovery: {cleanup!r}")
+            raise
+        run = replace(run, unit_state=unit_state, phase=MaterializationRunPhase.INPUTS_PROTECTED)
+        self._write_run(run)
+        return run
+
+    def _finalize_run(
+        self, run: MaterializationRun, planned: PlannedMaterialization, materializers: Sequence[InternalMaterializer]
+    ) -> None:
+        verify_materialization(
+            planned,
+            materializers=materializers,
+            run_state=run.unit_state,
+            run_directory=self._run_directory(run.run_id),
+        )
+        for materializer in materializers:
+            if not isinstance(materializer, InternalCompletionProvider):
+                continue
+            units = tuple(unit for unit in planned.units if unit.materializer_key == materializer.materializer_key)
+            if units:
+                states = {unit.unit_id: run.unit_state[unit.unit_id] for unit in units}
+                for unit_id, state in states.items():
+                    if unit_id.startswith("filesystem:workspace:") and (
+                        state.get("scalar_baseline_oid") != run.scalar_baseline_oid
+                        or state.get("scalar_target_oid") != run.scalar_target_oid
+                    ):
+                        raise InvalidRepositoryStateError("Run coordination cursors disagree with frozen workspace.")
+                materializer.complete_units(run_state=states)
+        self._advance_recorded_coordination(run)
+        self._write_run(
+            replace(run, completed_unit_ids=run.planned_unit_ids, phase=MaterializationRunPhase.COMPLETION_PUBLISHED)
+        )
+
+    def _advance_recorded_coordination(self, run: MaterializationRun) -> None:
+        if run.scalar_baseline_oid is not None and run.scalar_target_oid is not None:
+            if self._deps.advance_coordination_target is None:
+                raise InvalidRepositoryStateError("Materialization has no exact coordination completion capability.")
+            self._deps.advance_coordination_target(run.scalar_target_oid, run.scalar_baseline_oid)
+        else:
+            self._deps.store.advance_materialized()
+
+    def _restored_workspace(
+        self,
+        run: MaterializationRun,
+    ) -> tuple[InternalMaterializer, PlannedMaterialization, FrozenWorkspaceInput, bool, bool]:
+        """Verify the same operation, file owner, artifacts and cursors for inspection and repair."""
+        if len(run.planned_unit_ids) != 1:
+            raise NotImplementedError(
+                "Mixed-substrate recovery requires original-input restoration for every planned unit."
+            )
+        original_state = run.unit_state.get(run.planned_unit_ids[0])
+        if original_state is None or (
+            original_state.get("scalar_baseline_oid") != run.scalar_baseline_oid
+            or original_state.get("scalar_target_oid") != run.scalar_target_oid
+            or original_state.get("retention_prefix") != f"refs/vcscore/materialization-runs/{run.run_id}"
+        ):
+            raise InvalidRepositoryStateError("Run coordination cursors disagree with its frozen workspace target.")
+        materializers = self._build_materializers()
+        materializer = next((item for item in materializers if item.materializer_key == "builtin:filesystem"), None)
+        if materializer is None or not isinstance(materializer, InternalRunRestorationProvider):
+            raise NotImplementedError("Original filesystem materialization owner is unavailable.")
+        units = tuple(
+            materializer.restore_units(run_state=run.unit_state, run_directory=self._run_directory(run.run_id))
+        )
+        if tuple(unit.unit_id for unit in units) != run.planned_unit_ids:
+            raise InvalidRepositoryStateError("Restored materialization units disagree with the original run.")
+        from vcs_core.materialization import PlannedMaterialization
+        from vcs_core.types import MaterializationPlan
+
+        planned = PlannedMaterialization(units=units, plan=MaterializationPlan(phases=[], commits_ahead=0))
+        from vcs_core._workspace_materialization import checkpoint_published
+        from vcs_core.store import Store
+
+        if not isinstance(self._deps.store, Store):
+            raise InvalidRepositoryStateError("Recovery requires the original workspace store.")
+        from vcs_core._effect_coverage import verify_file_coverage
+        from vcs_core._workspace_materialization import restore_workspace_input
+
+        frozen = restore_workspace_input(self._deps.store._repo, original_state)
+        verify_file_coverage(frozen, files_only=True)
+        if frozen.identity.get("attachment_id") != self._deps.store._attachment_id:
+            raise InvalidRepositoryStateError("Recovery requires the original checkout attachment.")
+        published = checkpoint_published(self._deps.store._repo, original_state)
+        cursors = self._deps.coordination_cursors()
+        if cursors is None:
+            raise InvalidRepositoryStateError("Cannot verify materialization coordination cursors.")
+        return materializer, planned, frozen, published, cursors[0] == run.scalar_target_oid
+
+    def _verify_admission(self, materializer: InternalMaterializer, frozen: FrozenWorkspaceInput) -> None:
+        from pathlib import Path
+
+        if not isinstance(materializer, InternalWorkspacePathProvider):
+            raise InvalidRepositoryStateError("Filesystem owner cannot verify workspace paths.")
+        checked = materializer.admitted_workspace_paths()
+        assert_workspace_admissible(
+            self._deps.store,
+            self._deps.workspace,
+            action="recover materialization",
+            ignore_rule_changed=any(Path(change.path).name == ".gitignore" for change in frozen.changes()),
+            is_path_admitted=lambda path: path in checked or self._deps.is_external_workspace_path_admitted(path),
+        )
+
+    def inspect_interrupted_push(self) -> MaterializationPlan | None:
+        """Observe the original operation without preparing units, taking a session or releasing pins."""
+        from vcs_core._workspace_recovery_view import interrupted_plan, unverified_plan
+
+        state = self._probe_recovery_state()
+        if not state.required:
+            return None
+        run = state.run.run
+        if state.run.validity != "valid" or run is None:
+            return unverified_plan(None, state.run.error or "Missing original materialization ledger.")
+        if state.dirty_present and (state.dirty.validity != "valid" or state.dirty.session_id != run.session_id):
+            return unverified_plan(run, "The dirty marker does not identify this operation.")
+        if "filesystem:workspace" in run.planned_unit_ids:
+            return unverified_plan(run, "The original file target is unbound. Preserve the operation.")
+        if run.phase == MaterializationRunPhase.INTENT_RECORDED:
+            if state.dirty_present or run.completed_unit_ids or run.unit_state:
+                return unverified_plan(run, "The intent conflicts with recorded progress.")
+            return unverified_plan(run, "Preparation stopped before any effect was authorized.", unused=True)
+        if not any(unit.startswith("filesystem:workspace:") for unit in run.planned_unit_ids):
+            return unverified_plan(run, "This operation needs verification by its original owner.")
+        try:
+            with self._guard():
+                materializer, _, frozen, published, scalar = self._restored_workspace(run)
+                if (not published or not scalar) and run.phase in (
+                    MaterializationRunPhase.COMPLETION_PUBLISHED,
+                    MaterializationRunPhase.CLEANUP_COMPLETED,
+                ):
+                    return unverified_plan(run, "Completion phase disagrees with verified cursors.")
+                issue = None
+                if not (published and scalar):
+                    try:
+                        self._verify_admission(materializer, frozen)
+                    except (RuntimeError, ValueError, OSError) as exc:
+                        issue = str(exc)
+                return interrupted_plan(
+                    run,
+                    frozen,
+                    self._deps.workspace,
+                    published=published,
+                    scalar=scalar,
+                    admission_issue=issue,
+                )
+        except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
+            return unverified_plan(run, str(exc))
+
+    def _recover_frozen_workspace(
+        self, run: MaterializationRun, state: MaterializationRecoveryState, *, mode: Literal["repair", "verify"]
+    ) -> MaterializationRecoveryReport:
+        with self._guard():
+            materializer, planned, frozen, published, scalar = self._restored_workspace(run)
+            if published and scalar:
+                self.clear_materialization_state()
+                return _recovery_report(
+                    mode,
+                    state,
+                    cleared_run=True,
+                    cleared_dirty=state.dirty_present,
+                    warnings=("Completion verified. Later checkout edits were preserved.",),
+                )
+            if run.phase in (MaterializationRunPhase.COMPLETION_PUBLISHED, MaterializationRunPhase.CLEANUP_COMPLETED):
+                raise InvalidRepositoryStateError("Completion phase disagrees with verified cursors.")
+            self._verify_admission(materializer, frozen)
+            if mode == "repair" and not published:
+                if run.phase == MaterializationRunPhase.INPUTS_PROTECTED:
+                    run = replace(run, phase=MaterializationRunPhase.EFFECTS_ATTEMPTED)
+                    self._write_run(run)
+                apply_materialization(
+                    planned, materializers=(materializer,), on_units_completed=self._mark_units_completed
+                )
+            self._finalize_run(run, planned, (materializer,))
+            self.clear_materialization_state()
+        return _recovery_report(
+            mode,
+            state,
+            advanced_materialized=True,
+            cleared_dirty=state.dirty_present,
+            cleared_run=True,
+            changed_refs=("refs/vcscore/materialized-workspace", "refs/vcscore/materialized"),
         )
 
     def _run_directory(self, run_id: str) -> Path:

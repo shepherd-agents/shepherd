@@ -127,3 +127,10 @@ def scope_with_mock_provider(mock_provider: MockProvider):
     with Scope() as scope:
         scope.register_provider("default", mock_provider, default=True)
         yield scope
+
+
+@pytest.fixture(autouse=True)
+def _isolate_workspace_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Share one private installation namespace only with this test's children."""
+    home = tmp_path_factory.mktemp("installation") / "home"
+    monkeypatch.setenv("VCS_CORE_HOME", str(home))

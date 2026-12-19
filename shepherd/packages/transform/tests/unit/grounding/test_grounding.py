@@ -447,32 +447,16 @@ class TestGroundTransformation:
     @task decorated classes that require a Scope for instantiation.
     """
 
-    def test_successful_transformation(self):
-        """Successful reconstruction and grounding."""
-        with Scope(root=True) as scope:
-            scope.register_provider("default", MockProvider(), default=True)
-            result, transformed_class = ground_transformation(
-                original_class=Calculator,
-                transformed_source=VALID_TRANSFORMED_SOURCE,
-                test_cases=[{"x": 5, "y": 3}, {"x": 10, "y": 20}],
-            )
-            assert transformed_class is not None
-            assert result.passed is True
-            # Core result should match
-            assert result.match_count == result.test_count
-
-    def test_broken_transformation_fails_grounding(self):
-        """Broken transformation fails behavioral grounding."""
-        with Scope(root=True) as scope:
-            scope.register_provider("default", MockProvider(), default=True)
-            result, transformed_class = ground_transformation(
-                original_class=Calculator,
-                transformed_source=BROKEN_TRANSFORMED_SOURCE,
-                test_cases=[{"x": 5, "y": 3}],
-            )
-            assert transformed_class is not None
-            assert result.passed is False
-            assert len(result.mismatches) > 0
+    @pytest.mark.parametrize("source", [VALID_TRANSFORMED_SOURCE, BROKEN_TRANSFORMED_SOURCE])
+    def test_class_source_refuses_before_grounding(self, source):
+        result, transformed_class = ground_transformation(
+            original_class=Calculator,
+            transformed_source=source,
+            test_cases=[{"x": 5, "y": 3}],
+        )
+        assert transformed_class is None
+        assert not result.passed
+        assert "class reconstruction is disabled" in result.mismatches[0].error
 
     def test_malicious_source_fails_reconstruction(self):
         """Malicious source fails secure reconstruction."""
@@ -514,8 +498,8 @@ class TaskWithConstant(BaseModel):
                 test_cases=[{"x": 5, "y": 3}],
                 extra_namespace={"MAGIC_NUMBER": 100},
             )
-            # Should succeed reconstruction
-            assert transformed_class is not None
+            assert transformed_class is None
+            assert not _result.passed
 
 
 # =============================================================================

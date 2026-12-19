@@ -10,6 +10,7 @@ import types
 from pathlib import Path
 
 import pygit2
+import pytest
 from click.testing import CliRunner
 from vcs_core import canonical_bytes
 from vcs_core._lifecycle_run import LifecycleRun, LifecycleScopeState, read_lifecycle_run, write_lifecycle_run
@@ -18,7 +19,9 @@ from vcs_core._workspace_authority import WorkspaceAuthorityPending, write_pendi
 from vcs_core._world_operation_journal import OPERATION_JOURNAL_PATH, OPERATION_JOURNAL_SCHEMA
 from vcs_core._world_storage_installation import open_existing_default_world_storage, open_or_init_default_world_storage
 from vcs_core.cli import main
+from vcs_core.config import load_config
 from vcs_core.git_store import create_commit_with_recovery, insert_tree_entry
+from vcs_core.runtime_api import repository_path, resolve_installation
 from vcs_core.store import Store
 from vcs_core.testing import DEFAULT_GROUND_REF, WorldStorageManager, operation_journal_ref, write_dirty_flag
 
@@ -30,6 +33,9 @@ def test_init_creates_vcscore_dir(tmp_path: Path) -> None:
     result = runner.invoke(main, ["init", str(tmp_path)])
     assert result.exit_code == 0, result.output
     assert (tmp_path / ".vcscore").exists()
+    assert not (tmp_path / ".git").exists()
+    assert repository_path(tmp_path) == tmp_path.resolve() / ".vcscore"
+    assert not Path(os.environ["VCS_CORE_HOME"]).exists()
     store = Store.open_existing(str(tmp_path / ".vcscore"))
     assert SCOPE_REGISTRY_CURRENT_REF in store._repo.references
     assert "Initialized" in result.output
@@ -48,11 +54,47 @@ def test_init_idempotent(tmp_path: Path) -> None:
 
 
 def test_init_auto_detects_git(tmp_path: Path) -> None:
-    (tmp_path / ".git").mkdir()
+    _run_git(tmp_path, "init", "-q", "--template=")
+    (tmp_path / "notes.txt").write_text("unadopted")
     runner = CliRunner()
     result = runner.invoke(main, ["init", str(tmp_path)])
-    assert result.exit_code == 0
-    assert "auto-detected" in result.output or "git" in result.output.lower()
+    assert result.exit_code == 0, result.output
+    item = resolve_installation(tmp_path)
+    assert item is not None
+    assert item.workspace_id in result.output
+    assert item.record.adoption is None
+    assert "No files adopted" in result.output
+    store = _managed_store(tmp_path)
+    assert not store.list_workspace_files(store.GROUND_REF)
+    before = store.log()
+    refusal = runner.invoke(main, ["init", "--adopt", "worktree", "--all", str(tmp_path)])
+    assert refusal.exit_code == 1
+    assert "without adoption" in refusal.output
+    assert item.workspace_id in refusal.output
+    retry = runner.invoke(main, ["init", str(tmp_path)])
+    assert retry.exit_code == 0, retry.output
+    assert item.workspace_id in retry.output
+    assert "No files adopted" in retry.output
+    assert store.log() == before
+    assert (tmp_path / "notes.txt").read_text() == "unadopted"
+
+
+def test_init_rejects_malformed_git_directory_without_standalone_fallback(tmp_path: Path) -> None:
+    marker = tmp_path / ".git"
+    marker.mkdir()
+    result = CliRunner().invoke(main, ["init", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "Git" in result.output
+    assert not (tmp_path / ".vcscore").exists()
+    assert not list(marker.iterdir())
+    assert not Path(os.environ["VCS_CORE_HOME"]).exists()
+
+
+def _managed_store(project: Path) -> Store:
+    repository = repository_path(project)
+    assert repository.is_relative_to(Path(os.environ["VCS_CORE_HOME"]) / "workspaces")
+    assert not (project / ".vcscore").exists()
+    return Store.open_existing(str(repository))
 
 
 def _run_git(workspace: Path, *args: str) -> None:
@@ -80,7 +122,7 @@ def test_init_adopt_git_head_records_materialized_baseline(tmp_path: Path) -> No
 
     assert result.exit_code == 0, result.output
     assert "Adopted 2 filesystem change(s) from git-head" in result.output
-    store = Store.open_existing(str(tmp_path / ".vcscore"))
+    store = _managed_store(tmp_path)
     assert store.read_workspace_file(store.GROUND_REF, "README.md") == b"hello\n"
     assert store.workspace_file_mode(store.GROUND_REF, "bin/tool") == pygit2.GIT_FILEMODE_BLOB_EXECUTABLE
     adoption_effects = store.filter_effects(effect_type="WorkspaceBaselineAdopt", substrate="filesystem")
@@ -89,7 +131,7 @@ def test_init_adopt_git_head_records_materialized_baseline(tmp_path: Path) -> No
     assert adoption_effects[0].metadata["created_count"] == 2
     assert store.status().local_changes == 0
     assert store.status().commits_ahead == 0
-    manager = open_existing_default_world_storage(tmp_path / ".vcscore")
+    manager = open_existing_default_world_storage(repository_path(tmp_path))
     selected_world = manager.read_world(store.GROUND_REF)
     selected_head = selected_world.snapshot.head_for("workspace").head
     provenance = manager.store("store_workspace").validate_prepared_candidate(
@@ -109,18 +151,22 @@ def test_init_adopt_rejects_already_adopted_baseline(tmp_path: Path) -> None:
 
     assert result.exit_code == 1
     assert "already has an adopted filesystem baseline" in result.output
-    store = Store.open_existing(str(tmp_path / ".vcscore"))
+    store = _managed_store(tmp_path)
     assert len(store.filter_effects(effect_type="WorkspaceBaselineAdopt", substrate="filesystem")) == 1
 
 
-def test_init_adopt_empty_baseline_records_marker_and_blocks_rebaseline(tmp_path: Path) -> None:
+@pytest.mark.parametrize("managed", [True, False])
+def test_init_adopt_empty_baseline_records_marker_and_blocks_rebaseline(tmp_path: Path, managed: bool) -> None:
+    if managed:
+        _run_git(tmp_path, "init", "-q", "--template=")
     runner = CliRunner()
 
     first = runner.invoke(main, ["init", "--adopt", "worktree", "--all", str(tmp_path)])
     assert first.exit_code == 0, first.output
     assert "Adopted 0 filesystem change(s) from worktree" in first.output
 
-    store = Store.open_existing(str(tmp_path / ".vcscore"))
+    store = _managed_store(tmp_path) if managed else Store.open_existing(str(tmp_path / ".vcscore"))
+    before = store.log()
     adoption_effects = store.filter_effects(effect_type="WorkspaceBaselineAdopt", substrate="filesystem")
     assert len(adoption_effects) == 1
     assert adoption_effects[0].metadata["path_count"] == 0
@@ -133,7 +179,8 @@ def test_init_adopt_empty_baseline_records_marker_and_blocks_rebaseline(tmp_path
 
     assert second.exit_code == 1
     assert "already has an adopted filesystem baseline" in second.output
-    store = Store.open_existing(str(tmp_path / ".vcscore"))
+    assert store.log() == before
+    assert (tmp_path / "later.txt").read_text() == "later\n"
     assert store.read_workspace_file(store.GROUND_REF, "later.txt") is None
     assert len(store.filter_effects(effect_type="WorkspaceBaselineAdopt", substrate="filesystem")) == 1
 
@@ -169,7 +216,7 @@ def test_init_adopt_git_head_from_git_subdirectory_uses_workspace_relative_paths
     result = runner.invoke(main, ["init", "--adopt", "git-head", "--all", str(selected)])
 
     assert result.exit_code == 0, result.output
-    store = Store.open_existing(str(selected / ".vcscore"))
+    store = _managed_store(selected)
     assert store.read_workspace_file(store.GROUND_REF, "inside.txt") == b"inside\n"
     assert store.read_workspace_file(store.GROUND_REF, "root.txt") is None
     assert store.read_workspace_file(store.GROUND_REF, "subws/inside.txt") is None
@@ -227,7 +274,7 @@ def test_init_adopt_worktree_excludes_gitignored_files(tmp_path: Path) -> None:
     result = runner.invoke(main, ["init", "--adopt", "worktree", "--all", str(tmp_path)])
 
     assert result.exit_code == 0, result.output
-    store = Store.open_existing(str(tmp_path / ".vcscore"))
+    store = _managed_store(tmp_path)
     assert store.read_workspace_file(store.GROUND_REF, "README.md") == b"hello\n"
     assert store.read_workspace_file(store.GROUND_REF, "notes.txt") == b"untracked\n"
     assert store.read_workspace_file(store.GROUND_REF, "debug.log") is None
@@ -244,7 +291,7 @@ def test_init_adopt_worktree_ignores_gitignored_symlink(tmp_path: Path) -> None:
     result = runner.invoke(main, ["init", "--adopt", "worktree", "--all", str(tmp_path)])
 
     assert result.exit_code == 0, result.output
-    store = Store.open_existing(str(tmp_path / ".vcscore"))
+    store = _managed_store(tmp_path)
     assert store.read_workspace_file(store.GROUND_REF, "README.md") == b"hello\n"
     assert store.read_workspace_file(store.GROUND_REF, "ignored-link") is None
 
@@ -901,11 +948,26 @@ def test_config_path_user() -> None:
     assert "config.toml" in result.output
 
 
-def test_config_path_repo() -> None:
+@pytest.mark.parametrize("managed", [False, True])
+def test_config_path_repo(tmp_path: Path, managed: bool) -> None:
+    if managed:
+        _run_git(tmp_path, "init", "-q", "--template=")
     runner = CliRunner()
+    _init(runner, tmp_path)
     result = runner.invoke(main, ["config", "path", "--repo"])
-    assert result.exit_code == 0
-    assert ".vcscore" in result.output
+    assert result.exit_code == 0, result.output
+    expected = repository_path(tmp_path) / "config.toml"
+    assert Path(result.output.strip()) == expected
+    if managed:
+        assert expected.is_relative_to(Path(os.environ["VCS_CORE_HOME"]))
+        assert not (tmp_path / ".vcscore").exists()
+    else:
+        assert expected == tmp_path.resolve() / ".vcscore/config.toml"
+    project = tmp_path / "vcscore.toml"
+    project.write_text('[defaults]\ndevice = "container"\n')
+    expected.write_text('[defaults]\ndevice = "local"\n')
+    assert load_config(str(tmp_path)).defaults.device == "local"
+    assert project.read_text() == '[defaults]\ndevice = "container"\n'
 
 
 def test_config_path_project() -> None:
@@ -913,3 +975,30 @@ def test_config_path_project() -> None:
     result = runner.invoke(main, ["config", "path", "--project"])
     assert result.exit_code == 0
     assert "vcscore.toml" in result.output
+
+
+def test_status_and_log_render_installation_error_cleanly_without_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _run_git(tmp_path, "init", "-q", "--template=")
+    home = Path(os.environ["VCS_CORE_HOME"])
+    corrupt_id = "ws-" + "b" * 32
+    corrupt_root = home / "workspaces" / corrupt_id
+    corrupt_root.mkdir(parents=True, mode=0o700)
+    (home / "workspaces").chmod(0o700)
+    home.chmod(0o700)
+    (corrupt_root / "installation.json").write_text(json.dumps({"version": 1, "workspace_id": corrupt_id}) + "\n")
+    (corrupt_root / "installation.json").chmod(0o600)
+    monkeypatch.chdir(tmp_path)
+
+    for args in (["status"], ["diff"], ["log"]):
+        completed = subprocess.run(
+            [Path(sys.executable).with_name("vcs-core"), *args],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert completed.returncode != 0, completed
+        assert "Traceback" not in completed.stderr, completed
+        assert corrupt_id in (completed.stdout + completed.stderr), completed

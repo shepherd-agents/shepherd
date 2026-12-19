@@ -195,9 +195,17 @@ class OverlayDirtyError(VcsCoreError):
 class UnsupportedOverlayEntryError(VcsCoreError):
     """Overlay diff encountered a filesystem entry vcs-core cannot represent safely."""
 
+    _REPLACEMENTS = frozenset({"file-to-directory", "directory-to-file"})
+
     def __init__(self, *, path: str, kind: str) -> None:
         self.path = path
         self.kind = kind
+        if kind in self._REPLACEMENTS:
+            super().__init__(
+                f"Unsupported {kind} replacement at {path!r}. "
+                "Keep the existing path type or write the replacement at a new, non-conflicting path."
+            )
+            return
         super().__init__(
             f"Unsupported overlay filesystem entry at {path!r}: {kind}. "
             "Only regular files, directories, and overlay whiteouts are supported."
@@ -239,6 +247,27 @@ class SubstrateNotBoundError(VcsCoreError):
 
 class RefResolutionError(VcsCoreError, ValueError):
     """A commitish could not be resolved to a valid commit."""
+
+
+class MalformedRevisionHeadError(VcsCoreError, ValueError):
+    """A caller-named substrate revision head is not a well-formed Git object id.
+
+    Raised by the exact-head reads (``VcsCore.read_binding_revision`` and
+    ``VcsCore.read_trace_revision(head)``). It keeps the ``ValueError`` base the
+    Git object-id parse raised before vcs-core named this failure.
+    """
+
+
+class UnknownRevisionHeadError(VcsCoreError, KeyError):
+    """A caller-named substrate revision head names no object in the store it was read from.
+
+    Raised by the same exact-head reads. It keeps the ``KeyError`` base the Git
+    object lookup raised before vcs-core named this failure, but prints its
+    message unquoted.
+    """
+
+    def __str__(self) -> str:
+        return Exception.__str__(self)
 
 
 class SubstrateCommandError(VcsCoreError):

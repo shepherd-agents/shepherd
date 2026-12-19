@@ -52,6 +52,7 @@ class TestDeviceRegistry:
         assert device.capabilities.isolation_level == "none"
         assert device.capabilities.effect_capture == "git"
 
+    @pytest.mark.container
     def test_get_device_container(self):
         """Test getting the built-in container device."""
         device = get_device("container")
@@ -156,6 +157,7 @@ class TestDeviceContextVar:
         """Test that the default context var value is None."""
         assert get_current_device() is None
 
+    @pytest.mark.container
     def test_context_var_thread_local(self):
         """Test that context var is thread-local."""
         import threading
@@ -338,14 +340,24 @@ class TestDeviceContextCleanup:
             sandboxes = scope._sandbox_tracker._sandboxes
 
             failing_sandbox = MagicMock()
-            failing_sandbox.cleanup = MagicMock(side_effect=RuntimeError("Cleanup failed"))
-
-            with Device("local"):
+            failing_sandbox.cleanup = MagicMock(side_effect=[RuntimeError("Cleanup failed"), None])
+            good = MagicMock()
+            with pytest.raises(RuntimeError, match="Cleanup failed"), Device("local"):
                 sandboxes["failing-sandbox"] = failing_sandbox
+                sandboxes["other"] = good
+            assert sandboxes == {"failing-sandbox": failing_sandbox}
+            good.cleanup.assert_called_once()
+            scope._sandbox_tracker.cleanup()
+            assert failing_sandbox.cleanup.call_count == 2
+            assert not sandboxes
 
-            # Should not raise - cleanup errors are logged but don't propagate
-            # Sandbox should be removed from tracking even if cleanup fails
-            assert "failing-sandbox" not in sandboxes
+    @pytest.mark.skip(reason="Device nesting is now prohibited - see test_device_context_nested_raises_error")
+    def test_device_context_cleans_nested_device_sandboxes_independently(self):
+        """Nested Device contexts should clean their own sandboxes.
+
+        NOTE: This test is skipped because Device nesting is now prohibited.
+        The test_device_context_nested_raises_error test verifies this behavior.
+        """
 
     def test_device_context_uses_discard_if_no_cleanup(self):
         """Device context should use discard() if cleanup() is not available."""
@@ -369,6 +381,7 @@ class TestDeviceContextCleanup:
 class TestDeviceContextWithOptions:
     """Tests for Device context manager with kwargs."""
 
+    @pytest.mark.container
     def test_device_with_debug_creates_new_instance(self):
         """Device with debug=True should create a new device instance."""
         from shepherd_runtime.device.container import ContainerDevice

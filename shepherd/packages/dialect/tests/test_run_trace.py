@@ -316,6 +316,8 @@ def test_cli_refuses_outside_a_repo(tmp_path: Path, monkeypatch) -> None:
     result = CliRunner().invoke(main, ["run", "trace", "deadbeef"])
     assert result.exit_code == 1
     assert "not a Shepherd workspace" in result.output
+    assert "shepherd init" in result.output
+    assert not list(tmp_path.iterdir())
 
 
 # --- the driver-plugin config (W3) ---

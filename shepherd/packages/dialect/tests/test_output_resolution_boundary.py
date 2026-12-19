@@ -1,6 +1,6 @@
 """Boundary guard: product output resolution goes through the semantic TraceStore ABI, not the carrier.
 
-Pre-launch three-layer cut (`docs/engineering/v1-deferred-scope.md`, "Pre-launch trace architecture"):
+Pre-launch three-layer cut (`docs/engineering/deferred-scope.md`, "Pre-launch trace architecture"):
 the vcs-core task-trace *carrier* (layer 1 — `read_trace_revision` / `store_trace`) backs the run-level
 `runs.trace()` summary; the semantic execution **TraceStore ABI** (layer 2) owns descriptor/output
 resolution. This guard pins that the output-resolution module reaches the ABI and **never** the carrier,

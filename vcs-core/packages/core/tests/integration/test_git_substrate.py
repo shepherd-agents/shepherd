@@ -4,11 +4,13 @@ import subprocess
 import sys
 from typing import TYPE_CHECKING
 
-from vcs_core import build_builtin_substrate_context
+import pytest
+from vcs_core import InvalidRepositoryStateError, build_builtin_substrate_context
 from vcs_core._hooks import HookEvent
 from vcs_core._substrate_runtime import BuiltInRuntimeBinding
 from vcs_core.git_substrate import GitSubstrate
 from vcs_core.recording import RecordingPipeline
+from vcs_core.runtime_api import detached_core, initialize_project, repository_path
 from vcs_core.store import Store
 from vcs_core.types import EffectRecord, ScopeInfo
 from vcs_core.vcscore import VcsCore
@@ -37,7 +39,27 @@ def _init_repo(workspace: Path) -> None:
 
 
 def _init_vcscore_repo(workspace: Path) -> None:
-    Store(str(workspace / ".vcscore")).create_root_commit()
+    result = initialize_project(workspace, adoption="git-head")
+    assert result.workspace_id
+    assert not (workspace / ".vcscore").exists()
+
+
+def test_builtin_context_never_infers_checkout_from_private_storage(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    _init_vcscore_repo(tmp_path)
+    core = VcsCore.from_config(str(tmp_path))
+    assert core.workspace_id
+    assert build_builtin_substrate_context(core.store).workspace == tmp_path.resolve()
+    raw = Store.open_existing(str(repository_path(tmp_path)))
+    with pytest.raises(TypeError, match="workspace is required"):
+        build_builtin_substrate_context(raw)
+    with pytest.raises(InvalidRepositoryStateError, match="verified checkout"):
+        build_builtin_substrate_context(core.store, workspace=tmp_path.parent)
+    detached = detached_core(core.workspace_id, substrates=[])
+    with pytest.raises(InvalidRepositoryStateError, match="detached"):
+        build_builtin_substrate_context(detached.store)
+    with pytest.raises(InvalidRepositoryStateError, match="detached"):
+        detached.plan_push()
 
 
 def test_git_substrate_schema_exposed(tmp_path: Path) -> None:

@@ -2,38 +2,44 @@
 
 > Page status: release-ready
 > Source state: shipped-source
-> Applies to: Shepherd v0.3.0
-> Owner: @docs-system-owner (TBD)
-> Validation: scripts/check_shepherd_docs.py
+> Applies to: Shepherd v0.4.0
+> Owner: Shepherd maintainers
+> Validation: docs/_system/scripts/check_shepherd_docs.py
 
-*Concept. The mental model behind Shepherd. Steps live in the quickstart, signatures in the reference.*
+*Concept. Placement determines how the task runs and which restrictions the host enforces.*
 
-A **placement** decides *where* a run's body executes, and therefore whether its
-[permission grants](permissions.md) are enforced by the operating system or only recorded as
-advisory. It is a per-run choice on `workspace.run`:
+| Execution | What to rely on |
+| --- | --- |
+| Local Python or your own editor | Runs with your privileges. You control external services, costs and what you share. |
+| `ws.edit(path, text)` or `ws.edit(path, sp.FROM_CHECKOUT)` | Shepherd checks the path and contents and retains a candidate. This gives no isolation to the program that supplied the text. |
+| Managed Claude CLI | Requires a native jail. Network and credential restrictions are advisory. |
+| Managed Python | Seatbelt on macOS or Landlock on Linux enforces writable roots. An unavailable jail prevents the run. |
 
-```python
-run = workspace.run(task, bindings={...}, placement="jail")
-```
+The [quickstart](../start/index.md) needs no worker. Registering
+[instructions](tasks.md#declare-instructions) also works without a worker or
+provider. Python files require native confinement for both
+registration and execution. The [repository access guide](../guides/grant-repo-access.md)
+uses `placement="jail"` explicitly. An advisory record provides no OS
+guarantee for writes.
 
-## The three placements
+The private history for managed workspaces lives under `VCS_CORE_HOME`.
+On macOS, Seatbelt denies jailed tasks read access to that directory.
+On Linux, the Landlock policy restricts writes. Even though Shepherd leaves
+the history out of the working files and task environment, a task running
+as your user can still read files your account can access. Only run trusted code.
 
-- **`"jail"`** — run the body in the native syscall jail (macOS Seatbelt; Linux Landlock). The
-  run's writable roots are compiled from its grants and enforced by the OS: a write outside a
-  `ReadWrite`-granted root is refused at the syscall. `jail` **fails closed** — if the host
-  cannot establish a monitor, the run refuses rather than silently downgrading.
-- **`"advisory"`** — run the body in-process without a jail. Grants are **recorded but not
-  enforced by the OS**; the run's `enforcement` reads `advisory`, accurately, so a reader can never
-  mistake it for jailed. Useful as a fast dev lane on hosts without a jail.
-- **`"auto"`** (default) — use the native jail on a jail-capable host, and record advisory
-  execution otherwise. `auto` never fails closed: it degrades to advisory *visibly*.
+## Check what ran
 
-The enforcement claim in [Permissions](permissions.md) — "refused at the syscall" — holds on a
-**jailed** placement. On `advisory`, the same grant is a recorded intention, not an OS-enforced
-boundary. The run record carries which placement resolved, so the distinction is always legible
-after the fact.
+Start with `shepherd doctor` for the portable workflow. A passing result
+covers the workspace, declarations and proposals. Check other capabilities
+separately on a [supported host](../roadmap.md#host-requirements).
 
-!!! note "Scope (0.3.0)"
-    Native jail enforcement is executed on both macOS Seatbelt and Linux Landlock.
-    Placement selects the execution boundary for the workspace/Git substrate; remote and cloud
-    placements are out of this cut.
+- `shepherd doctor python` checks worker assembly and confined imports.
+  Install the interpreter explicitly with `shepherd runtime install`.
+- `shepherd doctor claude` checks the CLI and local prerequisites. The
+  optional `--probe` contacts the network and can call the model.
+
+Use `--json` on the relevant command to see individual results. An untested
+capability needs its own check. After a run, inspect `shepherd run show RUN_ID`
+for the enforcement mode and its basis. Read the [permissions](permissions.md)
+separately to see which directories the task requested.

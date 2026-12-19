@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import errno
 import json
-import os
 import socket
 from contextlib import suppress
 from dataclasses import asdict, dataclass
@@ -71,26 +70,41 @@ class SessionInfo:
     workspace: str
     started_at: float
     daemon_instance_id: str | None = None
+    process_start: str | None = None
+
+    def parameters(self, params: JsonObject | None = None) -> JsonObject:
+        """Bind each request to the observed daemon, including after a fast restart."""
+        if self.process_start is None or self.daemon_instance_id is None:
+            return params or {}
+        return {**(params or {}), "_expected_daemon": self.daemon_instance_id}
 
 
 def write_session_info(repo_path: str, info: SessionInfo) -> None:
     """Write session.json atomically."""
-    path = Path(repo_path) / SESSION_INFO_FILE
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(asdict(info), indent=2))
-    tmp.replace(path)
+    from vcs_core._posix_primitives import publish_bytes
+
+    publish_bytes(Path(repo_path) / SESSION_INFO_FILE, json.dumps(asdict(info), indent=2).encode())
 
 
 def read_session_info(repo_path: str) -> SessionInfo | None:
     """Read session.json, return None if missing or malformed."""
+    from vcs_core._posix_primitives import read_owned_file
+
     path = Path(repo_path) / SESSION_INFO_FILE
-    if not path.exists():
-        return None
     try:
-        data = json.loads(path.read_text())
-        return SessionInfo(**data)
-    except (json.JSONDecodeError, TypeError, KeyError):
+        info = SessionInfo(**json.loads(read_owned_file(path, maximum=65536)))
+    except (FileNotFoundError, ValueError, TypeError):
         return None
+    if (
+        type(info.pid) is not int
+        or not 0 < info.pid < 2**31
+        or not all(isinstance(value, str) for value in (info.workspace, info.socket_path, info.mount_path))
+        or not isinstance(info.started_at, (int, float))
+        or (info.daemon_instance_id is not None and not isinstance(info.daemon_instance_id, str))
+        or (info.process_start is not None and not isinstance(info.process_start, str))
+    ):
+        return None
+    return info
 
 
 def remove_session_info(repo_path: str) -> None:
@@ -100,12 +114,17 @@ def remove_session_info(repo_path: str) -> None:
         path.unlink()
 
 
+def session_owner_gone(info: SessionInfo) -> bool:
+    """Reclaim only a dead, zombie or provably recycled process identity."""
+    from vcs_core._lock import _holder_is_gone, _LockHolder
+
+    return _holder_is_gone(_LockHolder(info.pid, info.process_start, 0))
+
+
 def is_session_alive(repo_path: str) -> bool:
-    """Check if a session daemon is running (session.json + PID alive)."""
+    """Treat an uncertain owner as active. Never follow a recycled PID."""
     info = read_session_info(repo_path)
-    if info is None:
-        return False
-    return _pid_alive(info.pid)
+    return info is not None and not session_owner_gone(info)
 
 
 def _open_ipc_socket() -> socket.socket:
@@ -156,17 +175,6 @@ def send_request(
         return _decode_session_response(json.loads(raw))
     finally:
         sock.close()
-
-
-def _pid_alive(pid: int) -> bool:
-    """Check if a process is alive via kill(0)."""
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
 
 
 def _decode_session_response(response: object) -> SessionResponse:

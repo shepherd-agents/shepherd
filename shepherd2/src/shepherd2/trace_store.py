@@ -13,6 +13,7 @@ import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Self, cast
 
+from ._trace_connection import Mode, TraceAccessError, connection
 from .kernel.canonical import (
     ROOT_WITNESS_REF,
     ROOT_WITNESS_SCHEMA_REF,
@@ -103,15 +104,62 @@ class SQLiteTraceStore:
     """Canonical TraceStore implementation backed by SQLite."""
 
     def __init__(self, path: str | Path = ":memory:") -> None:
+        self._open(path, "writer")
+
+    @classmethod
+    def open_readonly(cls, path: str | Path) -> Self:
+        """Hold one committed, existing-only snapshot for a logical inspection."""
+        store = cls.__new__(cls)
+        store._open(path, "reader")
+        return store
+
+    @classmethod
+    def recover_existing(cls, path: str | Path) -> None:
+        """Let SQLite roll back an abandoned journal under exclusive maintenance."""
+        store = cls.__new__(cls)
+        store._open(path, "rollback")
+        store.close()
+        with cls.open_readonly(path):
+            pass
+
+    def _open(self, path: str | Path, mode: Mode) -> None:
         self.path = str(path)
         self._lock = threading.RLock()
-        self._db = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
-        self._db.row_factory = sqlite3.Row
-        self._db.execute("PRAGMA foreign_keys = ON")
-        self._create_schema()
+        self._handle = connection(self.path, mode)
+        self._closed = False
+        self._mode = mode
+        try:
+            self._db = self._handle.__enter__()
+        except (OSError, TraceAccessError) as exc:
+            raise TraceStoreError(f"Cannot open trace database: {exc}") from exc
+        try:
+            self._db.row_factory = sqlite3.Row
+            if mode == "writer":
+                self._db.execute("PRAGMA foreign_keys = ON")
+                self._create_schema()
+        except BaseException:
+            self.close()
+            raise
+
+    def snapshot_digest(self) -> str:
+        """Bind confirmation to a single committed logical snapshot under the SQLite reader lock."""
+        import hashlib
+
+        if self._mode != "reader" or self._closed:
+            raise TraceStoreError("A snapshot digest requires an open read-only trace.")
+        with self._lock:
+            digest = hashlib.sha256()
+            for statement in self._db.iterdump():
+                data = statement.encode("utf-8")
+                digest.update(len(data).to_bytes(8, "big"))
+                digest.update(data)
+            return digest.hexdigest()
 
     def close(self) -> None:
-        self._db.close()
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                self._handle.__exit__(None, None, None)
 
     def __enter__(self) -> Self:
         return self
@@ -1081,6 +1129,8 @@ class SQLiteTraceStore:
         )
 
     def _begin(self) -> None:
+        if self._mode != "writer":
+            raise TraceStoreError("Trace inspection cannot append or publish.")
         self._db.execute("BEGIN IMMEDIATE")
 
     def _next_owner_ordinal(self, trace_owner_id: TraceOwnerId) -> int:

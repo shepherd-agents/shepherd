@@ -1,23 +1,27 @@
-"""Your first agent task: a function with no body, implemented by a Claude agent.
+"""Register a task and ask Claude to propose a program.
 
-Run from an initialized workspace (`shepherd init`; `shepherd doctor claude`
-checks readiness). The agent's work is kept as a retained output for you to
-review — nothing touches your files unless you `shepherd run select` it.
+This makes a live request. In a fresh project on macOS ARM64 with CPython 3.12
+and the signed-in Claude CLI, run
+
+    shepherd init
+    shepherd doctor claude
+    python agent_task.py
+
+Review the retained proposal before selecting it. Selecting advances the managed
+workspace. Updating files in your checkout is a separate step.
 """
+
+from __future__ import annotations
 
 import shutil
 import sys
 
-from shepherd_dialect import claude_auth_status
-
 import shepherd as sp
 
-# The ask. Change it and re-run — the contract below stays the same.
 PROMPT = "a mesmerizing spinning 3D ASCII donut animation in the terminal"
 
 
-# The signature is the permission surface: the grant on `repo` is what lets the
-# agent write the bound repository (see "Permissions" in the README).
+@sp.agent
 def write_program(repo: sp.GitRepo, prompt: str, output_path: str = "program.py") -> None:
     """Write a small, self-contained Python program that does what `prompt` asks.
 
@@ -26,30 +30,48 @@ def write_program(repo: sp.GitRepo, prompt: str, output_path: str = "program.py"
     """
 
 
-if shutil.which("claude") is None:
-    sys.exit("not ready — `claude` is not on PATH; run `shepherd doctor claude`")
-_auth = claude_auth_status()
-if not _auth.ok:
-    # An expired/absent login is caught here rather than failing mid-run.
-    sys.exit(f"not ready — {_auth.detail}")
+def register_task(workspace: sp.ShepherdWorkspace) -> sp.WorkspaceTask:
+    """Register the declaration without invoking the provider."""
+    return workspace.tasks.register(write_program)
 
-with sp.open(".") as workspace:
-    workspace.tasks.register(write_program, task_id="quickstart.write_program")
-    run = workspace.run(
-        "quickstart.write_program",
-        repo=workspace.git_repo(),
-        prompt=PROMPT,
-        output_path="donut.py",
-        placement="jail",
-        runtime={"provider": "claude"},
-    )
-    output = run.output()
-    changed = ", ".join(output.changeset().changed_paths)
-    print(f"retained: {run.run_ref} wrote {changed} (nothing applied to your files)")
-    print()
-    print("run the agent's program straight from the retained output:")
-    print("  shepherd run changeset --latest --read donut.py | python3 -")
-    print()
-    print("keep it, or not:")
-    print(f"  shepherd run select {run.run_ref}")
-    print(f"  shepherd run discard {run.run_ref}")
+
+def _live_ready() -> tuple[bool, str]:
+    from shepherd_dialect import claude_auth_status
+
+    if shutil.which("claude") is None:
+        return False, "`claude` is not on PATH; run `shepherd doctor claude`"
+    auth = claude_auth_status()
+    if not auth.ok:
+        return False, auth.detail
+    return True, "ready"
+
+
+def main() -> None:
+    """Register the task and run the live Claude retained-output demo."""
+    ready, reason = _live_ready()
+    if not ready:
+        sys.exit(f"not ready — {reason}")
+
+    with sp.open(".") as workspace:
+        task = register_task(workspace)
+        run = task.run(
+            repo=workspace.git_repo(),
+            prompt=PROMPT,
+            output_path="donut.py",
+            placement="jail",
+            runtime={"provider": "claude"},
+        )
+        changed = ", ".join(run.changed_paths)
+        print(f"Workspace {workspace.ref.id} at {workspace.workspace_path}")
+        print(f"Run {run.run_ref} ({run.status}, {run.output_state}) proposes changes to {changed}")
+        print()
+        print("Review the proposed program before running any generated code.")
+        print(f"  shepherd run changeset {run.run_ref} --read donut.py")
+        print()
+        print("Choose one action after review.")
+        print(f"  shepherd run select {run.run_ref}")
+        print(f"  shepherd run discard {run.run_ref}")
+
+
+if __name__ == "__main__":
+    main()

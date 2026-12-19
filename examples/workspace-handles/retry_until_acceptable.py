@@ -37,7 +37,7 @@ def main() -> None:
             label="first",
             score=10,
             accepted=False,
-            placement="advisory",
+            placement="jail",
         )
         first_output = first.output()
         if "accepted" in candidate_text(first_output):
@@ -49,7 +49,7 @@ def main() -> None:
             label="second",
             score=90,
             accepted=True,
-            placement="advisory",
+            placement="jail",
         )
         second_output = second.output()
         if "accepted" not in candidate_text(second_output):

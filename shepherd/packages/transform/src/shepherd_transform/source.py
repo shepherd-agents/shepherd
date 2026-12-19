@@ -69,11 +69,11 @@ class SourceExtractionError(Exception):
 
 
 class SourceValidationError(Exception):
-    """Raised when task source fails transform-facing validation."""
+    """Raised when task source fails the advisory syntax checks."""
 
     def __init__(self, violations: list[str]) -> None:
         self.violations = violations
-        super().__init__(f"Source validation failed: {violations}")
+        super().__init__(f"Advisory task source checks failed: {violations}")
 
 
 class ReconstructionError(Exception):
@@ -240,7 +240,7 @@ def extract_task_with_imports(task: object) -> tuple[str, list[str]]:
 
 
 def validate_task_source(source: str, *, strict: bool = True) -> list[str]:
-    """Validate task source code for dangerous patterns."""
+    """Report selected syntax patterns. A clean result cannot establish that code is safe to run."""
     return _runtime_validate_task_source(source, strict=strict)
 
 
@@ -251,13 +251,13 @@ def reconstruct_task_class(
     *,
     validate: bool = True,
 ) -> type:
-    """Reconstruct a @task class through the transform-owned facade."""
+    """Refuse class source, including when validation is disabled."""
     with contextlib.suppress(SyntaxError):
         if _detect_task_source_shape(source) == "callable":
             raise ReconstructionError(
                 "CALLABLE_TASK_SOURCE",
                 "Function-form @task source cannot be reconstructed with reconstruct_task_class().",
-                "Use reconstruct_task() for callable-spine task source.",
+                "Use reconstruct_task() only for trusted function source.",
             )
 
     try:
@@ -280,13 +280,14 @@ def reconstruct_task(
     *,
     validate: bool = True,
 ) -> object:
-    """Reconstruct class-form or function-form @task source.
+    """Load trusted, locally supplied function-form @task source. This runs Python code.
+
+    Only supply code and imports you trust to run in the current process.
+    ``validate=True`` checks selected syntax patterns. It provides no isolation.
 
     Function-form reconstruction uses the syntax nucleus owner paths
     (`shepherd_runtime.nucleus` and `shepherd_runtime.effects`) and returns
-    the reconstructed `CallableTask` object. Class-form source is delegated
-    to `reconstruct_task_class()` for compatibility with existing transform
-    workflows.
+    the reconstructed `CallableTask` object. Class source is refused before any import or execution.
     """
     try:
         shape = _detect_task_source_shape(source)
@@ -301,7 +302,7 @@ def reconstruct_task(
     raise ReconstructionError(
         "MISSING_TASK_DECORATOR",
         "No class-form or function-form @task definition found in source.",
-        "Ensure the source includes a class or function decorated with @task.",
+        "Use trusted function source decorated with @task.",
     )
 
 
@@ -310,7 +311,7 @@ def try_reconstruct_task(
     imports: list[str] | None = None,
     extra_namespace: dict[str, Any] | None = None,
 ) -> ReconstructionResult:
-    """Attempt class-form or function-form reconstruction without throwing."""
+    """Run trusted function source in this process and return the result or error. Class source is refused."""
     try:
         task_obj = reconstruct_task(source, imports, extra_namespace)
         return ReconstructionResult(success=True, task=task_obj)
@@ -351,9 +352,9 @@ def try_reconstruct_task_class(
 def _detect_task_source_shape(source: str) -> str | None:
     tree = ast.parse(source)
     task_names = _task_decorator_names(tree)
+    if any(isinstance(node, ast.ClassDef) for node in ast.walk(tree)):
+        return "class"
     for node in tree.body:
-        if isinstance(node, ast.ClassDef) and _has_task_decorator(node.decorator_list, task_names):
-            return "class"
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and _has_task_decorator(
             node.decorator_list, task_names
         ):
@@ -422,6 +423,17 @@ def _reconstruct_callable_task(
         if violations:
             raise SourceValidationError(violations)
 
+    # Check the complete input before executing even a standard import.
+    checked_imports = []
+    for statement in imports or ():
+        try:
+            nodes = ast.parse(statement).body
+        except SyntaxError as exc:
+            raise _syntax_reconstruction_error(exc, statement) from exc
+        if len(nodes) != 1 or not isinstance(nodes[0], (ast.Import, ast.ImportFrom)):
+            raise ReconstructionError("INVALID_IMPORT", "Expected one import statement.", "Pass imports separately.")
+        checked_imports.append(statement)
+
     module_name = f"shepherd_reconstructed_{uuid.uuid4().hex[:8]}"
     module = types.ModuleType(module_name)
     module.__dict__["__builtins__"] = __builtins__
@@ -430,10 +442,9 @@ def _reconstruct_callable_task(
         with contextlib.suppress(ImportError):
             exec(imp, module.__dict__)  # noqa: S102
 
-    if imports:
-        for imp in imports:
-            with contextlib.suppress(ImportError):
-                exec(imp, module.__dict__)  # noqa: S102
+    for imp in checked_imports:
+        with contextlib.suppress(ImportError):
+            exec(imp, module.__dict__)  # noqa: S102
 
     if extra_namespace:
         module.__dict__.update(extra_namespace)
@@ -458,7 +469,7 @@ def _reconstruct_callable_task(
         raise ReconstructionError(
             "MISSING_CALLABLE_TASK_DECORATOR",
             "No function-form @task callable found in source.",
-            "Ensure the source includes a function decorated with @task, or use reconstruct_task_class() for classes.",
+            "Ensure the source includes a function decorated with @task.",
         )
     except SyntaxError as exc:
         raise _syntax_reconstruction_error(exc, source) from exc

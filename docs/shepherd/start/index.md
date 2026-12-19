@@ -1,125 +1,197 @@
-# Getting Started
+# Getting started
 
 > Page status: release-ready
 > Source state: checked-example
-> Applies to: Shepherd v0.3.0
-> Owner: @docs-system-owner (TBD)
-> Validation: docs_src/quickstart/test_world_hero.py
+> Applies to: Shepherd v0.4.0
+> Owner: Shepherd maintainers
+> Validation: docs/_src/shepherd/quickstart/test_world_hero.py
 
-*Quickstart. This is the path that runs on the installed package, offline. For the mental model, see the concepts. For exact APIs, see the reference.*
+*Quickstart. Propose a note, review it and let a second editor continue before checkout.*
 
-Run one task, get its work back as a **retained output** — a proposal held
-beside your files — inspect it, and settle it. Deterministic, keyless, no
-network.
+You need Git and CPython 3.11–3.14 on Apple Silicon or glibc Linux
+(x86-64 or ARM64). Once installed, the examples here run offline. You
+can try them without a model account, a Python worker or a privileged
+container. Other kinds of work have [additional requirements](../roadmap.md).
 
-## Install
+**Early alpha.** Start in a new project. Keep earlier stores intact.
+Workspace formats can change and there is no migration.
 
-```bash
-pip install shepherd-ai
-```
+## Prepare a workspace
 
-Shepherd requires **Python 3.11+**. OS-level grant enforcement is executed on
-both macOS (Seatbelt) and Linux (Landlock); Windows is unsupported — use WSL.
-([Platform notes](../roadmap.md#platforms-030))
-
-## Initialize a workspace
-
-Shepherd runs inside an initialized workspace. Lead with `shepherd init`:
+In a virtual environment outside the project, run the following commands.
 
 ```bash
+python -m pip install shepherd-ai
 mkdir shepherd-demo && cd shepherd-demo
-shepherd init
 ```
 
-## Run
+Save this script as `demo.py`. You choose the destination and supply the new text.
 
-Save this as `hero.py` in that directory and run `python hero.py`:
-
-```python
+```python title="demo.py"
 --8<-- "quickstart/world_hero.py:hero"
 ```
 
-What happens, in order:
-
-- `@sp.task` declares the task: a signature plus docstring — the contract a
-  provider-run agent fulfils. The `repo: sp.GitRepo` parameter is a **writable
-  workspace handle**: the signature is the permission surface, and nothing
-  else authorizes the write. (Use `sp.May[sp.GitRepo, sp.ReadOnly]` when a
-  task should only read.)
-- `with sp.open(".") as workspace:` opens the initialized workspace and closes
-  it on exit. (On an uninitialized directory it raises — run `shepherd init`
-  first.)
-- `workspace.tasks.register(write_note)` registers the task object directly —
-  no source strings, no separate id.
-- `workspace.run(write_note, repo=..., topic=..., ...)` executes it as a
-  **retained run**, passing the task's own arguments as keywords.
-  `provider: "static"` is the deterministic offline provider, so this run is
-  reproducible and free; `"claude"` runs a live sandboxed agent instead (needs
-  the `claude` CLI and auth).
-- The work does **not** touch your files. It lands as a retained output; you
-  read its changeset and contents first, then settle it — `select()`,
-  `apply()`, `release()`, or `discard()` — exactly once.
-
-## Output
-
-Executed against the shipped 0.3.0 release (this exact transcript is what the
-page's test asserts):
-
-```text
-['NOTE.txt']
-Hello from a Shepherd retained output.
-```
-
-## Inspect the record
-
-Every run leaves a durable trace you can read back from the CLI:
+Initialize the workspace **after saving the script**. Shepherd records
+the project's initial files so it can detect later edits. It adopts regular
+files, including executables, and excludes Git-ignored untracked files.
+Keep symlinks and Git submodules outside the adopted files. The text editor
+accepts one new or existing non-executable regular file in an existing
+directory, up to 1 MiB of UTF-8 without NUL bytes. It cannot delete files
+or change permissions.
 
 ```bash
-shepherd run list
-shepherd run show --latest
-shepherd run trace --latest --events
-shepherd run changeset --latest
+shepherd init
+shepherd doctor
+python demo.py
 ```
 
-You can also fetch this same demo in script form with
-`shepherd demo write quickstart > quickstart_demo.py`, and a live-agent
-variant with `shepherd demo write agent-task` (see the
-[README](https://github.com/shepherd-agents/shepherd#quickstart)).
+For a packaged starter in another fresh directory, run
+`shepherd demo write quickstart > demo.py` before `shepherd init`.
+That version proposes `SHEPHERD_QUICKSTART.txt` and prints commands
+containing the full run ID.
 
-## If it fails
+## Inspect a proposed edit
 
-- **`WorkspaceControlError` from `sp.open(".")`** — the directory is not an
-  initialized Shepherd workspace. Run `shepherd init` there first.
-- **Ran the script twice in the same directory?** The second run refuses at
-  settlement with `InvalidRepositoryStateError` — the workspace already
-  carries the first run's selected state, and re-settling an identical result
-  fails closed. Start from a fresh directory when repeating the walkthrough.
-- **Looking for `with sp.workspace(model=...): my_task(...)`?** That ambient
-  direct-call shape is on the [roadmap](../roadmap.md), not in this release — nothing
-  serves that call yet, and a task that declares repository access
-  refuses the ambient call outright (`AmbientWorldAccessRefused`), pointing
-  you here. Retained runs, as above, are the shipped path.
+Your script prints the workspace ID beside the checkout path, followed by
+the run ID. Save both IDs together outside this directory. The final lines show
+the changed paths and proposed contents.
 
-## Upgrading from 0.2.x
+```text
+('NOTE.txt',)
+Ready for review.
+```
 
-0.3.0 modernizes the task syntax; three changes matter when upgrading:
+There is still no `NOTE.txt` in your directory. The proposal lives in a
+retained output that you can read after the script exits. Replace `RUN_ID`
+with the full ID printed by the script.
 
-- **One behavior removal.** An *unannotated* parameter named `repo` is no
-  longer treated as a workspace handle — handles are keyed on the annotation
-  only. Annotate it (`repo: sp.GitRepo`) to keep it a handle, or pass an
-  ordinary value through `args={"repo": ...}` when `repo` is genuinely data.
-- **`register_source(...)` is no longer the way to define a task by hand.**
-  Write `@sp.task` and register the function object:
-  `workspace.tasks.register(fn)`. The source-text form remains for
-  machine-generated task code.
-- **Task arguments pass as keywords.** `workspace.run(task, repo=h,
-  topic="x")` replaces the `args={...}` dict; `args={...}` still works and is
-  the escape hatch when a task parameter shares a name with a run option.
+```bash
+shepherd run changeset RUN_ID --read NOTE.txt
+shepherd run show RUN_ID
+```
 
-## Next
+To continue the example, accept the proposal into the managed workspace.
 
-- [Grant a task repo access](../guides/grant-repo-access.md) — read-only /
-  read-write grants per bound repository, enforced at the OS under a jailed
-  placement.
-- [Concepts: Tasks](../concepts/tasks.md) — the mental model.
-- [Roadmap](../roadmap.md) — what ships today vs. what is ahead.
+```bash
+shepherd run select RUN_ID
+```
+
+You can also [decline the proposal](../concepts/runs.md#make-one-decision).
+Choose once per output. Selecting advances the files available to the next run.
+It leaves your checkout untouched.
+
+To check that decision after restarting, save this as `review.py` outside the
+project and run `python /path/to/review.py WORKSPACE_ID RUN_ID` in the project.
+
+```python title="review.py"
+--8<-- "quickstart/reopen.py:reopen"
+```
+
+The original run has status `retained` and its output state is now `selected`.
+Use `shepherd run show RUN_ID` and `shepherd run outputs RUN_ID` to check the
+same two facts in the shell. A second decision on the same result is refused.
+
+## Compare two proposals
+
+Try this independent example in another empty directory.
+
+```bash
+printf '%s\n' '{"theme":"light","language":"fr"}' > settings.json
+shepherd init
+```
+
+Both proposals change the theme. The first drops the language preference.
+This example explicitly keeps the second and discards the first.
+
+```python
+--8<-- "quickstart/settings.py:settings"
+```
+
+The selected settings now contain dark mode and French. The checkout
+still contains light mode. Return to the first project for the next step.
+
+## Bring your own editor
+
+Open a Python prompt in the same directory and paste the following block.
+The function takes the selected text and returns a replacement. You can
+substitute your own tool or model client for `edit`. Your application controls
+any external request and its costs. Shepherd receives only the text you submit
+and your chosen destination.
+
+```python
+--8<-- "quickstart/edit.py:edit"
+```
+
+The second run reads the accepted note and proposes `Reviewed by the team.`
+The same `repo` pins the read and submission to one selection. If the selection
+changes before submission, read it again and recompute the edit before retrying.
+Exit the prompt. Use its new ID in place of `SECOND_ID`.
+
+```bash
+shepherd run changeset SECOND_ID --read NOTE.txt
+shepherd run select SECOND_ID
+vcs-core push --dry-run
+```
+
+Preview reports the pending local change. When ready, run `vcs-core push`.
+Now `NOTE.txt` contains the second version. Running the same checkout command
+again reports zero operations.
+
+## Edit your script and run again
+
+In `demo.py`, change `Ready for review.` to `Draft ready.` and run
+`python demo.py` again. Keep this third run ID. You have two separate
+changes to review, the new note and your physical edit to `demo.py`.
+In a Python prompt, propose that local edit explicitly.
+
+```python
+--8<-- "quickstart/local_edit.py:local"
+```
+
+Exit the prompt. Inspect the proposed script before accepting it. Replace
+`DRIVER_ID` with the ID from the prompt and `THIRD_ID` with the ID for
+the note.
+
+```bash
+shepherd run changeset DRIVER_ID --read demo.py
+shepherd run select DRIVER_ID
+shepherd run apply THIRD_ID
+vcs-core push --dry-run
+```
+
+The changes touch different files, so you can combine them. After
+review, run `vcs-core push` again. The edited script stays intact.
+If you changed the same file differently in both places, [review the
+conflict](../concepts/runs.md#update-the-checkout) before retrying.
+
+## Combine two edits
+
+To explore the same decisions in a disposable project, download
+[continue_after_apply.py](https://github.com/shepherd-agents/shepherd/blob/main/examples/workspace-handles/continue_after_apply.py)
+outside your managed workspace. Run it in the same Python environment.
+
+```bash
+python -I continue_after_apply.py
+```
+
+The example starts two proposals from the same files, attempts an
+overlapping change and continues in a new process. Follow the run IDs
+it prints. The project's original `keep.txt` stays unchanged.
+
+| Decision | What the next run sees | New files in the checkout |
+| --- | --- | --- |
+| Propose two edits on the original files | Neither proposal yet | None |
+| Select the first result | `A.txt` | None |
+| Apply the second result | `A.txt` and `B.txt` | None |
+| Reopen, read both files and select the third result | Both inputs and `C.txt` containing `AB` | None |
+| Preview with `vcs-core push --dry-run` | The same three files | None |
+| Write with `vcs-core push` | The same three files | `A.txt`, `B.txt`, `C.txt` |
+
+Add `--prepared` after [setting up the worker](../guides/grant-repo-access.md)
+to repeat the example with jailed Python tasks.
+
+## Continue
+
+- [Declare a task](../concepts/tasks.md) to delegate an edit to Claude.
+- [Grant repository access](../guides/grant-repo-access.md) to run Python on two directories.
+- [Review and settle runs](../concepts/runs.md) to inspect the files, handle conflicts and recover interrupted work.

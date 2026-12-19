@@ -82,7 +82,9 @@ def wheel_members(wheel: Path) -> set[str]:
 
 def create_installed_env(root: Path) -> InstalledVcsCoreEnv:
     """Create an isolated virtual environment for installed-wheel tests."""
-    builder = venv.EnvBuilder(with_pip=True, system_site_packages=False)
+    # Match `python -m venv` on POSIX: copied standalone interpreters can lose
+    # their relative libpython lookup. Symlinks preserve the installed runtime.
+    builder = venv.EnvBuilder(with_pip=True, system_site_packages=False, symlinks=os.name != "nt")
     builder.create(root)
     bin_dir = root / ("Scripts" if os.name == "nt" else "bin")
     executable_name = "vcs-core.exe" if os.name == "nt" else "vcs-core"

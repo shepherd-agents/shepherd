@@ -49,6 +49,7 @@ from typing import TYPE_CHECKING, Any, TypeVar, overload
 
 from shepherd_core.errors import StepExecutionError, StepOutputError
 from shepherd_core.provider import DefaultProviderRuntime
+from shepherd_core.schema import SINGLE_OUTPUT_KEY
 from shepherd_core.types import ProviderBinding
 
 from ..sync import run_sync
@@ -68,7 +69,6 @@ from .metadata import (
 from .mock import (
     mock_execute_from_schema,
 )
-from .output import SINGLE_OUTPUT_KEY
 from .output import return_type_to_output_schema as _return_type_to_output_schema
 from .parsing import (
     coerce_step_value,

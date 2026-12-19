@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pygit2
 import pytest
+from vcs_core import UnsupportedOverlayEntryError
 from vcs_core.git_store import (
     build_dual_tree,
     build_effect_meta_tree,
@@ -45,6 +46,26 @@ def test_build_tree_incremental(tmp_path) -> None:
     tree = repo.get(updated)
     assert repo.get(tree["a.py"].id).data == b"v2"
     assert repo.get(tree["b.py"].id).data == b"v1"
+
+
+@pytest.mark.parametrize(
+    ("initial", "target", "kind"),
+    [
+        ("nested/data", "nested/data/item", "file-to-directory"),
+        ("nested/data/item", "nested/data", "directory-to-file"),
+    ],
+)
+def test_tree_rejects_type_replacement_before_writing_other_objects(tmp_path, initial, target, kind) -> None:
+    repo = pygit2.init_repository(str(tmp_path / "repo"), bare=True)
+    base = build_tree(repo, None, [(initial, b"original")])
+    for changes in ([(target, b"new")], [(initial, None), (target, b"new")], [(target, b"new"), (initial, None)]):
+        with pytest.raises(UnsupportedOverlayEntryError, match=kind) as error:
+            build_tree(repo, base, [("a", b"unrelated"), *changes])
+        assert error.value.path == "nested/data"
+        assert repo.get(pygit2.hash(b"unrelated")) is None
+        assert repo[base][initial].data == b"original"
+    updated = build_tree(repo, base, [(initial, b"ordinary")])
+    assert repo[updated][initial].data == b"ordinary"
 
 
 def test_build_tree_delete(tmp_path) -> None:

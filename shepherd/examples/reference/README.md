@@ -15,9 +15,8 @@ maintaining advanced runtime paths.
 
 *More reference examples will be added based on user feedback.*
 
-## See Also
+## See also
 
-- `shepherd/examples/tutorials/syntax_nucleus.py` — current offline first-run path
-- `shepherd/examples/tutorials/` — tutorial migration inventory
-- `shepherd/examples/scenarios/` — legacy complete workflow inventory
-- `docs/guides/` — guide index and migration references
+- [Current public examples](../../../examples/README.md)
+- [Tutorial inventory](../tutorials/README.md)
+- [Historical scenarios](../scenarios/README.md)

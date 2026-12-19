@@ -14,6 +14,8 @@ import sys
 import textwrap
 from pathlib import Path
 
+import pytest
+
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _EXAMPLES = _REPO_ROOT / "examples" / "workspace-handles"
 
@@ -34,7 +36,7 @@ _ROUND_TRIP = textwrap.dedent(
         register_candidate_task(ws)
         repo = seed_selected_workspace(ws)
         task = ws.tasks.task(CANDIDATE_TASK_ID)
-        run = task.run(repo=copy_git_repo(repo), args={{"label": "only", "score": 1}}, placement="advisory")
+        run = task.run(repo=copy_git_repo(repo), args={{"label": "only", "score": 1}}, placement="jail")
         output = run.output()                      # seal + retain
         assert output.state == "unconsumed", output.state
         result = ws.select(output)                 # select
@@ -43,6 +45,9 @@ _ROUND_TRIP = textwrap.dedent(
         print("ROUND_TRIP_OK")
     """
 ).format(examples=str(_EXAMPLES))
+
+
+pytestmark = [pytest.mark.prepared_native, pytest.mark.workspace_native_jail]
 
 
 def test_seal_retain_select_round_trips_with_flag_absent() -> None:

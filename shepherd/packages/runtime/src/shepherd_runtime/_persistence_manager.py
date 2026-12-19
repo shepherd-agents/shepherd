@@ -15,7 +15,7 @@ from .effects import compose_effect_registry
 if TYPE_CHECKING:
     from shepherd_core.effects import EffectTypeRegistry
 
-    from shepherd_runtime.scope_types import EffectLayerLike
+    from ._persistence_layers import EffectLayer
 
 logger = logging.getLogger(__name__)
 
@@ -113,7 +113,7 @@ class PersistenceManager:
         logger.debug("Started stream %s", stream_id)
         return stream_id
 
-    def append_layer(self, layer: EffectLayerLike) -> int:
+    def append_layer(self, layer: EffectLayer) -> int:
         if self._stream_writer is None:
             raise RuntimeError("No active stream. Call start_stream() first.")
         return self._stream_writer.append(layer)
@@ -148,12 +148,12 @@ class PersistenceManager:
         logger.debug("Closed stream %s with %d effects", final_metadata.stream_id, final_metadata.effect_count)
         return final_metadata
 
-    def read_stream(self, stream_id: str) -> list[EffectLayerLike]:
+    def read_stream(self, stream_id: str) -> list[EffectLayer]:
         stream_path = self.streams_dir / f"{stream_id}.jsonl"
         reader = StreamReader(stream_path, registry=self.registry)
         return reader.read_all()
 
-    def read_latest_stream(self) -> list[EffectLayerLike]:
+    def read_latest_stream(self) -> list[EffectLayer]:
         if self._index is None:
             self._index = StreamIndex.load(self.index_path)
 
@@ -163,7 +163,7 @@ class PersistenceManager:
 
         return self.read_stream(latest.stream_id)
 
-    def read_stream_chain(self, stream_id: str | None = None) -> list[EffectLayerLike]:
+    def read_stream_chain(self, stream_id: str | None = None) -> list[EffectLayer]:
         if self._index is None:
             self._index = StreamIndex.load(self.index_path)
 
@@ -183,7 +183,7 @@ class PersistenceManager:
             chain.append(current.stream_id)
             current = self._index.get_stream(current.continues_from) if current.continues_from else None
 
-        all_layers: list[EffectLayerLike] = []
+        all_layers: list[EffectLayer] = []
         for stream_id_value in reversed(chain):
             layers = self.read_stream(stream_id_value)
             all_layers.extend(layers)

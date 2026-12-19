@@ -19,12 +19,12 @@ from shepherd_runtime.task.source_validation import SourceValidationError
 
 from .markers import TaskRef
 from .metadata import TaskMetadata, strip_none_from_type
-from .secure import SecurityError, secure_reconstruct_task_class
+from .secure import SecurityError
 
 
 @dataclass(frozen=True)
 class TaskRefReconstructionPolicy:
-    """Caller-owned policy for rehydrating TaskRef source strings."""
+    """Legacy import preferences never enable source reconstruction."""
 
     allowed_imports: frozenset[str] = frozenset()
 
@@ -60,19 +60,6 @@ def _task_ref_output_kind(field_type: Any) -> Literal["single", "list"] | None:
     return None
 
 
-def _task_ref_output_schema(kind: Literal["single", "list"]) -> dict[str, Any]:
-    item_schema = {
-        "type": "string",
-        "description": (
-            "Raw Python source for exactly one @task class. "
-            "Return source only, without Markdown fences or surrounding prose."
-        ),
-    }
-    if kind == "single":
-        return dict(item_schema)
-    return {"type": "array", "items": item_schema}
-
-
 def generate_output_schema(meta: TaskMetadata) -> dict[str, Any] | None:
     """Generate a JSON schema for structured output extraction."""
     if not meta.outputs:
@@ -86,9 +73,8 @@ def generate_output_schema(meta: TaskMetadata) -> dict[str, Any] | None:
         inner_type = strip_none_from_type(field_info.inner_type)
         task_ref_kind = _task_ref_output_kind(field_info.inner_type)
         if task_ref_kind is not None:
-            schema = _task_ref_output_schema(task_ref_kind)
-        else:
-            schema = type_to_json_schema(inner_type)
+            raise TaskRefOutputError(name, "Legacy class reconstruction is disabled. Use a string output for review.")
+        schema = type_to_json_schema(inner_type)
 
         merge_schema_defs(schema, all_defs, field_name=name, context="output fields")
 
@@ -187,12 +173,8 @@ def rehydrate_task_source(
     *,
     taskref_policy: TaskRefReconstructionPolicy | None = None,
 ) -> type:
-    """Rehydrate raw task source under the current local reconstruction policy."""
-    resolved_policy = taskref_policy or TaskRefReconstructionPolicy()
-
-    if resolved_policy.is_allowlisted:
-        return secure_reconstruct_task_class(source, allowed_imports=resolved_policy.allowed_imports)
-    return secure_reconstruct_task_class(source)
+    """Refuse legacy class reconstruction, including cached or provider-authored source."""
+    raise SecurityError("Legacy class reconstruction is disabled.")
 
 
 def _reconstruct_task_output(raw_value: Any, field_name: str, taskref_policy: TaskRefReconstructionPolicy) -> type:

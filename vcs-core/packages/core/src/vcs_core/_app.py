@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -32,6 +32,7 @@ from vcs_core._fork_hints import ForkHints
 from vcs_core._projection_store import TERMINAL_SCOPE_STATUSES
 from vcs_core._query_readiness import ReadinessRequest
 from vcs_core._recovery_inventory import scope_ref_recovery_classification
+from vcs_core._workspace_external import ExternalWorkspace
 from vcs_core._workspace_external_state import (
     ExternalStateBlocker,
     ExternalWorkspaceStateError,
@@ -139,6 +140,7 @@ class AppCommandBlocked(AppError):  # noqa: N818 - matches product vocabulary in
 
     command: str
     blockers: tuple[AppBlocker, ...]
+    pending_plan: MaterializationPlan | None = None
 
 
 @dataclass
@@ -283,6 +285,25 @@ class ScopeIndex:
             raise AppScopeTerminalState(name=name, status=entry.status, ref=entry.ref)
 
 
+def configured_core(workspace_path: str) -> VcsCore:
+    """Map configuration refusals at the app boundary without exposing arbitrary configuration values."""
+    import tomllib
+    from pydantic import ValidationError
+
+    from vcs_core.discovery import SubstrateResolutionError
+
+    try:
+        return VcsCore.from_config(workspace_path)
+    except SubstrateResolutionError as exc:
+        raise AppRepositoryError(
+            f"Cannot resolve configured bindings. Review vcscore.toml and installed drivers. {exc}"
+        ) from exc
+    except (tomllib.TOMLDecodeError, ValidationError, UnicodeDecodeError) as exc:
+        raise AppRepositoryError(
+            "Invalid configuration. Check vcscore.toml and local config.toml before retrying."
+        ) from exc
+
+
 class VcsCoreApp:
     """Internal domain service for control-plane command semantics."""
 
@@ -302,6 +323,42 @@ class VcsCoreApp:
 
     @classmethod
     @contextmanager
+    def checkout(cls, workspace: str = ".") -> Iterator[VcsCoreApp]:
+        """Resolve owners from pending work before reading any current execution configuration."""
+        from vcs_core._effect_coverage import classified
+        from vcs_core._project_storage import file_control_core
+
+        mg = file_control_core(os.path.abspath(workspace))
+        if mg.workspace_id is None or any(
+            not classified(effect.metadata, files_only=True) for effect in mg.store.walk_pending()
+        ):
+            with cls.open_existing(workspace) as app:
+                yield app
+            return
+        mg.begin_maintenance()
+        try:
+            yield cls(mg=mg, mode=AppOpenMode.CONTROL, scope_index=_build_scope_index(mg, restore=False))
+        finally:
+            mg.end_control()
+
+    @classmethod
+    @contextmanager
+    def inspect_existing(cls, workspace: str = ".") -> Iterator[VcsCoreApp]:
+        """Use the verified store and never activate, recover, or provision a carrier."""
+        from vcs_core._project_storage import file_control_core
+
+        try:
+            mg = file_control_core(os.path.abspath(workspace))
+        except FileNotFoundError as exc:
+            raise AppRepositoryError("not a vcs-core repository. Run `vcs-core init` first.") from exc
+        mg.begin_inspection()
+        try:
+            yield cls(mg=mg, mode=AppOpenMode.CONTROL, scope_index=_build_scope_index(mg, restore=False))
+        finally:
+            mg.end_control()
+
+    @classmethod
+    @contextmanager
     def open_existing(
         cls,
         workspace: str = ".",
@@ -313,7 +370,7 @@ class VcsCoreApp:
     ) -> Iterator[VcsCoreApp]:
         workspace_path = os.path.abspath(workspace)
         try:
-            mg = VcsCore.from_config(workspace_path)
+            mg = configured_core(workspace_path)
         except FileNotFoundError as exc:
             raise AppRepositoryError("not a vcs-core repository. Run `vcs-core init` first.") from exc
         except InvalidRepositoryStateError as exc:
@@ -514,7 +571,32 @@ class VcsCoreApp:
         blockers.extend(self._scope_index.live_scope_blockers)
         return _dedupe_blockers(_sort_blockers(blockers))
 
+    def _interrupted_push(
+        self, blockers: tuple[AppBlocker, ...]
+    ) -> tuple[tuple[AppBlocker, ...], MaterializationPlan | None]:
+        kinds = {"dirty_push", "materialization_recovery"}
+        if not any(blocker.kind in kinds for blocker in blockers):
+            return blockers, None
+        plan = self._mg._materialization.inspect_interrupted_push()
+        if plan is None:
+            return blockers, None
+        facts = plan.recovery
+        detail = f"Interrupted push ({facts['verdict']}). {facts['diagnostic']}"
+        projected = tuple(
+            replace(blocker, detail=detail, hint=str(facts["next_action"])) if blocker.kind in kinds else blocker
+            for blocker in blockers
+        )
+        return projected, plan
+
     def push(self, *, dry_run: bool = False, up_to: str | None = None) -> PushResult:
+        if dry_run and self._mg.store._inspection:
+            from vcs_core._workspace_assessment import active_session
+
+            item = self._mg.store._installation
+            if item is not None and active_session(item):
+                raise AppRepositoryError(
+                    "Another session is active or ownership is uncertain. Close the owning session before preview or push."
+                )
         blockers = list(self.push_blockers())
         if up_to is not None:
             blockers.append(
@@ -527,11 +609,15 @@ class VcsCoreApp:
             )
         blockers_tuple = _dedupe_blockers(_sort_blockers(blockers))
         if blockers_tuple:
-            raise AppCommandBlocked(command="push", blockers=blockers_tuple)
+            blockers_tuple, interrupted = self._interrupted_push(blockers_tuple)
+            raise AppCommandBlocked(command="push", blockers=blockers_tuple, pending_plan=interrupted)
         try:
             return PushResult(plan=self._mg.push(dry_run=dry_run, up_to=up_to), dry_run=dry_run)
         except ExternalWorkspaceStateError as exc:
             raise AppCommandBlocked(command="push", blockers=_physical_workspace_blockers(exc.blockers)) from exc
+        except InvalidRepositoryStateError as exc:
+            blocker = AppBlocker(kind="physical_workspace", subject="workspace", detail=str(exc))
+            raise AppCommandBlocked(command="push", blockers=(blocker,)) from exc
         except MaterializationPreflightError as exc:
             raise AppCommandBlocked(command="push", blockers=_materialization_preflight_blockers(exc.blockers)) from exc
         except (
@@ -595,32 +681,41 @@ class VcsCoreApp:
 
     def repo_status(self, *, current_scope: str | None = None) -> RepoStatusSummary:
         status = self._mg.status()
-        blockers = self.push_blockers()
-        pending_plan = None
-        # T4a: push admission compares worktree against GROUND_REF (where
-        # pending substrate-aware changes live before push) rather than
-        # MATERIALIZED_REF (which only advances on push). Pre-T4a
-        # comparison against MATERIALIZED_REF wrongly rejected push after
-        # Python-tier capture committed to ground but before push
-        # advanced MATERIALIZED_REF.
-        from vcs_core.store import GROUND_REF
-
-        workspace_blockers = external_workspace_blockers(
-            self._mg.store,
-            Path(self._mg.store.repo_path).parent,
-            is_path_admitted=self._external_workspace_path_admitted,
-            reference=GROUND_REF,
+        blockers, pending_plan = self._interrupted_push(self.push_blockers())
+        # When the checkout has a different selected revision, only the frozen
+        # assessment can recognise exact target matches and verified deletions.
+        workspace = Path(self._mg._workspace)
+        external = ExternalWorkspace(workspace)
+        workspace_blockers = tuple(
+            ExternalStateBlocker(blocker.path, blocker.reason) for blocker in external.git_index_blockers()
         )
+        if not blockers and external.git_workspace is None and not status.local_changes:
+            from vcs_core._workspace_materialization import read_checkpoint_identity
+
+            _, checkpoint = read_checkpoint_identity(self._mg.store._repo)
+            identity = checkpoint["identity"]
+            assert isinstance(identity, dict)
+            selected = self._mg._selected_workspace_tree()
+            if selected is None or selected.head == identity["head"]:
+                workspace_blockers = external_workspace_blockers(
+                    self._mg.store, workspace, is_path_admitted=self._external_workspace_path_admitted
+                )
         if workspace_blockers:
             blockers = _dedupe_blockers(_sort_blockers((*blockers, *_physical_workspace_blockers(workspace_blockers))))
         if not blockers:
-            assessment = self._mg.assess_push()
-            pending_plan = assessment.planned.plan
-            blockers = _dedupe_blockers(
-                _sort_blockers((*blockers, *_materialization_preflight_blockers(assessment.preflight_blockers)))
-            )
+            try:
+                assessment = self._mg.assess_push()
+            except ExternalWorkspaceStateError as exc:
+                blockers = _physical_workspace_blockers(exc.blockers)
+            except (RuntimeError, ValueError, OSError) as exc:
+                blockers = (AppBlocker(kind="physical_workspace", subject="workspace", detail=str(exc)),)
+            else:
+                pending_plan = assessment.planned.plan
+                blockers = _dedupe_blockers(
+                    _sort_blockers(_materialization_preflight_blockers(assessment.preflight_blockers))
+                )
         return RepoStatusSummary(
-            workspace=str(Path(self._mg.store.repo_path).parent),
+            workspace=str(Path(self._mg._workspace)),
             local_changes=status.local_changes,
             commits_ahead=status.commits_ahead,
             live_scopes=self._scope_index.entries,
@@ -748,7 +843,7 @@ def _render_blocked(subject: str, blockers: tuple[AppBlocker, ...]) -> tuple[int
     return 1, tuple(lines)
 
 
-def _build_scope_index(mg: VcsCore) -> ScopeIndex:
+def _build_scope_index(mg: VcsCore, *, restore: bool = True) -> ScopeIndex:
     snapshot = mg.store.require_scope_registry_projection()
     entries_by_ref = snapshot.entries_by_ref
     scopes_by_ref: dict[str, ScopeInfo] = {GROUND_REF: mg.ground}
@@ -772,7 +867,13 @@ def _build_scope_index(mg: VcsCore) -> ScopeIndex:
             parent_name = names_by_ref[entry.parent_ref]
             try:
                 existing = mg.lookup_scope(entry.name)
-                if existing is None:
+                if existing is None and not restore:
+                    # Inspection and file-only checkout report live scopes
+                    # without acquiring handles or changing execution context.
+                    if not mg.store.ref_exists(entry.ref):
+                        raise StaleScopeError(f"Scope ref missing: {entry.ref}")
+                    scope = mg.store.scope_info_from_registry_entry(entry)
+                elif existing is None:
                     scope = mg.restore_scope(
                         name=entry.name,
                         ref=entry.ref,
@@ -936,7 +1037,12 @@ def _physical_workspace_blockers(blockers: tuple[ExternalStateBlocker, ...]) -> 
             kind="physical_workspace",
             subject=blocker.path,
             detail=f"Physical workspace path {blocker.path!r} is not cleanly adopted ({blocker.reason}).",
-            hint="Run `vcs-core init --adopt git-head --all` or `vcs-core init --adopt worktree --all` after cleaning the workspace.",
+            hint=(
+                "Resolve this staged or intent-to-add Git entry before retrying. Your index is unchanged."
+                if blocker.reason in {"git-index-dirty", "git-intent-to-add"}
+                else "Review new or modified local files and explicitly include the edits you want in the selected state. "
+                "Preserve other work outside the project before retrying."
+            ),
         )
         for blocker in blockers
     )
@@ -957,7 +1063,7 @@ def _blocker_from_exception(exc: BaseException) -> AppBlocker:
             kind="dirty_push",
             subject=exc.session_id,
             detail=str(exc),
-            hint="Run `vcs-core recover-materialization --mode repair` before mutating or materializing.",
+            hint="Inspect the original push with `vcs-core status` before choosing a recovery action.",
         )
     if isinstance(exc, InterruptedLifecycleError):
         return AppBlocker(

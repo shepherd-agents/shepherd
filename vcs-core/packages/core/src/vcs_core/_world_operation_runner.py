@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from vcs_core._errors import InvalidRepositoryStateError
+from vcs_core._publication_ownership import publication_owned
 
 if TYPE_CHECKING:
     from vcs_core._world_operation_builder import PreparedWorldOperation
@@ -30,7 +31,9 @@ class WorldOperationRunner:
 
     def __init__(self, manager: WorldStorageManager) -> None:
         self._manager = manager
+        self._publication_ownership = manager._publication_ownership
 
+    @publication_owned
     def publish_prepared_world(self, prepared: PreparedWorldOperation) -> WorldOperationResult:
         """Create, publish, and close one prepared world operation with durable journal states."""
         prepared.require_candidate_tuples()
@@ -111,7 +114,11 @@ class WorldOperationRunner:
 
     def _fail_open_operation(self, operation_id: str, exc: Exception) -> None:
         with contextlib.suppress(InvalidRepositoryStateError, KeyError, TypeError, ValueError):
-            self._manager.fail_operation_journal(operation_id, error=str(exc))
+            status = self._manager.read_operation_journal(operation_id).tip.payload["status"]
+            # Finalized intent is recoverable. In particular, an exception from CAS
+            # can mean a lost success response; never turn that into terminal failure.
+            if status in {"opened", "prepared"}:
+                self._manager.fail_operation_journal(operation_id, error=str(exc))
 
     def _journal_family(self, operation_id: str) -> str:
         for family in ("closed", "archived", "open"):

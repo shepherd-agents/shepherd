@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import struct
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -328,9 +329,7 @@ def test_daemon_child_exits_nonzero_when_run_crashes(workspace: Path, monkeypatc
 
     monkeypatch.setattr("vcs_core._session.os.fork", lambda: 0)
     monkeypatch.setattr("vcs_core._session.os.setsid", lambda: None)
-    monkeypatch.setattr("vcs_core._session.os.open", lambda path, flags, mode=0o777: 3)
     monkeypatch.setattr("vcs_core._session.os.dup2", lambda src, dst: None)
-    monkeypatch.setattr("vcs_core._session.os.close", lambda fd: None)
     monkeypatch.setattr("vcs_core._session.sys.stdin", fake_stdio)
     monkeypatch.setattr("vcs_core._session.sys.stdout", fake_stdio)
     monkeypatch.setattr("vcs_core._session.sys.stderr", fake_stdio)
@@ -352,9 +351,7 @@ def test_daemon_child_exits_zero_when_run_returns_cleanly(workspace: Path, monke
 
     monkeypatch.setattr("vcs_core._session.os.fork", lambda: 0)
     monkeypatch.setattr("vcs_core._session.os.setsid", lambda: None)
-    monkeypatch.setattr("vcs_core._session.os.open", lambda path, flags, mode=0o777: 3)
     monkeypatch.setattr("vcs_core._session.os.dup2", lambda src, dst: None)
-    monkeypatch.setattr("vcs_core._session.os.close", lambda fd: None)
     monkeypatch.setattr("vcs_core._session.sys.stdin", fake_stdio)
     monkeypatch.setattr("vcs_core._session.sys.stdout", fake_stdio)
     monkeypatch.setattr("vcs_core._session.sys.stderr", fake_stdio)
@@ -404,6 +401,13 @@ def test_daemon_connection_renders_app_errors_for_ipc(workspace: Path) -> None:
 
         def sendall(self, data: bytes) -> None:
             self.sent += data
+
+        def getsockopt(self, level: int, option: int, length: int) -> bytes:
+            # Present same-user peer credentials on Linux, like the real IPC socket.
+            del level, option
+            credentials = struct.pack("3i", os.getpid(), os.getuid(), os.getgid())
+            assert length == len(credentials)
+            return credentials
 
     daemon = SessionDaemon(str(workspace))
 

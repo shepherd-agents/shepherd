@@ -188,7 +188,8 @@ class SandboxTracker:
         """Clean up all registered sandboxes.
 
         Called during scope exit to unmount overlays and delete temp directories.
-        Errors are logged but don't prevent cleanup of other sandboxes.
+        Failed owners stay tracked for another attempt. Errors do not prevent
+        cleanup of other sandboxes.
         """
         for sandbox_id, sandbox in list(self._sandboxes.items()):
             try:
@@ -201,7 +202,9 @@ class SandboxTracker:
                     logger.debug("Discarded sandbox %s", sandbox_id)
             except Exception as e:  # noqa: BLE001
                 logger.warning("Sandbox cleanup failed for %s: %s", sandbox_id, e)
-        self._sandboxes.clear()
+            else:
+                if self._sandboxes.get(sandbox_id) is sandbox:
+                    del self._sandboxes[sandbox_id]
 
     def __repr__(self) -> str:
         return f"SandboxTracker(sandboxes={len(self._sandboxes)}, has_parent={self._parent is not None})"

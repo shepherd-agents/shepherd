@@ -9,6 +9,8 @@ reasoning.
 
 from __future__ import annotations
 
+from typing import cast
+
 from shepherd_runtime.effects._match_model import FieldPredicate, KindPattern, Node, Subset
 
 _SUPPORTED_POSITIVE_FIELD_OPS = {"eq", "in", "is_none", "is_not_none"}
@@ -82,8 +84,9 @@ def match_is_empty(node: Node) -> Subset:
         return Subset.Unknown
     if node.tag == "or":
         saw_unknown = False
-        for term in node.args:
-            result = match_is_empty(term)  # type: ignore[arg-type]
+        # An or node holds child Nodes; other tags use the heterogeneous Node.args slots differently.
+        for term in cast("tuple[Node, ...]", node.args):
+            result = match_is_empty(term)
             if result is Subset.No:
                 return Subset.No
             if result is Subset.Unknown:
@@ -330,7 +333,8 @@ def _field_disjoint(left: FieldPredicate, right: FieldPredicate) -> bool:
     if left.name != right.name:
         return False
     if left.op == "eq" and right.op == "eq":
-        return left.value != right.value
+        # Match reasoning treats equality-field comparisons as booleans; the operands remain heterogeneous.
+        return cast("bool", left.value != right.value)
     if left.op == "eq" and right.op == "in":
         return left.value not in right.value
     if left.op == "in" and right.op == "eq":

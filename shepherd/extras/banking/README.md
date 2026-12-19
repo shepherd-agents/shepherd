@@ -10,11 +10,10 @@ This package provides banking-specific functionality for AI agents:
 - **Tasks**: Pre-built tasks for transfers and balance queries
 - **Effects**: Domain-specific effects for audit trails
 
-## Installation
+## Source checkout
 
-```bash
-pip install shepherd-banking
-```
+These domain examples are available in the [contributor workspace](../../../CONTRIBUTING.md)
+and are outside the `shepherd-ai` 0.4.0 distribution.
 
 ## Quick Start
 

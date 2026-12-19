@@ -552,3 +552,106 @@ def test_world_operation_runner_keeps_published_world_recoverable_after_bookkeep
 
     assert [action.code for action in recovery.actions] == ["operation_completed"]
     assert manager.read_operation_journal("op-post-publish-fail", family="closed").tip.payload["status"] == "closed"
+
+
+@pytest.mark.parametrize(("advance", "later"), [(False, False), (True, False), (True, True)])
+def test_advance_exception_keeps_exact_intent_recoverable_after_reopen(tmp_path, monkeypatch, advance, later):
+    """A lost CAS response must not make the committed operation unrecoverable."""
+    manager = _manager(tmp_path)
+    initial_head = _bootstrap_workspace(manager)
+    initial = manager.create_unsafe_world(
+        snapshot=WorldSnapshot(
+            (manager.substrate_head("store_workspace", binding="workspace", head=initial_head, role="r"),)
+        ),
+        transition=_transition("op-initial"),
+        operation_final=_bootstrap_operation_final(manager, "op-initial", initial_head),
+    )
+    assert _publish_world(manager, ref=DEFAULT_GROUND_REF, world_oid=initial, expected_oid=None)
+
+    def next_operation(operation_id, world, parent, n):
+        bundle = manager.create_prepared_json_candidate_bundle(
+            "store_workspace",
+            operation_id=operation_id,
+            binding="workspace",
+            payload={"schema": "example/workspace", "n": n},
+            parents=(parent,),
+        )
+        return _prepared_candidate_operation(
+            manager=manager,
+            operation_id=operation_id,
+            input_world_oid=world,
+            snapshot=WorldSnapshot(
+                (manager.substrate_head("store_workspace", binding="workspace", head=bundle.candidate.head, role="r"),)
+            ),
+            candidate=bundle.candidate,
+            selection=CandidateSelection.from_bundle(bundle),
+        )
+
+    prepared = next_operation("op-lost-response", initial, initial_head, 43)
+    actual_advance = manager.advance_publication
+
+    def interrupted_advance(publication):
+        if advance:
+            assert actual_advance(publication)
+        raise OSError("injected failure at authority advancement")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "advance_publication", interrupted_advance)
+        with pytest.raises(OSError, match="authority advancement"):
+            WorldOperationRunner(manager).publish_prepared_world(prepared)
+    tip = manager.read_operation_journal("op-lost-response").tip.payload
+    assert tip["status"] == "publishing"
+    operation_world = tip["world_oid"]
+    assert manager.read_world(DEFAULT_GROUND_REF).oid == (operation_world if advance else initial)
+    expected_selected = operation_world
+    if later:
+        head = manager.read_world(operation_world).snapshot.head_for("workspace").head
+        result = WorldOperationRunner(manager).publish_prepared_world(
+            next_operation("op-later", operation_world, head, 44)
+        )
+        assert result.published
+        expected_selected = result.world_oid
+
+    reopened = _manager(tmp_path)
+    recovery = complete_committed_operation(reopened, "op-lost-response")
+    assert recovery.ok
+    assert reopened.read_world(DEFAULT_GROUND_REF).oid == expected_selected
+    closed = reopened.read_operation_journal("op-lost-response", family="closed").tip.payload
+    assert closed["status"] == "closed"
+    assert closed["world_oid"] == operation_world
+
+
+def test_git_failure_after_selecting_world_is_not_a_clean_cas_loss(tmp_path, monkeypatch):
+    """A real successful ref update followed by an error keeps publication intent recoverable."""
+    import subprocess
+
+    manager = _manager(tmp_path)
+    prepared = OperationFinalBuilder("late-git-error").build_prepared(
+        operation_kind="test",
+        target_ref=DEFAULT_GROUND_REF,
+        input_world_oid=None,
+        snapshot=WorldSnapshot(()),
+        parents=(),
+        transition={"schema": WORLD_TRANSITION_SCHEMA, "operation_id": "late-git-error", "parent_worlds": []},
+    )
+    run = subprocess.run
+    observed = []
+
+    def update_then_fail(argv, **kwargs):
+        result = run(argv, **kwargs)
+        if argv[:3] == ["git", "update-ref", DEFAULT_GROUND_REF]:
+            assert result.returncode == 0
+            observed.append(argv[3])
+            return subprocess.CompletedProcess(argv, 1, result.stdout, "late Git failure")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "run", update_then_fail)
+        with pytest.raises(InvalidRepositoryStateError, match="outcome uncertain"):
+            WorldOperationRunner(manager).publish_prepared_world(prepared)
+    assert observed == [manager.read_world(DEFAULT_GROUND_REF).oid]
+    assert manager.read_operation_journal("late-git-error").tip.payload["status"] == "publishing"
+    reopened = _manager(tmp_path)
+    assert complete_committed_operation(reopened, "late-git-error").ok
+    assert reopened.read_operation_journal("late-git-error", family="closed").tip.payload["status"] == "closed"
+    assert reopened.read_world(DEFAULT_GROUND_REF).oid == observed[0]

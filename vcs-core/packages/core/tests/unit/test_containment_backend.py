@@ -186,3 +186,140 @@ def test_seatbelt_escapes_backslash_in_workspace_path(tmp_path) -> None:
     inside = weird / "ok.txt"
     backend.launch(backend.profile_for(_permissive(weird), allow_network=True), weird, ["/usr/bin/touch", str(inside)])
     assert inside.exists()
+
+
+def test_control_characters_rejected_before_profile_creation(tmp_path) -> None:
+    for char in ("\n", "\r", "\t"):
+        unsafe = tmp_path / ("bad" + char + "path")
+        unsafe.mkdir()
+        with pytest.raises(JailNotEstablished, match="control characters"):
+            lower_to_seatbelt((str(unsafe),), allow_network=False)
+        with pytest.raises(JailNotEstablished, match="control characters"):
+            lower_to_seatbelt((), allow_network=False, denied_read_roots=(str(unsafe),))
+
+
+@_macos
+@pytest.mark.parametrize("writable", [True, False])
+def test_private_workspace_read_boundary(tmp_path, writable: bool) -> None:
+    backend = SeatbeltContainmentBackend()
+    working = tmp_path / "checkout"
+    working.mkdir()
+    (working / "selected").write_bytes(b"selected")
+    external = tmp_path / "shared-runtime"
+    external.mkdir()
+    (external / "python").write_bytes(b"runtime")
+    home = tmp_path / 'private "root" \\ home'
+    other = home / "workspaces" / "other" / "store"
+    other.mkdir(parents=True)
+    data = other / "record"
+    data.write_bytes(b"private")
+    data.chmod(0o600)
+    (working / "link").symlink_to(other)
+    roots = (str(working),) if writable else ()
+    denied = (str(home),)
+    profile = backend.profile_for(roots, allow_network=False, denied_read_roots=denied)
+    backend.probe(profile, working, writable_roots=roots, denied_read_roots=denied)
+    command = """
+import os,sys,errno
+from pathlib import Path
+home,external=map(Path,sys.argv[1:3])
+secret=home/"workspaces/other/store/record"
+assert home.name in os.listdir(home.parent)
+assert Path("selected").read_bytes()==b"selected"
+assert (external / "python").read_bytes()==b"runtime"
+for action in (lambda: os.listdir(home), secret.stat, secret.read_bytes, Path("link/record").read_bytes):
+    try:
+        action()
+    except OSError as exc:
+        assert exc.errno == errno.EPERM, exc
+    else:
+        raise AssertionError("private storage readable")
+if sys.argv[3] == "True":
+    Path("out").write_bytes(b"result")
+"""
+    proc = backend.launch(
+        profile, working, [sys.executable, "-I", "-B", "-S", "-c", command, str(home), str(external), str(writable)]
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert (working / "out").exists() == writable
+    assert data.read_bytes() == b"private"
+
+
+@_macos
+def test_preinit_guard_probes_existing_temporary_canary(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from vcs_core.runtime_api import native_jail_available
+
+    user = tmp_path / "user"
+    user.mkdir()
+    monkeypatch.setenv("HOME", str(user))
+    monkeypatch.delenv("VCS_CORE_HOME", raising=False)
+    observed = []
+    prove = SeatbeltContainmentBackend._prove_read_denial
+
+    def observe(self, profile, working_root, target):
+        assert target.is_file()
+        assert target.is_relative_to(working_root)
+        assert not (user / ".vcs-core").exists()
+        observed.append(target)
+        prove(self, profile, working_root, target)
+
+    monkeypatch.setattr(SeatbeltContainmentBackend, "_prove_read_denial", observe)
+    assert native_jail_available(verify_read_guard=True)
+    assert len(observed) == 1
+    assert not observed[0].exists()
+    assert not (user / ".vcs-core").exists()
+
+
+@_macos
+def test_preflight_must_observe_eperm_and_preserve_absent_home(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from vcs_core.runtime_api import native_jail_available
+
+    backend = SeatbeltContainmentBackend()
+    missing = tmp_path / "private"
+    monkeypatch.setenv("VCS_CORE_HOME", str(missing))
+    assert native_jail_available(verify_read_guard=True)
+    assert not missing.exists()
+    wrong = backend.profile_for((), allow_network=False)
+    working = tmp_path / "checkout"
+    working.mkdir()
+    with pytest.raises(JailNotEstablished, match="read boundary"):
+        backend.probe(wrong, working, writable_roots=(), denied_read_roots=(str(missing),))
+    missing.mkdir(mode=0o700)
+    with pytest.raises(JailNotEstablished, match="EPERM"):
+        backend.probe(wrong, working, writable_roots=(), denied_read_roots=(str(missing),))
+    assert native_jail_available(verify_read_guard=True)
+
+
+@_macos
+def test_execution_capability_unions_host_and_caller_read_denials(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from vcs_core.spi import ConfinementSpec, ExecutionCapability
+
+    working = tmp_path / "work"
+    host = tmp_path / "private"
+    additional = tmp_path / "other"
+    for path in (working, host, additional):
+        path.mkdir(mode=0o700)
+    monkeypatch.setenv("VCS_CORE_HOME", str(tmp_path / "unrelated"))
+    capability = ExecutionCapability(
+        identity=object(),
+        working_path=working,
+        isolation="isolated",
+        _containment=SeatbeltContainmentBackend(),
+        denied_read_roots=(str(host),),
+    )
+    spec = ConfinementSpec(denied_read_roots=(str(additional),))
+    script = """
+import os,sys,errno
+assert "VCS_CORE_HOME" not in os.environ
+for name in sys.argv[1:]:
+    try:
+        os.stat(name)
+    except OSError as exc:
+        assert exc.errno==errno.EPERM
+    else:
+        raise AssertionError("read guard failed")
+"""
+    result = capability.launch_confined(
+        [sys.executable, "-I", "-B", "-S", "-c", script, str(host), str(additional)], spec
+    )
+    assert result.returncode == 0, result.stderr

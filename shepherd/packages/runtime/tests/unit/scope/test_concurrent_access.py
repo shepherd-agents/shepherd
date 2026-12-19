@@ -334,6 +334,48 @@ class TestCacheConcurrentAccess:
 
         assert not errors, f"Errors occurred: {errors}"
 
+    def test_a_put_waits_for_a_save_that_is_iterating_the_index(self, cache_store, monkeypatch):
+        """Deterministic form of the race the stats test catches only under load (hosted run 36621925639).
+
+        The first save pauses inside its iteration over the index entries. A second put then either
+        mutates the entries under it (no lock: ``RuntimeError: dictionary changed size during
+        iteration``) or waits for the save to finish (the store's lock).
+        """
+        from shepherd_runtime._cache_store import CacheEntry
+        from shepherd_runtime.cache import CachedOutputs
+
+        cache_store.put("existing", CachedOutputs(outputs={"i": 0}, task_name="Test"))
+        iterating, added = threading.Event(), threading.Event()
+        to_dict = CacheEntry.to_dict
+
+        def pausing_to_dict(entry):
+            if not iterating.is_set():
+                iterating.set()
+                added.wait(0.5)  # the second put's window: it completes here unless the lock holds it
+            return to_dict(entry)
+
+        monkeypatch.setattr(CacheEntry, "to_dict", pausing_to_dict)
+        errors: list[BaseException] = []
+
+        def first():
+            try:
+                cache_store.put("first", CachedOutputs(outputs={"i": 1}, task_name="Test"))
+            except BaseException as exc:  # reported to the assertion
+                errors.append(exc)
+
+        def second():
+            assert iterating.wait(5)
+            cache_store.put("second", CachedOutputs(outputs={"i": 2}, task_name="Test"))
+            added.set()
+
+        threads = [threading.Thread(target=first), threading.Thread(target=second)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        assert not errors, f"Errors occurred: {errors}"
+        assert cache_store.stats().entry_count == 3
+
 
 # =============================================================================
 # Tests: Scope Concurrent Binding Operations

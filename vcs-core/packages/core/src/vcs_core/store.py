@@ -14,8 +14,6 @@ internal implementation detail, not a public or SPI surface.
 from __future__ import annotations
 
 import json
-import os
-import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -46,7 +44,7 @@ from vcs_core._projection_store import (
     scope_registry_mismatches,
 )
 from vcs_core._pygit2_helpers import topological_commits
-from vcs_core._runtime_types import OperationRefInfo
+from vcs_core._runtime_types import OperationRefInfo, SealEvidence, SealRequest
 from vcs_core._sibling_groups import (
     SiblingGroupListing,
     SiblingGroupRecord,
@@ -64,7 +62,9 @@ from vcs_core.git_store import (
     create_commit_with_recovery,
     create_or_update_reference,
     create_signature,
+    open_existing_bare,
     read_effect_json,
+    repo_mutation_lock,
 )
 from vcs_core.types import (
     ArchivedVia,
@@ -79,6 +79,7 @@ from vcs_core.types import (
 )
 
 if TYPE_CHECKING:
+    from vcs_core._installation import ResolvedInstallation
     from vcs_core._projection_store import (
         ArchivedOperationCandidate,
         ArchivedOperationsByIdSnapshot,
@@ -88,19 +89,6 @@ if TYPE_CHECKING:
 GROUND_REF = "refs/vcscore/ground"
 MATERIALIZED_REF = "refs/vcscore/materialized"
 OPERATION_REF_PREFIX = "refs/vcscore/ops"
-
-_REPO_MUTATION_LOCKS_GUARD = threading.Lock()
-_REPO_MUTATION_LOCKS: dict[str, threading.RLock] = {}
-
-
-def _repo_mutation_lock(repo_path: str) -> threading.RLock:
-    canonical_path = os.path.realpath(os.path.abspath(repo_path))
-    with _REPO_MUTATION_LOCKS_GUARD:
-        lock = _REPO_MUTATION_LOCKS.get(canonical_path)
-        if lock is None:
-            lock = threading.RLock()
-            _REPO_MUTATION_LOCKS[canonical_path] = lock
-        return lock
 
 
 @dataclass(frozen=True)
@@ -124,28 +112,20 @@ class Store:
     ArchivedOperationMembershipCache = ArchivedOperationMembershipCacheRecord
 
     def __init__(self, repo_path: str, *, repo: pygit2.Repository | None = None) -> None:
+        self._inspection = False
+        self._installation: ResolvedInstallation | None = None
+        self._attachment_id: str | None = None
+        self._attachment_lineage: tuple[str, ...] = ()
         self._repo_path = repo_path
         self._repo = repo or pygit2.init_repository(repo_path, bare=True)
         self._archived_operation_membership_cache: ArchivedOperationMembershipCacheRecord | None = None
         self._archived_operation_projection_cache: ArchivedOperationsByIdSnapshot | None = None
-        self._mutation_lock = _repo_mutation_lock(repo_path)
+        self._mutation_lock = repo_mutation_lock(repo_path)
 
     @classmethod
     def open_existing(cls, repo_path: str) -> Store:
         """Open an existing bare repository without creating filesystem state."""
-        if not os.path.exists(repo_path):  # noqa: PTH110
-            raise FileNotFoundError(repo_path)
-        try:
-            repo = pygit2.Repository(repo_path)
-        except (pygit2.GitError, KeyError, ValueError) as exc:
-            raise InvalidRepositoryStateError(
-                f"{repo_path} is not an initialized vcs-core repository. Run `vcs-core init` first."
-            ) from exc
-        if not repo.is_bare:
-            raise InvalidRepositoryStateError(
-                f"{repo_path} is not a bare vcs-core repository. Run `vcs-core init` first."
-            )
-        return cls(repo_path, repo=repo)
+        return cls(repo_path, repo=open_existing_bare(repo_path))
 
     @property
     def repo_path(self) -> str:
@@ -157,11 +137,16 @@ class Store:
         """True if the repository has no commits."""
         return GROUND_REF not in self._repo.references
 
+    def _check_writer(self) -> None:
+        if self._inspection:
+            raise InvalidRepositoryStateError("Read-only inspection cannot mutate a store.")
+
     def create_root_commit(self) -> str:
         """Create empty dual-tree root commit on ground branch.
 
         Returns commit OID as hex string.
         """
+        self._check_writer()
         with self._mutation_lock:
             ws_tb = self._repo.TreeBuilder()
             ws_tree = ws_tb.write()
@@ -174,12 +159,16 @@ class Store:
             oid = create_commit_with_recovery(self._repo, None, sig, sig, "effect:Init scope:ground\n", root_tree, [])
             create_or_update_reference(self._repo, GROUND_REF, oid)
             create_or_update_reference(self._repo, MATERIALIZED_REF, oid)
+            from vcs_core._workspace_materialization import initialize_workspace_checkpoint
+
+            initialize_workspace_checkpoint(self._repo, tree_oid=str(ws_tree), scalar_oid=str(oid))
             initialize_ground_world_id(self._repo_path)
             self.initialize_scope_registry_projection()
             return str(oid)
 
     def initialize_scope_registry_projection(self) -> None:
         """Seed the empty scope-registry projection for a freshly initialized repo."""
+        self._check_writer()
         with self._mutation_lock:
             snapshot = load_scope_registry_snapshot(self._repo)
             if snapshot is not None:
@@ -209,6 +198,7 @@ class Store:
         Product lifecycle policy, including live-child admission, is enforced
         by the VcsCore coordinator rather than this primitive Store operation.
         """
+        self._check_writer()
         with self._mutation_lock:
             if "/" in name:
                 msg = f"Scope name {name!r} contains '/'. Use '-' as separator (flat ref constraint)."
@@ -291,7 +281,10 @@ class Store:
                 )
 
     @staticmethod
-    def _reject_reserved_lifecycle_metadata(metadata: dict[str, Any]) -> None:
+    def _reject_reserved_lifecycle_metadata(metadata: dict[str, Any], *, completion: bool = False) -> None:
+        Store._reject_legacy_lifecycle_aliases(metadata)
+        if "seal_evidence" in metadata and (not completion or not isinstance(metadata["seal_evidence"], SealEvidence)):
+            raise ValueError("Reserved seal_evidence must come from execution options.")
         if "mg" in metadata:
             raise ValueError(
                 "Reserved mg lifecycle metadata is store-owned on public lifecycle writes; "
@@ -521,6 +514,7 @@ class Store:
         nested_ancestry_chain: tuple[str, ...] = (),
     ) -> OperationRefInfo:
         """Create an in-flight operation ref and record OperationStarted."""
+        self._check_writer()
         with self._mutation_lock:
             if "/" in handle_id:
                 raise ValueError(f"Operation handle {handle_id!r} contains '/'.")
@@ -537,8 +531,12 @@ class Store:
             if resolved_scope_instance_id is None:
                 raise ValueError("scope_instance_id is required for non-ground operation refs.")
             begin_metadata = dict(metadata or {})
-            self._reject_legacy_lifecycle_aliases(begin_metadata)
             self._reject_reserved_lifecycle_metadata(begin_metadata)
+            if "seal_request" in begin_metadata:
+                request = begin_metadata["seal_request"]
+                if not isinstance(request, SealRequest):
+                    raise ValueError("Reserved seal_request must come from execution options.")
+                begin_metadata["seal_request"] = request.to_metadata(base_oid)
             if "nested" in begin_metadata:
                 raise ValueError("Reserved nested operation metadata is store-owned; remove 'nested'.")
             if "world_disposition" in begin_metadata:
@@ -612,10 +610,10 @@ class Store:
         substrate: str,
     ) -> str:
         """Append an effect to an in-flight operation ref."""
+        self._check_writer()
         with self._mutation_lock:
             prev_oid, seq, effect_count, started_at = self._current_operation_epoch_state(op)
             raw_metadata = dict(metadata)
-            self._reject_legacy_lifecycle_aliases(raw_metadata)
             self._reject_reserved_lifecycle_metadata(raw_metadata)
             effect_metadata: dict[str, Any] = dict(raw_metadata)
             effect_metadata = self._operation_epoch_metadata(
@@ -671,10 +669,10 @@ class Store:
                 raise MergePreconditionError(msg)
 
             prev_oid, seq, effect_count, started_at = self._current_operation_epoch_state(op)
-            raw_metadata = dict(metadata or {})
-            self._reject_legacy_lifecycle_aliases(raw_metadata)
-            self._reject_reserved_lifecycle_metadata(raw_metadata)
-            completion_metadata: dict[str, Any] = dict(raw_metadata)
+            completion_metadata = dict(metadata or {})
+            self._reject_reserved_lifecycle_metadata(completion_metadata, completion=status == "ok")
+            if "seal_evidence" in completion_metadata:
+                completion_metadata["seal_evidence"] = completion_metadata["seal_evidence"].payload
             closed_at = time.time()
             completion_metadata = self._operation_epoch_metadata(
                 metadata=completion_metadata,
@@ -709,6 +707,7 @@ class Store:
         status: str = "ok",
     ) -> str:
         """Close an operation and fast-forward it into its parent or scope ref."""
+        self._check_writer()
         with self._mutation_lock:
             if op.parent_op_ref is None and scope is not None:
                 self._validate_operation_target_scope(op, scope)
@@ -725,6 +724,7 @@ class Store:
         status: str = "ok",
     ) -> str:
         """Complete an operation ref and archive it without advancing a world ref."""
+        self._check_writer()
         with self._mutation_lock:
             if op.ref not in self._repo.references:
                 msg = f"Operation ref missing: {op.ref}"
@@ -734,7 +734,6 @@ class Store:
             projection = self._fresh_archived_operation_projection()
             prev_oid, seq, effect_count, started_at = self._current_operation_epoch_state(op)
             raw_metadata = dict(metadata or {})
-            self._reject_legacy_lifecycle_aliases(raw_metadata)
             self._reject_reserved_lifecycle_metadata(raw_metadata)
             completion_metadata = self._operation_epoch_metadata(
                 metadata=raw_metadata,
@@ -786,6 +785,7 @@ class Store:
         Aborted operations remain durable for recovery/debugging but do not
         advance parent or world-visible history.
         """
+        self._check_writer()
         with self._mutation_lock:
             if op.ref not in self._repo.references:
                 msg = f"Operation ref missing: {op.ref}"
@@ -793,7 +793,6 @@ class Store:
 
             prev_oid, seq, effect_count, started_at = self._current_operation_epoch_state(op)
             raw_metadata = dict(metadata or {})
-            self._reject_legacy_lifecycle_aliases(raw_metadata)
             self._reject_reserved_lifecycle_metadata(raw_metadata)
             abort_metadata: dict[str, Any] = dict(raw_metadata)
             closed_at = time.time()
@@ -821,6 +820,7 @@ class Store:
 
     def archive_operation(self, op: OperationRefInfo) -> str:
         """Archive an in-flight operation ref. Returns archive ref path."""
+        self._check_writer()
         with self._mutation_lock:
             if op.ref not in self._repo.references:
                 msg = f"Operation ref missing: {op.ref}"
@@ -852,6 +852,7 @@ class Store:
 
         Returns merged commit OID as hex string.
         """
+        self._check_writer()
         with self._mutation_lock:
             self.assert_mergeable(scope, parent_ref)
             tip = self._repo.references[scope.ref].peel(pygit2.Commit).id
@@ -898,6 +899,7 @@ class Store:
 
     def discard(self, scope: ScopeInfo) -> str:
         """Archive scope ref. Returns archive ref path."""
+        self._check_writer()
         with self._mutation_lock:
             if scope.ref not in self._repo.references:
                 msg = f"Scope ref missing: {scope.ref}"
@@ -911,7 +913,11 @@ class Store:
             )
             tip = self._repo.references[scope.ref].peel(pygit2.Commit).id
             archive_ref = f"refs/vcscore/archive/{scope.name}-{scope.instance_id}"
-            create_or_update_reference(self._repo, archive_ref, tip)
+            if archive_ref in self._repo.references:
+                if self._repo.references[archive_ref].target != tip:
+                    raise InvalidRepositoryStateError("Discard archive differs from the exact scope tip.")
+            else:
+                create_or_update_reference(self._repo, archive_ref, tip)
             self._repo.references.delete(scope.ref)
             self._record_archived_membership_additions(
                 membership_cache,
@@ -1200,11 +1206,8 @@ class Store:
     ) -> tuple[ScopeRegistryEntry, ...]:
         """Return scope-registry entries, optionally filtered by lifecycle status."""
         snapshot = self.load_scope_registry_projection()
-        if snapshot is None:
-            return ()
-        if status is None:
-            return snapshot.entries
-        return tuple(entry for entry in snapshot.entries if entry.status == status)
+        entries = snapshot.entries if snapshot is not None else ()
+        return entries if status is None else tuple(entry for entry in entries if entry.status == status)
 
     def scope_registry_entry(
         self,
@@ -1233,17 +1236,20 @@ class Store:
         entries: tuple[ScopeRegistryEntry, ...],
         expected_head_oid: str | None,
         expected_source_digest: str | None = None,
+        fork_session: str | None = None,
     ) -> bool:
         """Publish a scope-registry projection over the current live-scope frontier."""
+        self._check_writer()
         with self._mutation_lock:
             source_refs = scope_registry_frontier(self._repo)
-            source_digest = scope_registry_digest(source_refs)
+            digest = scope_registry_digest(source_refs) if expected_source_digest is None else expected_source_digest
             return publish_scope_registry_snapshot(
                 self._repo,
                 expected_head_oid=expected_head_oid,
-                expected_source_digest=source_digest if expected_source_digest is None else expected_source_digest,
+                expected_source_digest=digest,
                 source_refs=source_refs,
                 entries=entries,
+                fork_session=fork_session,
             )
 
     # --- Deferred sibling-group recovery refs ---
@@ -1277,15 +1283,28 @@ class Store:
 
     def advance_materialized(self) -> None:
         """Advance materialized ref to ground tip."""
+        self._check_writer()
         with self._mutation_lock:
             ground_oid = self._repo.references[GROUND_REF].peel(pygit2.Commit).id
             create_or_update_reference(self._repo, MATERIALIZED_REF, ground_oid, force=True)
+
+    def _advance_materialized_to(self, target_oid: str, *, expected_baseline_oid: str) -> None:
+        """Publish only the frozen coordination target after materialization verification."""
+        with self._mutation_lock:
+            from vcs_core._pygit2_helpers import require_commit
+
+            target = require_commit(self._repo, pygit2.Oid(hex=target_oid), context="materialized target")
+            current = str(self._repo.references[MATERIALIZED_REF].target)
+            if current not in (expected_baseline_oid, target_oid):
+                raise InvalidRepositoryStateError("Materialized coordination cursor differs from the original run.")
+            create_or_update_reference(self._repo, MATERIALIZED_REF, target.id, force=True)
 
     def reset_ground_to_materialized(self) -> int:
         """Rewind ground to materialized. Archive old ground tip.
 
         Returns number of commits discarded.
         """
+        self._check_writer()
         with self._mutation_lock:
             materialized = self._repo.references[MATERIALIZED_REF].peel(pygit2.Commit)
             head = self._repo.references[GROUND_REF].peel(pygit2.Commit)
@@ -1299,7 +1318,7 @@ class Store:
 
     # --- Queries ---
 
-    def walk_pending(self, max_count: int = 500) -> list[CommitInfo]:
+    def walk_pending(self, max_count: int | None = None) -> list[CommitInfo]:
         """Walk commits between materialized and ground (oldest first).
 
         Returns commits in causal order (oldest to newest), which is the
@@ -1393,6 +1412,7 @@ class Store:
 
         Returns number of workspace files written (excludes the marker).
         """
+        self._check_writer()
         return _store_workspace_queries.checkout_workspace_tree(self, ref, dest)
 
     def list_scope_refs(self) -> list[str]:
@@ -1451,6 +1471,7 @@ class Store:
         spikes/260614-three-way-merge-store/ (probe 6). Note: pass
         flags=MergeFlag(0) -- pygit2 defaults rename-detection ON.
         """
+        self._check_writer()
         raise NotImplementedError(
             "Store.rebase() requires three-way merge (merge_trees) for "
             "correctness. Deferred to R2 alongside lateral merge support."
@@ -1458,6 +1479,7 @@ class Store:
 
     def prune_archives(self, keep_recent: int = 100) -> int:
         """Delete old archive refs beyond keep_recent. Returns count pruned."""
+        self._check_writer()
         with self._mutation_lock:
             archive_refs = sorted(
                 (r for r in self._repo.references if r.startswith("refs/vcscore/archive/")),

@@ -11,6 +11,7 @@ import pygit2
 import pytest
 import vcs_core.vcscore as vcscore_module
 from vcs_core import (
+    EffectRecord,
     InvalidIdentityError,
     InvalidRepositoryStateError,
     OpenScopeError,
@@ -21,6 +22,7 @@ from vcs_core import (
 from vcs_core._world_operation_runner import WorldOperationResult, WorldOperationRunner
 from vcs_core.runtime_api import adopt_workspace_baseline
 from vcs_core.scope_stack import ScopeStack
+from vcs_core.testing import pending_workspace_authority_records
 from vcs_core.vcscore import VcsCore
 
 from ...support.builders import make_marker_filesystem_vcscore, make_store
@@ -191,6 +193,55 @@ def test_filesystem_command_v2_selection_failure_requires_workspace_authority_re
     mg.discard(task)
 
 
+def test_workspace_authority_recovery_reuses_prepared_effect_overlay_tree(
+    mg: VcsCore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ISS-013: recovery must not re-derive an overlay merge from the stale scalar scope."""
+    task = mg.fork(mg.ground, "task-workspace-overlay-recovery")
+    mg.exec("filesystem", "write", scope=task, path="seed.txt", content=b"seed")
+    manager = mg._world_storage()
+    mg._select_workspace_state_from_store_required(
+        scope=task,
+        operation_id="wv_overlay_merge_first",
+        source_operation_id="op_overlay_first",
+        driver_command="overlay-merge",
+        effects=(EffectRecord(effect_type="write", metadata={}, workspace_changes=(("a.txt", b"A", 0o100644),)),),
+        workspace_effect_overlay=True,
+    )
+
+    original_advance_publication = manager.advance_publication
+    failed_once = False
+
+    def fail_once_advance(prepared):
+        nonlocal failed_once
+        if prepared.plan.authority_ref == task.ref and not failed_once:
+            failed_once = True
+            return False
+        return original_advance_publication(prepared)
+
+    monkeypatch.setattr(manager, "advance_publication", fail_once_advance)
+    with pytest.raises(InvalidRepositoryStateError, match="workspace selection"):
+        mg._select_workspace_state_from_store_required(
+            scope=task,
+            operation_id="wv_overlay_merge_second",
+            source_operation_id="op_overlay_second",
+            driver_command="overlay-merge",
+            effects=(EffectRecord(effect_type="write", metadata={}, workspace_changes=(("b.txt", b"B", 0o100644),)),),
+            workspace_effect_overlay=True,
+        )
+
+    (pending,) = pending_workspace_authority_records(mg._repo_path)
+    assert pending.workspace_tree_oid is not None
+    monkeypatch.setattr(manager, "advance_publication", original_advance_publication)
+    assert mg.recover_workspace_authority() == ("wv_overlay_merge_second",)
+
+    selected_head = manager.read_world(task.ref).snapshot.head_for("workspace").head
+    payload = _workspace_revision_payload(mg, selected_head)
+    assert [entry["path"] for entry in payload["state_manifest"]["entries"]] == ["a.txt", "b.txt", "seed.txt"]
+    mg.discard(task)
+
+
 def test_filesystem_command_post_publication_journal_failure_clears_workspace_authority(
     mg: VcsCore,
     monkeypatch: pytest.MonkeyPatch,
@@ -335,11 +386,39 @@ def test_workspace_adoption_v2_selection_failure_defers_materialized_until_recov
     assert store.status().local_changes == 1
 
     mg = VcsCore(str(tmp_path), store=store)
-    recovered = mg.recover_workspace_authority()
+    (tmp_path / "base.txt").write_bytes(b"external")
+    with pytest.raises(InvalidRepositoryStateError, match="physical"):
+        mg.recover_workspace_authority()
+    assert mg.list_workspace_authority_pending()
+    assert (tmp_path / "base.txt").read_bytes() == b"external"
+    (tmp_path / "base.txt").write_bytes(b"base")
+    with monkeypatch.context() as stop:
 
+        def fail_cursor():
+            raise OSError("stop after checkpoint")
+
+        stop.setattr(store, "advance_materialized", fail_cursor)
+        with pytest.raises(OSError, match="stop after checkpoint"):
+            mg.recover_workspace_authority()
+    recovered = mg.recover_workspace_authority()
     assert recovered
     assert mg.list_workspace_authority_pending() == ()
     assert store.status().local_changes == 0
+    with make_marker_filesystem_vcscore(tmp_path, store=store) as reopened:
+        reopened._select_workspace_state_from_store_required(
+            scope=reopened.ground,
+            operation_id="wv_after_adoption",
+            source_operation_id="op_after_adoption",
+            driver_command="overlay-merge",
+            workspace_effect_overlay=True,
+            effects=(
+                EffectRecord(
+                    effect_type="FilePatch", metadata={"path": "base.txt"}, workspace_changes=[("base.txt", b"updated")]
+                ),
+            ),
+        )
+        reopened.push()
+    assert (tmp_path / "base.txt").read_bytes() == b"updated"
 
 
 def test_fork_rejects_second_live_child_for_parent(mg: VcsCore) -> None:
@@ -673,8 +752,8 @@ def test_activate_rejects_pre_cutover_open_operation_ref(workspace: Path) -> Non
         m2.activate()
 
 
-def test_ground_not_activated() -> None:
-    m = VcsCore("/tmp/nonexistent")
+def test_ground_not_activated(tmp_path: Path) -> None:
+    m = VcsCore(str(tmp_path))
     with pytest.raises(RuntimeError, match="not activated"):
         _ = m.ground
 

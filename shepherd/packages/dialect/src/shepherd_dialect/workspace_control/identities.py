@@ -5,18 +5,16 @@ from __future__ import annotations
 import inspect
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TypeAlias
 
 from shepherd_runtime.identities import RunRef
 
-WORKSPACE_REF_SCHEMA = "shepherd.workspace_control.workspace_ref.v1"
+WORKSPACE_REF_SCHEMA = "shepherd.workspace_control.workspace_ref.v2"
 TASK_REF_SCHEMA = "shepherd.workspace_control.task_ref.v1"
 
-# A task defined in a run-as-script module (__main__) is registered under a synthetic
-# module derived from its qualname (its artifact is the definition, not the script).
-# The same default convention is used by callable lookup. Explicit `task_id=`
-# registration is intentionally not an alias for this derived id.
+# Callable lookup retains the synthetic default identity for a function defined
+# in a run-as-script module (__main__). Registration itself requires an import
+# path or explicit source; an explicit `task_id=` is not an alias for this id.
 GENERATED_MODULE_PREFIX = "shepherd_generated_"
 
 
@@ -48,7 +46,7 @@ class WorkspaceRef:
     id: str
 
     def __post_init__(self) -> None:
-        _validate_non_empty_identity(self.id, "WorkspaceRef id")
+        _validate_workspace_id(self.id)
 
     def __str__(self) -> str:
         return self.id
@@ -60,12 +58,10 @@ class WorkspaceRef:
     @classmethod
     def from_payload(cls, payload: Mapping[str, object]) -> WorkspaceRef:
         """Rehydrate a workspace identity from its JSON-shaped representation."""
-        return cls(id=_id_from_payload(payload, schema=WORKSPACE_REF_SCHEMA, noun="WorkspaceRef"))
-
-    @classmethod
-    def from_path(cls, path: str | Path) -> WorkspaceRef:
-        """Build a workspace identity from a filesystem path."""
-        return cls(str(Path(path).resolve()))
+        identity = _id_from_payload(payload, schema=WORKSPACE_REF_SCHEMA, noun="WorkspaceRef")
+        if set(payload) != {"schema", "id"}:
+            raise ValueError("WorkspaceRef payload must contain exactly schema and id")
+        return cls(id=identity)
 
 
 @dataclass(frozen=True)
@@ -161,14 +157,21 @@ def coerce_optional_run_selector(
     return coerce_run_selector(value, field_name=field_name)
 
 
+def _validate_workspace_id(value: str) -> str:
+    # Pure task-model consumers install only the dialect and runtime wheels.
+    # They use TaskRef without opening a managed workspace.
+    from commons_vcs.workspace import validate_workspace_id
+
+    return validate_workspace_id(value)
+
+
 def coerce_workspace_ref(value: WorkspaceRefInput, *, field_name: str = "workspace_ref") -> str:
     """Return the string identity for a workspace ref boundary value."""
     if isinstance(value, WorkspaceRef):
         return value.id
     if isinstance(value, str):
-        _validate_non_empty_identity(value, field_name)
-        return value
-    raise TypeError(f"{field_name} must be a WorkspaceRef or non-empty string")
+        return _validate_workspace_id(value)
+    raise TypeError(f"{field_name} must be a WorkspaceRef or full workspace ID")
 
 
 def _id_from_payload(payload: Mapping[str, object], *, schema: str, noun: str) -> str:

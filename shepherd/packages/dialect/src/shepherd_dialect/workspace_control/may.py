@@ -9,7 +9,10 @@ rules until the full authority model converges.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from shepherd_dialect.workspace_control.authority import GitRepoGrantClamp
 
 MayProfileName = Literal["ReadOnly", "ReadWrite", "Permissive"]
 WorkspaceRepoAuthority = Literal["readonly", "readwrite"]
@@ -70,7 +73,7 @@ class WorkspaceAuthorityDecision:
     task_default: MayProfile
     requested: MayProfile | None
     effective: MayProfile
-    gitrepo_grant_clamp: Any | None = None
+    gitrepo_grant_clamp: GitRepoGrantClamp | None = None
 
     @property
     def may_profile_name(self) -> MayProfileName:

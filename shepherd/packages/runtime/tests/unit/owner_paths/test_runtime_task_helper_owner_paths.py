@@ -28,11 +28,11 @@ from shepherd_runtime.task.pipeline import _SkipPolicy as RuntimeSkipPolicy
 
 
 def test_runtime_task_marker_owner_path_exposes_runtime_symbols() -> None:
-    assert RuntimeInput.__module__ == "shepherd_runtime.task.markers"
+    assert RuntimeInput.__module__ == "shepherd_core._infer"
     assert RuntimeOutput.__module__ == "shepherd_runtime.task.markers"
     assert RuntimeContext.__module__ == "shepherd_runtime.task.markers"
     assert RuntimeArtifact.__module__ == "shepherd_runtime.task.markers"
-    assert RuntimeInputMarker.__module__ == "shepherd_runtime.task.markers"
+    assert RuntimeInputMarker.__module__ == "shepherd_core._infer"
     assert RuntimeOutputMarker.__module__ == "shepherd_runtime.task.markers"
     assert RuntimeContextMarker.__module__ == "shepherd_runtime.task.markers"
     assert RuntimeArtifactMarker.__module__ == "shepherd_runtime.task.markers"

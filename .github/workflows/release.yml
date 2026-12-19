@@ -1,33 +1,95 @@
-name: Release shepherd-ai
+name: Verify and publish shepherd-ai
 
-# Real PyPI releases are triggered by publishing a GitHub Release, which points
-# at an immutable v* tag (e.g. v0.1.3). The tag — minus the leading "v" — is the
-# single source of truth for the version. Never publish from a branch push:
-# PyPI is append-only, so a moving branch would either error or force a version
-# bump on every commit.
+# Rehearse on the build commit on main. Publish only from its protected vX.Y.Z
+# tag after qualification of the exact files. Require reviewers on the pypi
+# environment, limit it to release tags, and set SHEPHERD_RELEASE_SHA256 there
+# to the independently approved canonical manifest digest. Do not retry a
+# partial upload without reconciling PyPI. This workflow never rebuilds.
 on:
-  release:
-    types: [published]
-
+  workflow_dispatch:
+    inputs:
+      manifest:
+        description: 'Exact one-line JSON from the qualified build summary'
+        type: string
+        required: true
+      publish:
+        description: 'Publish the approved pair from its release tag'
+        type: boolean
+        default: false
 permissions: {}
+concurrency:
+  group: shepherd-ai-release
+  cancel-in-progress: false
 
 jobs:
-  pypi:
-    name: Build & publish to PyPI (Trusted Publishing)
-    runs-on: ubuntu-latest
-    environment: pypi           # add a required reviewer to this environment in repo settings
+  verify:
+    if: github.repository == 'shepherd-agents/shepherd'
+    runs-on: ubuntu-24.04
     permissions:
-      id-token: write           # OIDC token for PyPI Trusted Publishing — no API token stored
+      contents: read
+      actions: read
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v6
-
-      - name: Build the bundled shepherd-ai sdist + wheel
-        run: python3 packaging/shepherd-ai/build.py --version "${GITHUB_REF_NAME#v}"
-
-      - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          packages-dir: dist    # build.py writes artifacts to <repo>/dist by default
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /packaging/shepherd-ai/handoff.py
+            /packaging/shepherd-ai/build.py
+            /shepherd/packages/meta/pyproject.toml
+      - name: Rehearse the handoff without publication rights
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANIFEST: ${{ inputs.manifest }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          if [[ "$PUBLISH" == true && "$GITHUB_REF_TYPE" != tag ]]; then
+            echo "Publication requires a release tag." >&2
+            exit 1
+          fi
+          python3 -I packaging/shepherd-ai/handoff.py rehearse
+
+  pypi:
+    needs: verify
+    if: inputs.publish && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /packaging/shepherd-ai/handoff.py
+            /packaging/shepherd-ai/build.py
+            /shepherd/packages/meta/pyproject.toml
+      - name: Bind the verifier to the independently approved manifest
+        env:
+          MANIFEST: ${{ inputs.manifest }}
+          APPROVED_SHA256: ${{ vars.SHEPHERD_RELEASE_SHA256 }}
+        run: |
+          python3 -I - <<'PY'
+          import hashlib, json, os, pathlib
+          raw = os.environ["MANIFEST"].encode()
+          if hashlib.sha256(raw).hexdigest() != os.environ["APPROVED_SHA256"]:
+              raise SystemExit("Manifest approval mismatch")
+          verifier = pathlib.Path("packaging/shepherd-ai/handoff.py")
+          if verifier.is_symlink() or hashlib.sha256(verifier.read_bytes()).hexdigest() != json.loads(raw)["verifier_sha256"]:
+              raise SystemExit("Verifier approval mismatch")
+          PY
+      - name: Fetch the same artifact ID and verify again after approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANIFEST: ${{ inputs.manifest }}
+          APPROVED_SHA256: ${{ vars.SHEPHERD_RELEASE_SHA256 }}
+        run: python3 -I packaging/shepherd-ai/handoff.py release
+      - name: Publish verified distributions and attestations through Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
+        with:
+          packages-dir: dist
+          attestations: true
+          skip-existing: false

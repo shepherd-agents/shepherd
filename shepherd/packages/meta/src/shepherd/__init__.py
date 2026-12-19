@@ -7,10 +7,10 @@
 * the **substrate-handle surface** (``GitRepo``, ``May``, ``RunOutput``,
   ``Changeset``, settlement, ``Flow``, …).
 
-The handle surface lives in ``shepherd_dialect.workspace_control``, which pulls
-the ``vcs_core`` substrate engine. To keep the offline ``@task`` path light and
-cross-platform, those symbols are **lazily** loaded on first attribute access
-(PEP 562): ``import shepherd`` alone does not import ``vcs_core``.
+The handle surface lives in ``shepherd_dialect.workspace_control``. Its symbols
+are **lazily** loaded on first attribute access (PEP 562). Declaration nouns such
+as ``GitRepo``, ``May`` and ``ReadOnly`` are engine-free; workspace operations
+load the ``vcs_core`` substrate engine when requested.
 
 Advanced runtime, provider, context, domain, export, and device APIs remain
 available from their owner packages.
@@ -18,7 +18,7 @@ available from their owner packages.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from shepherd_runtime.effects import (
     EffectNotPermitted,
@@ -56,10 +56,9 @@ from shepherd._effect_facade import ask, tell
 if TYPE_CHECKING:
     from pathlib import Path
 
-    # shepherd_dialect ships no py.typed marker yet, so it reads as untyped to
-    # consumers; the sp.* handle symbols are typed as Any until pass-2 typing
-    # hardening adds the marker (which will make these re-exports precise).
-    from shepherd_dialect.workspace_control import (  # type: ignore[import-untyped]
+    from shepherd_dialect.workspace_control import (
+        FROM_CHECKOUT,
+        AgentSpec,
         Changeset,
         ChangesetStat,
         Flow,
@@ -70,21 +69,25 @@ if TYPE_CHECKING:
         ReadWrite,
         RunOutput,
         ShepherdWorkspace,
+        TaskRepo,
+        WorkspaceRef,
         WorkspaceRun,
         WorkspaceTask,
+        agent,
     )
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 # The handle surface, resolved lazily (PEP 562). Every name here lives in
-# ``shepherd_dialect.workspace_control``; importing that module pulls ``vcs_core``
-# and ``pygit2``, so we defer it until a handle symbol is actually touched. This
-# is what lets the offline first-run ``@task`` path stay import-light and run on
-# platforms where the substrate engine is unavailable.
+# ``shepherd_dialect.workspace_control``. Its own lazy exports keep declaration
+# grants engine-free while workspace operations load their execution owners.
+# The offline first-run and declaration paths can import without the engine.
 _LAZY_MODULE = "shepherd_dialect.workspace_control"
 _LAZY: frozenset[str] = frozenset(
     {
         "ShepherdWorkspace",
+        "FROM_CHECKOUT",
+        "WorkspaceRef",
         "RunOutput",
         "WorkspaceRun",
         "WorkspaceTask",
@@ -94,6 +97,9 @@ _LAZY: frozenset[str] = frozenset(
         "ReadOnly",
         "ReadWrite",
         "GitRepoGrant",
+        "agent",
+        "AgentSpec",
+        "TaskRepo",
         "Flow",
         "FlowControlClient",
     }
@@ -104,22 +110,19 @@ def open(  # noqa: A001
     cwd: str | Path = ".",
     *,
     activate: bool = True,
-    backend: str | None = None,
+    backend: Literal["clonefile", "fuse", "kernel", "copy"] | None = None,
 ) -> ShepherdWorkspace:
-    """Open the vcs-core-backed workspace and its handle surface.
+    """Open the exact project directory initialized with ``shepherd init``.
 
-    Discovers the enclosing ``.vcscore`` workspace (run ``sp init`` first)
-    and returns the substrate-backed:class:`ShepherdWorkspace`, wiring the run and
-    ledger drivers internally so callers never touch them.
+    Use ``with sp.open(path) as ws`` to edit files or run registered tasks.
+    Use ``activate=False`` for read-only inspection. Compare ``ws.ref.id``
+    with your saved workspace ID before reopening a run via ``ws.runs[run_id]``.
+    The checkout may have moved since your previous session. The full ID
+    identifies the local history and ``ws.workspace_path`` gives its current path.
 
-    ``backend`` is forwarded to:meth:`ShepherdWorkspace.discover`: the default
-    ``None`` auto-selects a working carrier per platform (clonefile on macOS,
-    kernel/FUSE overlay on Linux, portable copy carrier as the floor);
-    ``"clonefile"``/``"fuse"``/``"kernel"``/``"copy"`` force one explicitly.
-
-    This is deliberately distinct from:func:`workspace`, the offline,
-    process-local context manager used for the first-run ``@task``: ``workspace``
-    is the in-process sketch; ``open`` is the provenance-backed run surface.
+    The default backend selects a working carrier for this host. Specify
+    ``clonefile``, ``fuse``, ``kernel`` or ``copy`` to require a particular carrier.
+    For trusted, process-local ``@task`` functions use ``sp.workspace``.
     """
     from shepherd_dialect.workspace_control import ShepherdWorkspace
 
@@ -177,6 +180,8 @@ __all__ = [  # noqa: RUF022
     "GitRepo",
     "GitRepoBasis",
     "open",
+    "FROM_CHECKOUT",
+    "WorkspaceRef",
     "ShepherdWorkspace",
     "WorkspaceRun",
     "WorkspaceTask",
@@ -187,6 +192,9 @@ __all__ = [  # noqa: RUF022
     "ReadOnly",
     "ReadWrite",
     "GitRepoGrant",
+    "agent",
+    "AgentSpec",
+    "TaskRepo",
     "Flow",
     "FlowControlClient",
 ]

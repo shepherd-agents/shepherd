@@ -3,9 +3,9 @@
 	lint lint-report lint-active lint-active-report lint-packages \
 	format format-active format-active-report format-packages clean help typecheck typecheck-runtime \
 	typecheck-shepherd2 typecheck-commons-vcs typecheck-vcs-core lock-check verify \
-	test-core test-providers test-contexts test-banking test-coding test-citation-checker test-meta test-vcs-core \
+	test-core test-providers test-contexts test-banking test-coding test-meta test-vcs-core \
 	test-shepherd2 test-commons-vcs test-kernel-v3-reference \
-	build-dist check-dist publish-test publish
+	build-dist check-dist
 
 MAKE_PKGS := $(patsubst %/Makefile,%,$(wildcard shepherd/packages/*/Makefile shepherd/extras/*/Makefile vcs-core/packages/*/Makefile vcs-core/extras/*/Makefile))
 RUFF_ACTIVE_TARGETS := \
@@ -26,7 +26,7 @@ UV_CACHE_DIR ?= .cache/uv
 export UV_CACHE_DIR
 VERIFY_IMPORTS := shepherd_core shepherd_providers shepherd_contexts shepherd_runtime \
 	shepherd_export shepherd_transform shepherd_sandboxes shepherd_authoring \
-	shepherd_tests shepherd_banking shepherd_coding shepherd_citation_checker shepherd \
+	shepherd_tests shepherd_banking shepherd_coding shepherd \
 	shepherd_kernel_v3_reference vcs_core commons_vcs
 
 # Default target
@@ -44,6 +44,7 @@ help:
 	@echo "  make test_integration - Run cross-package integration tests"
 	@echo "  make test_convergence - Run cross-project commons-vcs convergence gate"
 	@echo "  make test_e2e         - Run container/e2e tests"
+	@echo "  make test-portable    - Run portable public release checks without a native runtime"
 	@echo "  make baseline         - Run the canonical end-to-end spine (deterministic, no API key)"
 	@echo "  make lint             - Alias for lint-report during the transition"
 	@echo "  make lint-report      - Report active-code lint/format debt without failing"
@@ -52,14 +53,12 @@ help:
 	@echo "  make format           - Mutating autofix + format for active-code targets"
 	@echo "  make format-packages  - Run legacy package-local format loops"
 	@echo "  make typecheck-runtime - Type check shepherd-runtime with package-safe mypy module mapping"
-	@echo "  make lock-check       - Verify root and standalone shepherd2 lockfiles"
+	@echo "  make lock-check       - Verify the workspace lock, including shepherd2"
 	@echo "  make clean            - Clean build artifacts from all packages"
 	@echo ""
 	@echo "Publishing (single bundled shepherd-ai wheel):"
 	@echo "  make build-dist       - Build the shepherd-ai sdist + wheel into dist/"
 	@echo "  make check-dist       - Validate built artifacts with twine check"
-	@echo "  make publish-test     - Upload dist/ to TestPyPI (needs credentials)"
-	@echo "  make publish          - Upload dist/ to PyPI (needs credentials)"
 	@echo ""
 	@echo "Per-package commands:"
 	@echo "  make test-core        - Run tests for shepherd-core"
@@ -67,7 +66,6 @@ help:
 	@echo "  make test-contexts    - Run tests for shepherd-contexts"
 	@echo "  make test-banking     - Run tests for shepherd-banking"
 	@echo "  make test-coding      - Run tests for shepherd-coding"
-	@echo "  make test-citation-checker - Run citation-checker package tests"
 	@echo "  make test-meta        - Run tests for shepherd (meta-package)"
 	@echo "  make test-vcs-core    - Run tests for vcs-core"
 	@echo "  make test-shepherd2    - Run shepherd2 package-local tests"
@@ -76,7 +74,7 @@ help:
 
 # Install all packages in development mode
 install:
-	uv sync
+	uv sync --frozen --all-packages --all-groups
 
 dev-install:
 	@test -x .venv/bin/pip || { echo "Create a virtualenv first: python -m venv .venv"; exit 1; }
@@ -112,7 +110,6 @@ notebooks-preflight:
 # run serially via `make test_e2e`.
 test:
 	uv run --with openai --with pytest-xdist pytest shepherd/packages/ -m "not e2e and not vm_overlay and not container" -n auto --dist worksteal -q
-	$(MAKE) test-citation-checker
 	uv run --with openai pytest shepherd/integration-tests/ -q
 	uv run --directory shepherd2 --group test pytest -q
 	uv run --directory commons-vcs --group test pytest -q
@@ -214,7 +211,6 @@ typecheck-vcs-core:
 
 lock-check:
 	uv lock --check
-	uv lock --directory shepherd2 --check
 
 # Clean all packages
 clean:
@@ -240,9 +236,6 @@ test-banking:
 test-coding:
 	$(MAKE) -C shepherd/extras/coding test
 
-test-citation-checker:
-	UV_FROZEN=true uv run --project shepherd/extras/citation-checker --group test pytest shepherd/extras/citation-checker/tests
-
 test-meta:
 	$(MAKE) -C shepherd/packages/meta test
 
@@ -260,19 +253,12 @@ test-kernel-v3-reference:
 
 # Build the single bundled shepherd-ai distribution for PyPI
 build-dist:
-	uv run --no-project python packaging/shepherd-ai/build.py
+	uv run --no-project --python 3.12 python -I packaging/shepherd-ai/build.py
 
 # Validate the built artifacts render/install-check cleanly
 check-dist:
+	uv run --no-project --python 3.12 python -I packaging/shepherd-ai/handoff.py inspect
 	uvx twine check dist/shepherd_ai-*
-
-# Upload to TestPyPI first for a dry run (requires TestPyPI credentials/token)
-publish-test:
-	uvx twine upload --repository testpypi dist/shepherd_ai-*
-
-# Upload to PyPI (requires PyPI credentials/token for the shepherd-ai project)
-publish:
-	uvx twine upload dist/shepherd_ai-*
 
 # Verify all imports work
 verify:
@@ -283,34 +269,53 @@ verify:
 	@uv run --directory shepherd2 python -c "import shepherd2; print('  shepherd2: OK')"
 	@echo "All imports verified!"
 
-# --- 0.2.0 release evidence -------------------------------------------------
-# Executes the Lane C per-binding jail acceptance gate (A1-A7) to a JUnit
-# report, then fails unless the sentinel confirms all 10 gate ids were
-# collected AND passed with the 7 jailed legs skip-free. The release evidence
-# packet and the public macOS CI job both cite this target, so "proven
-# executed, not skipped" is the same mechanism in both places. Native syscall
-# jail evidence requires a jail-capable host (macOS Seatbelt / Linux Landlock).
-.PHONY: release-evidence-lane-c
-release-evidence-lane-c:
-	@mkdir -p tmp/release-evidence
-	-uv run --directory shepherd/packages/dialect --group dev pytest tests/test_lane_c_acceptance_gate.py \
-		-rA -q --junitxml=$(CURDIR)/tmp/release-evidence/lane-c.junit.xml
-	uv run python scripts/check_executed_evidence.py \
-		--junitxml tmp/release-evidence/lane-c.junit.xml --profile lane-c
+# Match the frozen setup in public CI. Run package-specific tests from their
+# own directory so the repository's shepherd2 directory cannot shadow imports.
+PUBLIC_RUN = uv run --frozen --all-packages --all-groups --all-extras
+PUBLIC_TEST = python -m pytest -q -ra --strict-markers
 
-# Beat-0 safety bar (0.3.0): fabrication fence + placement refusal + W0 correctness.
-# All legs are offline; runs from the repo root (the profile's classnames are
-# root-relative) and forbids skips — every leg must execute on every host.
-.PHONY: release-evidence-beat0
+.PHONY: test-portable
+test-portable:
+	$(PUBLIC_RUN) $(PUBLIC_TEST) -m "not prepared_native" \
+		shepherd/integration-tests/test_import_boundaries.py \
+		shepherd/packages/kernel-v3-reference/tests/test_import_boundaries.py \
+		shepherd/packages/dialect/tests/test_runtime_layers.py \
+		shepherd/packages/meta/tests/unit/test_doctor.py \
+		shepherd/packages/meta/tests/unit/test_init_cli.py \
+		integration-tests/test_workspace_fresh_state.py \
+		integration-tests/test_quickstart_core.py \
+		integration-tests/test_run_path_guard.py \
+		integration-tests/test_d2_boundary.py \
+		integration-tests/test_shepherd_vcscore_import_boundaries.py \
+		integration-tests/test_release_handoff.py \
+		scripts/test_public_evidence.py
+	$(PUBLIC_RUN) --directory shepherd2 $(PUBLIC_TEST) \
+		tests/test_import_boundaries.py tests/test_skeleton_imports.py
+	$(PUBLIC_RUN) --directory shepherd/packages/dialect $(PUBLIC_TEST) \
+		-m "not prepared_native and not workspace_native_jail and not workspace_smoke and not workspace_scenario and not container and not slow" \
+		tests/test_workspace_control_registration_component.py tests/test_registration_host.py \
+		tests/test_run_repair.py \
+		tests/test_workspace_control_apply.py::test_facade_guard_gitrepo_noun_stays_verb_free \
+		tests/test_workspace_control_apply.py::test_workspace_module_settlement_kind_map_matches_authority_routes \
+		tests/test_workspace_control_fenced_run_start.py tests/test_workspace_control_vocabulary.py
+	$(PUBLIC_RUN) --directory shepherd/packages/kernel-v3-reference $(PUBLIC_TEST)
+
+# Never ignore pytest's exit status. Each invocation verifies its own fresh
+# report and the required test IDs, including the jailed legs.
+.PHONY: release-evidence-lane-c release-evidence-beat0 release-evidence-native-apply \
+	release-evidence-linux-policy release-evidence-quickstart
+
+release-evidence-lane-c:
+	$(PUBLIC_RUN) python -m scripts.public_evidence lane-c
+
 release-evidence-beat0:
-	@mkdir -p tmp/release-evidence
-	-uv run pytest \
-		shepherd/packages/dialect/tests/test_handle_return_fence.py \
-		shepherd/packages/dialect/tests/test_placement_refusal_dialect_lane.py \
-		shepherd/packages/dialect/tests/test_model_call_key_shim_dialect.py \
-		shepherd/packages/runtime/tests/unit/step/test_handle_return_fence.py \
-		shepherd/packages/runtime/tests/unit/nucleus/test_placement_refusal.py \
-		shepherd/packages/runtime/tests/unit/nucleus/test_w0_correctness.py \
-		-rA -q --junitxml=$(CURDIR)/tmp/release-evidence/beat0.junit.xml
-	uv run python scripts/check_executed_evidence.py \
-		--junitxml tmp/release-evidence/beat0.junit.xml --profile beat0-safety --forbid-skips
+	$(PUBLIC_RUN) python -m scripts.public_evidence beat0-safety
+
+release-evidence-native-apply:
+	$(PUBLIC_RUN) python -m scripts.public_evidence native-apply
+
+release-evidence-linux-policy:
+	$(PUBLIC_RUN) python -m scripts.public_evidence preparation-linux-policy
+
+release-evidence-quickstart:
+	$(PUBLIC_RUN) python -m scripts.public_evidence quickstart

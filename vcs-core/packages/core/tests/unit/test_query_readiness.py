@@ -25,11 +25,9 @@ from vcs_core._sibling_groups import (
 )
 from vcs_core._workspace_authority import WorkspaceAuthorityPending, write_pending_workspace_authority
 from vcs_core._world_operation_journal import OPERATION_JOURNAL_PATH
-from vcs_core._world_refs import world_open_operation_journal_index_ref
 from vcs_core._world_storage_installation import (
     default_world_storage_root,
     open_existing_default_world_storage,
-    open_or_init_default_world_storage,
 )
 from vcs_core.git_store import create_commit_with_recovery, insert_tree_entry
 from vcs_core.recording import NestedParentAuthorization
@@ -1768,31 +1766,6 @@ def _write_workspace_authority_pending(mg: VcsCore, operation_id: str) -> None:
             scalar_source_commit=str(source_commit.id) if source_commit is not None else None,
         ).with_update(phase="scalar_committed"),
     )
-
-
-def test_corrupt_index_recovery_not_deadlocked_by_unrelated_workspace_authority_pending(mg: VcsCore) -> None:
-    """Review fix (HIGH deadlock): a corrupt open-journal index + an UNRELATED workspace-authority
-    pending fact previously blocked each other's recovery — recover_open_operation_journal_index was
-    gated through vcscore.recover readiness (blocked by the WA-pending fact) while recover_workspace_
-    authority was blocked by the corrupt-index disposition="blocking" fact — leaving no valid first
-    step. The open-journal index rebuild is now a PROJECTION-ONLY repair (reads authority, writes a
-    derived view), so it is ungated and always available as the first recovery step."""
-    manager = open_or_init_default_world_storage(mg._repo_path)
-    manager.open_operation_journal(
-        operation_id="op-a", operation_kind="shepherd.task", target_ref="refs/vcscore/ground", input_world_oid=None
-    )
-    repo = manager.world_store.repo
-    sig = pygit2.Signature("t", "t@e.invalid")
-    corrupt = repo.create_commit(None, sig, sig, "corrupt", repo.TreeBuilder().write(), [])
-    repo.references.create(
-        world_open_operation_journal_index_ref(manager.world_store.world_store_id), corrupt, force=True
-    )
-    _write_workspace_authority_pending(mg, "op-wa")  # the unrelated blocker
-
-    # NOT deadlocked: the projection repair runs despite the unrelated WA-pending fact (before the fix
-    # this raised WorkspaceAuthorityRecoveryRequiredError from the recovery-admission gate).
-    assert mg.recover_open_operation_journal_index() is True
-    assert manager.open_operation_journal_index_corruption() is None  # the index is repaired
 
 
 def _sibling_group(mg: VcsCore, *, group_id: str) -> SiblingGroupRecord:

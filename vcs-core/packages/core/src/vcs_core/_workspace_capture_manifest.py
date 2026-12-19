@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 import pygit2
 
+from vcs_core._errors import InvalidRepositoryStateError
 from vcs_core._world_substrate_adapters import workspace_state_revision_payload
 from vcs_core._world_types import canonical_digest
 from vcs_core.git_store import build_tree, walk_workspace_tree
@@ -98,7 +99,7 @@ def workspace_capture_state_from_store(
             source_commit=source_commit,
             effects=effects,
         )
-        entries = tuple(_workspace_state_entries_from_tree(store, workspace_tree_oid))
+        entries = tuple(_workspace_state_entries_from_tree(store._repo, workspace_tree_oid))
     else:
         entries = tuple(_workspace_state_entries(store, scope.ref))
     byte_authority = "tree-backed" if tree_backed else "digest-only"
@@ -145,6 +146,8 @@ def workspace_state_payload_from_store(
     scope: ScopeInfo,
     tree_backed: bool = False,
     effects: Sequence[EffectRecord] = (),
+    base_workspace_tree_oid: str | None = None,
+    workspace_repo: pygit2.Repository | None = None,
 ) -> WorkspaceStatePayload:
     """Build a full-state workspace payload from a scalar scope tree.
 
@@ -152,7 +155,9 @@ def workspace_state_payload_from_store(
     ``byte_authority="tree-backed"`` and the workspace tree OID from the scope's
     tip commit is returned alongside the payload. Runtime ``effects`` are
     applied over that tree first so nested/unmaterialized operation output can
-    be represented without advancing the scalar scope ref.
+    be represented without advancing the scalar scope ref. Resolve and extend
+    a selected substrate tree only through its owning workspace repository.
+    Its alternates can see scalar bytes, but not the reverse.
     """
     if tree_backed:
         source_commit = store.resolve_to_commit(scope.ref)
@@ -160,8 +165,11 @@ def workspace_state_payload_from_store(
             store=store,
             source_commit=source_commit,
             effects=effects,
+            base_workspace_tree_oid=base_workspace_tree_oid,
+            workspace_repo=workspace_repo,
         )
-        entries = tuple(_workspace_state_entries_from_tree(store, workspace_tree_oid))
+        repo = store._repo if workspace_repo is None else workspace_repo
+        entries = tuple(_workspace_state_entries_from_tree(repo, workspace_tree_oid))
     else:
         workspace_tree_oid = None
         entries = tuple(_workspace_state_entries(store, scope.ref))
@@ -183,13 +191,16 @@ def _effective_workspace_tree_oid(
     store: Store,
     source_commit: pygit2.Commit | None,
     effects: Sequence[EffectRecord],
+    base_workspace_tree_oid: str | None = None,
+    workspace_repo: pygit2.Repository | None = None,
 ) -> str | None:
-    source_tree_oid = _workspace_tree_oid_from_commit(store, source_commit)
+    source_tree_oid = base_workspace_tree_oid or _workspace_tree_oid_from_commit(store, source_commit)
     workspace_changes = _workspace_changes_from_effects(effects)
     if not workspace_changes:
         return source_tree_oid
     parent_tree_oid = None if source_tree_oid is None else pygit2.Oid(hex=source_tree_oid)
-    return str(build_tree(store._repo, parent_tree_oid, workspace_changes))
+    repo = store._repo if workspace_repo is None else workspace_repo
+    return str(build_tree(repo, parent_tree_oid, workspace_changes))
 
 
 def _workspace_changes_from_effects(effects: Sequence[EffectRecord]) -> tuple[WorkspaceChange, ...]:
@@ -229,16 +240,16 @@ def _workspace_state_entries(store: Store, ref: str) -> list[dict[str, object]]:
 
 
 def _workspace_state_entries_from_tree(
-    store: Store,
+    repo: pygit2.Repository,
     tree_oid: str | None,
 ) -> list[dict[str, object]]:
     if tree_oid is None:
         return []
     entries: list[dict[str, object]] = []
-    for path, blob_oid, mode in walk_workspace_tree(store._repo, pygit2.Oid(hex=tree_oid)):
-        blob = store._repo.get(blob_oid)
+    for path, blob_oid, mode in walk_workspace_tree(repo, pygit2.Oid(hex=tree_oid)):
+        blob = repo.get(blob_oid)
         if not isinstance(blob, pygit2.Blob):
-            continue
+            raise InvalidRepositoryStateError(f"Missing workspace blob at {path!r}.")
         entries.append(
             {
                 "path": path,

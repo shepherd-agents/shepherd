@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from vcs_core._errors import InvalidRepositoryStateError
 from vcs_core._lock import acquire_session_lock, release_session_lock
 from vcs_core._materialization_coordinator import (
     FileMaterializationState,
@@ -31,7 +32,7 @@ from vcs_core._readiness_admission import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
 
     from vcs_core._materialization_coordinator import MaterializationRecoveryReport
     from vcs_core._query_readiness import ReadinessOperationAuthority
@@ -68,8 +69,16 @@ class MaterializationController:
         with self._owner._lock:
             return MaterializationCoordinator(self._dependencies()).assess_push()
 
-    def push(self, *, dry_run: bool = False, up_to: str | None = None) -> MaterializationPlan:
+    def inspect_interrupted_push(self) -> MaterializationPlan | None:
         with self._owner._lock:
+            return MaterializationCoordinator(self._dependencies()).inspect_interrupted_push()
+
+    def push(self, *, dry_run: bool = False, up_to: str | None = None) -> MaterializationPlan:
+        from contextlib import nullcontext
+
+        from vcs_core._project_storage import physical_ownership
+
+        with self._owner._lock, nullcontext() if dry_run else physical_ownership(self._owner._store):
             return MaterializationCoordinator(self._dependencies()).push(dry_run=dry_run, up_to=up_to)
 
     def reset_to_materialized(self) -> int:
@@ -84,7 +93,9 @@ class MaterializationController:
                 attempted="recover materialization",
                 targets=recovery_targets_for_kinds(owner, "dirty_push", "materialization_run"),
             )
-            with self._recovery_session_lock():
+            from vcs_core._project_storage import physical_ownership
+
+            with physical_ownership(owner._store), self._recovery_session_lock():
                 return MaterializationCoordinator(self._dependencies()).recover_materialization(mode=mode)
 
     def recover_dirty_push(self, mode: str = "repair") -> None:
@@ -95,8 +106,24 @@ class MaterializationController:
             MaterializationCoordinator(self._dependencies()).clear_materialization_state()
 
     def _dependencies(self) -> MaterializationDependencies:
+        from vcs_core._substrate_runtime import builtin_workspace
+
         owner = self._owner
-        workspace = Path(getattr(owner, "_workspace", Path(owner._repo_path).parent)).resolve()
+        explicit = getattr(owner, "_workspace", None)
+        workspace = builtin_workspace(owner._store, Path(explicit) if explicit else None)
+
+        def coordination_cursors() -> tuple[str, str] | None:
+            from vcs_core.store import Store
+
+            if not hasattr(owner._store, "_repo"):
+                return None
+            return (
+                str(owner._store._repo.references[Store.MAT_REF].target),
+                str(owner._store._repo.references[Store.GROUND_REF].target),
+            )
+
+        def advance_coordination_target(target: str, baseline: str) -> None:
+            owner._store._advance_materialized_to(target, expected_baseline_oid=baseline)
 
         def readiness_admission(
             command: str,
@@ -127,6 +154,8 @@ class MaterializationController:
             patch_guard=owner._patch_manager.guard,
             ground=_VcsCoreGroundScopeAccess(owner),
             is_external_workspace_path_admitted=self._is_external_workspace_path_admitted,
+            coordination_cursors=coordination_cursors,
+            advance_coordination_target=advance_coordination_target,
         )
 
     def _is_external_workspace_path_admitted(self, path: Path) -> bool:
@@ -153,3 +182,31 @@ class MaterializationController:
         except (OSError, IndexError):
             return False
         return session_id == owner._session_id
+
+    def refresh_carrier_layer_from_world(
+        self,
+        *,
+        scope: ScopeInfo,
+        world_oid: str,
+        binding: str,
+        changed_paths: Sequence[str],
+    ) -> None:
+        """Synchronize a live filesystem carrier with a published settlement world."""
+        if binding != "workspace" or not changed_paths:
+            return
+        filesystem = self._owner._filesystem_overlay_substrate()
+        if filesystem is None:
+            return
+        from vcs_core._substrate_tree_read import read_substrate_workspace_file
+
+        manager = self._owner._world_storage()
+        world = manager.read_world(world_oid)
+        try:
+            head = world.snapshot.head_for(binding)
+        except KeyError as exc:
+            raise InvalidRepositoryStateError(
+                f"settlement world {world_oid!r} has no carrier binding {binding!r}"
+            ) from exc
+        substrate = manager.store(head.store_id)
+        files = {path: read_substrate_workspace_file(substrate.repo, head.head, path) for path in changed_paths}
+        filesystem.refresh_carrier_layer_files(scope.name, files)

@@ -475,8 +475,8 @@ class TestStagesRegistry:
 
 
 class TestAsyncRestriction:
-    def test_secure_reconstruct_allows_async_def(self) -> None:
-        from shepherd_runtime.task.secure import secure_reconstruct_task_class
+    def test_async_class_reconstruction_is_disabled(self) -> None:
+        from shepherd_runtime.task.secure import SecurityError, secure_reconstruct_task_class
 
         source = """\
 from pydantic import BaseModel
@@ -490,12 +490,8 @@ class AsyncTask(BaseModel):
     async def execute(self) -> None:
         self.result = f"async-{self.value}"
 """
-        reconstructed = secure_reconstruct_task_class(
-            source,
-            allowed_imports=frozenset({"shepherd_runtime", "pydantic"}),
-        )
-        assert hasattr(reconstructed, "_task_meta")
-        assert asyncio.iscoroutinefunction(reconstructed.execute)
+        with pytest.raises(SecurityError, match="reconstruction is disabled"):
+            secure_reconstruct_task_class(source, allowed_imports=frozenset({"shepherd_runtime", "pydantic"}))
 
 
 # =============================================================================

@@ -72,5 +72,11 @@ class ContainmentBackend(Protocol):
     def probe(self, profile: str, working_root: Any, *, writable_roots: Sequence[str]) -> None: ...
 
     def launch(
-        self, profile: str, working_root: Any, command: list[str], *, env: dict[str, str] | None = None
+        self,
+        profile: str,
+        working_root: Any,
+        command: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        input_text: str | None = None,
     ) -> subprocess.CompletedProcess[str]: ...

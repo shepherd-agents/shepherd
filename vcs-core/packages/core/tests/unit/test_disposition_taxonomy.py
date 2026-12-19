@@ -2,7 +2,7 @@
 """Part C characterization: the typed Disposition (Tier 2 of the control-plane taxonomy).
 
 Pins the behavior the taxonomy names (260622-control-plane-taxonomy.md): a fact's disposition
-DRIVES (for the new open-journal-index facts) or DESCRIBES (for the retrofitted worked examples) how
+drives or describes how
 `_derive_blockers` treats it — blocking gates the mutation, diagnostic never blocks and is never a
 RecoveryKind, recoverable is the RecoveryKind set. Migrating every domain onto disposition (and
 deleting the legacy fallback branches) is an explicit follow-on; this pins the worked examples.
@@ -14,7 +14,6 @@ from typing import get_args
 
 import pygit2
 from vcs_core._operation_journal_inventory import (
-    _open_operation_journal_index_corrupt_item,
     probe_operation_journal_ref,
 )
 from vcs_core._query_inventory import InventoryIssue, InventoryItem, RecoveryKind, present_invalid
@@ -35,13 +34,11 @@ def _mutating_blockers(items: tuple[InventoryItem, ...]):
 def _operation_journal_fact(disposition: str | None) -> InventoryItem:
     # A present-INVALID operation_journal fact: without a disposition it would block via the generic
     # validity fallback; the disposition is what classifies it (blocking vs diagnostic).
-    issue = InventoryIssue(
-        id="i", code="open_operation_journal_index_corrupt", message="m", subject_id="x", locator="r"
-    )
+    issue = InventoryIssue(id="i", code="journal_corrupt", message="m", subject_id="x", locator="r")
     return InventoryItem(
         id="x",
         domain="operation_journal",
-        kind="open_operation_journal_index",
+        kind="operation_journal",
         locator="r",
         source_kind="git_ref",
         source_store="coordinator",
@@ -64,11 +61,6 @@ def test_diagnostic_disposition_suppresses_the_validity_block() -> None:
 def test_to_json_emits_disposition_only_when_declared() -> None:
     assert _operation_journal_fact("blocking").to_json()["disposition"] == "blocking"
     assert "disposition" not in _operation_journal_fact(None).to_json()  # un-migrated fact: unchanged serialization
-
-
-def test_corrupt_index_fact_declares_blocking() -> None:
-    item = _open_operation_journal_index_corrupt_item(store_id="s", ref="refs/vcscore/publishing/x", detail="d")
-    assert item.disposition == "blocking"
 
 
 def test_open_journal_declares_blocking_terminal_declares_none(mg: VcsCore) -> None:

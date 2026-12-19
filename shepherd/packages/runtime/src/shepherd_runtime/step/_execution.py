@@ -11,8 +11,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from .mock import generate_mock_value
-
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Generator
 
@@ -119,18 +117,6 @@ class _TrackingContext:
     result: Any = None
 
 
-def resolve_mock_value(
-    explicit_mock: Any | None,
-    return_type: type | None,
-    field_name: str = "",
-) -> Any:
-    """Get mock value from explicit response or generate from type."""
-    if explicit_mock is not None:
-        return explicit_mock
-
-    return generate_mock_value(return_type, field_name)
-
-
 def summarize_for_effect(value: Any, max_length: int = 100) -> str:
     """Summarize a value for inclusion in an effect."""
     str_val = str(value)
@@ -142,7 +128,6 @@ def summarize_for_effect(value: Any, max_length: int = 100) -> str:
 __all__ = [
     "DEFAULT_SYNC_TIMEOUT",
     "StepEffectEmitter",
-    "resolve_mock_value",
     "run_in_thread",
     "run_sync",
     "summarize_for_effect",

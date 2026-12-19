@@ -6,6 +6,7 @@ import contextlib
 import json
 import logging
 import tempfile
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -159,12 +160,18 @@ class CacheStats:
 
 @dataclass
 class CacheStore:
-    """Manages cache storage operations for a project."""
+    """Manages cache storage operations for a project.
+
+    Thread-safe: one reentrant lock serializes every operation on the index and its file, so a
+    save never iterates entries another thread is adding and a slower save never publishes an older
+    index snapshot over a newer one.
+    """
 
     cache_dir: Path
     _index: CacheIndex | None = field(default=None, repr=False)
     _hit_count: int = field(default=0, repr=False)
     _miss_count: int = field(default=0, repr=False)
+    _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False, compare=False)
 
     @property
     def index_path(self) -> Path:
@@ -175,11 +182,19 @@ class CacheStore:
         return self.cache_dir / "entries"
 
     def initialize(self) -> None:
+        with self._lock:
+            self._initialize_unlocked()
+
+    def _initialize_unlocked(self) -> None:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.entries_dir.mkdir(exist_ok=True)
         self._index = CacheIndex.load(self.index_path)
 
     def get(self, execution_key: str) -> CachedOutputs | None:
+        with self._lock:
+            return self._get_unlocked(execution_key)
+
+    def _get_unlocked(self, execution_key: str) -> CachedOutputs | None:
         if self._index is None:
             self._miss_count += 1
             return None
@@ -216,6 +231,15 @@ class CacheStore:
         cached: CachedOutputs,
         mode: CacheMode = CacheMode.OUTPUTS_ONLY,
     ) -> None:
+        with self._lock:
+            self._put_unlocked(execution_key, cached, mode)
+
+    def _put_unlocked(
+        self,
+        execution_key: str,
+        cached: CachedOutputs,
+        mode: CacheMode = CacheMode.OUTPUTS_ONLY,
+    ) -> None:
         if self._index is None:
             logger.warning("Cache not initialized, skipping put")
             return
@@ -236,6 +260,15 @@ class CacheStore:
         logger.debug("Cached %s (%s, %d bytes)", cached.task_name, execution_key, entry.size_bytes)
 
     def invalidate(
+        self,
+        execution_key: str | None = None,
+        task: type | None = None,
+        older_than: timedelta | None = None,
+    ) -> int:
+        with self._lock:
+            return self._invalidate_unlocked(execution_key, task, older_than)
+
+    def _invalidate_unlocked(
         self,
         execution_key: str | None = None,
         task: type | None = None,
@@ -281,6 +314,10 @@ class CacheStore:
         return self.invalidate(older_than=timedelta(hours=ttl_hours))
 
     def stats(self) -> CacheStats:
+        with self._lock:
+            return self._stats_unlocked()
+
+    def _stats_unlocked(self) -> CacheStats:
         entry_count = len(self._index.entries) if self._index else 0
         total_bytes = self._index.total_size_bytes if self._index else 0
         return CacheStats(

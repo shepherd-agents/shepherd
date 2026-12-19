@@ -414,10 +414,10 @@ def ground_transformation(
     important_fields: set[str] | None = None,
     extra_namespace: dict[str, Any] | None = None,
 ) -> tuple[GroundingResult, object | None]:
-    """High-level function: reconstruct and ground in one step.
+    """Run trusted function source in this process and compare its behavior.
 
-    Reconstructs owner-path task source after validation, then performs
-    behavioral grounding.
+    The advisory syntax checks cannot make untrusted source safe to execute.
+    Class reconstruction is disabled.
 
     Args:
         original_class: The original task object

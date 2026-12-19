@@ -17,7 +17,7 @@ re-exported here for the public ``shepherd_runtime.effects`` surface.
 
 from __future__ import annotations
 
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 from shepherd_runtime.effects._handler_stack import invoke_handler, resolve_handler
 from shepherd_runtime.effects.base import Ask, Tell
@@ -114,7 +114,8 @@ async def ask(effect: Ask[R]) -> R:
         raise
     if recorder is not None and selection_ref is not None:
         recorder.record_effect_completed(selection_ref, status="returned", result_summary=_result_summary(result))
-    return result
+    # The installed handler for Ask[R] contracts to return R through the heterogeneous handler registry.
+    return cast("R", result)
 
 
 async def tell(effect: Tell) -> None:

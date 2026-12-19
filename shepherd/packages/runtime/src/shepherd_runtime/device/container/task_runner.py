@@ -116,6 +116,10 @@ async def run_task() -> None:
         task_spec = task_input.get("task_spec")
         container_timings["container.load_input"] = (_time.perf_counter() - t0) * 1000
 
+        if task_spec is not None:
+            await _run_programmatic_task(task_spec, {})
+            return
+
         logger.info("Task runner starting: prompt=%s...", prompt[:50])
 
         rebind_env = load_rebind_env()
@@ -126,10 +130,6 @@ async def run_task() -> None:
         contexts = deserialize_all_contexts(context_states, rebind_env)
         container_timings["container.deserialize_contexts"] = (_time.perf_counter() - t0) * 1000
         logger.info("Loaded contexts: %s", list(contexts.keys()))
-
-        if task_spec is not None:
-            await _run_programmatic_task(task_spec, contexts)
-            return
 
         collector = EffectCollector(_id=f"container-{os.getpid()}")
         t0 = _time.perf_counter()

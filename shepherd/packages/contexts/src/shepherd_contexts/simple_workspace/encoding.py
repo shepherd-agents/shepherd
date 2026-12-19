@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 try:
     from diff_match_patch import diff_match_patch
 except ImportError:
-    diff_match_patch = None  # type: ignore
+    diff_match_patch = None
 
 
 class ContentEncodingError(Exception):
@@ -180,6 +180,7 @@ class ContentEncoder:
 
             old_text = old_content.decode("utf-8")
             patches = self._dmp.patch_fromText(data.decode("utf-8"))
+            result: str
             result, _ = self._dmp.patch_apply(patches, old_text)
             return result.encode("utf-8")
 

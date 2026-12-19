@@ -48,7 +48,8 @@ class TestCoreImports:
         assert "type_to_json_schema" in module.__all__
         assert "Scope" not in module.__all__
         assert "task" not in module.__all__
-        assert "Input" not in module.__all__
+        # Core owns the canonical input metadata.
+        assert {"Infer", "Input", "InputMarker"} <= set(module.__all__)
         assert "ExecutionLifecycle" not in module.__all__
         assert "gate" not in module.__all__
         assert "export_json" not in module.__all__
@@ -205,8 +206,6 @@ class TestCoreImports:
             "FileExists",
             "InRange",
             "InlineStep",
-            "Input",
-            "InputMarker",
             "JudgePredicate",
             "LastWriteWins",
             "Matches",
@@ -868,9 +867,13 @@ class TestMetaPackageImports:
     """Test shepherd meta-package imports."""
 
     def test_core_reexports(self) -> None:
-        """Meta-package re-exports only the Phase 1 callable-spine public surface."""
+        """The facade exposes the supported local, agent and managed task APIs."""
         import shepherd
         from shepherd import (
+            FROM_CHECKOUT,
+            AgentSpec,
+            AmbientWorldAccessRefused,
+            AmbiguousTaskBody,
             Artifact,
             DeliveryException,
             DeliveryFailed,
@@ -886,7 +889,10 @@ class TestMetaPackageImports:
             RunInProgress,
             RunRef,
             Subset,
+            TaskRepo,
             Workspace,
+            WorkspaceRef,
+            agent,
             ask,
             current_binding,
             deliver,
@@ -914,6 +920,8 @@ class TestMetaPackageImports:
             "Run",
             "RunRef",
             "RunInProgress",
+            "AmbientWorldAccessRefused",
+            "AmbiguousTaskBody",
             "DeliveryException",
             "DeliveryFailed",
             "emit_artifact",
@@ -929,6 +937,8 @@ class TestMetaPackageImports:
             "GitRepo",
             "GitRepoBasis",
             "open",
+            "FROM_CHECKOUT",
+            "WorkspaceRef",
             "ShepherdWorkspace",
             "WorkspaceRun",
             "WorkspaceTask",
@@ -939,9 +949,19 @@ class TestMetaPackageImports:
             "ReadOnly",
             "ReadWrite",
             "GitRepoGrant",
+            "agent",
+            "AgentSpec",
+            "TaskRepo",
             "Flow",
             "FlowControlClient",
         ]
+        from shepherd_dialect import workspace_control
+
+        assert FROM_CHECKOUT is workspace_control.FROM_CHECKOUT
+        assert WorkspaceRef is workspace_control.WorkspaceRef
+        assert callable(agent)
+        assert inspect.isclass(AgentSpec)
+        assert inspect.isclass(TaskRepo)
         assert callable(task), "task should be callable (decorator)"
         assert callable(workspace), "workspace should be callable"
         assert callable(deliver), "deliver should be callable"
@@ -957,6 +977,8 @@ class TestMetaPackageImports:
         assert inspect.isclass(Run), "Run should be a class"
         assert inspect.isclass(RunInProgress), "RunInProgress should be a class"
         assert inspect.isclass(RunRef), "RunRef should be a class"
+        assert inspect.isclass(AmbientWorldAccessRefused), "AmbientWorldAccessRefused should be a class"
+        assert inspect.isclass(AmbiguousTaskBody), "AmbiguousTaskBody should be a class"
         assert inspect.isclass(DeliveryException), "DeliveryException should be a class"
         assert inspect.isclass(DeliveryFailed), "DeliveryFailed should be a class"
         assert inspect.isclass(EffectNotPermitted), "EffectNotPermitted should be a class"
@@ -982,7 +1004,6 @@ class TestMetaPackageImports:
             "TaskAdapter",
             "TaskFailed",
             "TaskMetadata",
-            "WorkspaceRef",
             "configure",
             "get_messages",
             "mock_steps",

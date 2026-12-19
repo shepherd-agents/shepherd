@@ -1,6 +1,6 @@
 [project]
 name = "shepherd-workspace"
-version = "0.3.1"
+version = "0.4.0"
 description = "Shepherd framework workspace"
 requires-python = ">=3.11"
 dependencies = [
@@ -15,7 +15,6 @@ dependencies = [
     "shepherd-authoring",
     "shepherd-banking",
     "shepherd-coding",
-    "shepherd-citation-checker",
     "shepherd-tests",
     "shepherd-kernel-v3-reference",
     "vcs-core",
@@ -48,7 +47,7 @@ members = [
     "vcs-core/extras/*",
     "commons-vcs",
 ]
-exclude = ["shepherd/packages/__pycache__"]
+exclude = ["shepherd/packages/__pycache__", "shepherd/extras/citation-checker"]
 
 [tool.uv.sources]
 shepherd = { workspace = true }
@@ -62,7 +61,6 @@ shepherd-contexts = { workspace = true }
 shepherd-authoring = { workspace = true }
 shepherd-banking = { workspace = true }
 shepherd-coding = { workspace = true }
-shepherd-citation-checker = { workspace = true }
 shepherd-tests = { workspace = true }
 shepherd-kernel-v3-reference = { workspace = true }
 shepherd-dialect = { workspace = true }
@@ -98,8 +96,11 @@ addopts = "--import-mode=importlib"
 # aggregate `make test` run), so the shared-doubles dir goes on pythonpath
 # declaratively here rather than via an ordering-fragile sys.path.insert in a
 # conftest (the former C4 aggregate-collection race).
-pythonpath = ["shepherd/packages/dialect/tests"]
+pythonpath = ["shepherd/packages/dialect/tests", "integration-tests"]
 markers = [
+    "prepared_native: executes real prepared task registration or execution on a qualified host",
+    "workspace_smoke: minimal workspace-control checks",
+    "loopback: uses local sockets without internet access",
     "slow: marks tests as slow (>1s execution time)",
     "workspace_scenario: marks full workspace-control scenario/integration tests excluded from fast local dialect checks",
     "workspace_native_jail: marks workspace-control tests that require a proven native syscall jail",

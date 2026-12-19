@@ -69,7 +69,7 @@ class TaskMixin(BaseModel):
     """Mixin providing task execution behavior."""
 
     # Internal state
-    # Note: Typed as Any to avoid circular imports during runtime, but logic treats them correctly.
+    # Runtime get_type_hints must resolve private fields without importing Scope during task initialization.
     _task_scope: Any = PrivateAttr(default=None)
     _task_name: str = PrivateAttr(default="unknown")
     _execution_result: Any = PrivateAttr(default=None)
@@ -114,7 +114,7 @@ class TaskMixin(BaseModel):
         if policy is None:
             policy = TaskRefReconstructionPolicy()
             private["_taskref_policy"] = policy
-        return cast("TaskRefReconstructionPolicy", policy)  # type: ignore[redundant-cast]
+        return policy
 
     def _set_taskref_policy(self, policy: TaskRefReconstructionPolicy) -> None:
         """Persist the TaskRef reconstruction policy on the Pydantic private state."""
@@ -223,23 +223,6 @@ class TaskMixin(BaseModel):
                     await lifecycle.run_executor()
                     self._kernel_v3_canary_report = lifecycle.kernel_v3_canary_report
 
-                    # Deserialize device outputs if programmatic task ran on device
-                    if lifecycle._device_task_outputs:
-                        import pydantic
-
-                        device_outputs = lifecycle._device_task_outputs
-                        # Build Pydantic wrapper model for type-safe deserialization
-                        wrapper_fields: dict[str, Any] = {}
-                        for fname, finfo in meta.outputs.items():
-                            if fname in device_outputs:
-                                wrapper_fields[fname] = (finfo.inner_type, ...)
-
-                        if wrapper_fields:
-                            WrapperModel = pydantic.create_model("_DeviceOutputWrapper", **wrapper_fields)
-                            parsed = WrapperModel.model_validate(device_outputs)
-                            for fname in wrapper_fields:
-                                setattr(self, fname, getattr(parsed, fname))
-
                     # Update contexts post-execution
                     for name in meta.contexts:
                         try:
@@ -315,9 +298,10 @@ class TaskMixin(BaseModel):
         """
         private = object.__getattribute__(self, "__pydantic_private__")
         if private:
-            task_scope = private.get("_task_scope")
+            # Execution paths store a Scope in this private slot.
+            task_scope: Scope | None = private.get("_task_scope")
             if task_scope is not None:
-                return task_scope  # type: ignore[no-any-return]
+                return task_scope
         raise ScopeNotConfiguredError(
             f"Task '{type(self).__name__}' has no scope. The scope is set during task execution (sync or async)."
         )
@@ -348,10 +332,12 @@ class TaskMixin(BaseModel):
         private = object.__getattribute__(self, "__pydantic_private__")
         if private:
             # Check for projected stream first (set by with_view)
-            projected = private.get("_projected_effects")
+            # with_view stores its typed projection here; the private class annotation stays runtime-resolvable.
+            projected: EffectStreamLike | None = private.get("_projected_effects")
             if projected is not None:
                 return projected
-            task_scope = private.get("_task_scope")
+            # Execution paths store a Scope in this private slot.
+            task_scope: Scope | None = private.get("_task_scope")
             if task_scope is not None:
                 return task_scope.effects
         return create_stream()
@@ -672,16 +658,20 @@ class TaskMixin(BaseModel):
                     document_paths=self.document_paths,
                 )
         """
-        return run_sync(
-            self.run_stage(
-                name,
-                task_class,
-                retry=retry,
-                timeout=timeout,
-                device=device,
-                on_error=on_error,
-                **inputs,
-            )
+        # run_stage returns the result of the supplied task_class, whose output is _T.
+        return cast(
+            "_T",
+            run_sync(
+                self.run_stage(
+                    name,
+                    task_class,
+                    retry=retry,
+                    timeout=timeout,
+                    device=device,
+                    on_error=on_error,
+                    **inputs,
+                )
+            ),
         )
 
     async def run_stages_parallel(

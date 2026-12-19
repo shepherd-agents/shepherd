@@ -1,0 +1,49 @@
+name: Build shepherd-ai release candidate
+
+# Dispatch on the reviewed main revision. Record the run, attempt, candidate
+# manifest and its digest with the checks on these exact wheel and sdist bytes.
+on: workflow_dispatch
+permissions: {}
+
+jobs:
+  build:
+    if: github.repository == 'shepherd-agents/shepherd' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: '0.11.7'
+          checksum: '6681d691eb7f9c00ac6a3af54252f7ab29ae72f0c8f95bdc7f9d1401c23ea868'
+          enable-cache: false
+      - name: Build the final-version pair once
+        run: |
+          test ! -e dist
+          version="$(python3 -I packaging/shepherd-ai/handoff.py version)"
+          python3 -I packaging/shepherd-ai/build.py --version "$version"
+          python3 -I packaging/shepherd-ai/handoff.py inspect
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        id: pair
+        with:
+          name: shepherd-ai-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
+          include-hidden-files: true
+          compression-level: 0
+          retention-days: 30
+      - name: Record the candidate manifest separately from the distribution files
+        env:
+          ARTIFACT_ID: ${{ steps.pair.outputs.artifact-id }}
+          ARCHIVE_SHA256: ${{ steps.pair.outputs.artifact-digest }}
+        run: python3 -I packaging/shepherd-ai/handoff.py describe >> "$GITHUB_STEP_SUMMARY"
+      - name: Qualify the exact pair on unprivileged Linux x86-64 before handoff
+        run: |
+          test "$RUNNER_ARCH" = X64
+          python3 -I packaging/shepherd-ai/qualify.py filesystems
+          sha256sum dist/shepherd_ai-* > "$RUNNER_TEMP/expected.sha256"
+          bash packaging/shepherd-ai/qualify.sh dist 3.11 3.12 3.13 3.14
+          sha256sum -c "$RUNNER_TEMP/expected.sha256"

@@ -7,12 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from shepherd_dialect.permission_plan import CarrierCheckAuthority, PermissionPlan
 from shepherd_dialect.permission_plan import install as install_permission_plan
-from shepherd_dialect.workspace_control.authority import (
-    GitRepoAuthorityDecisionPolicy,
-    GitRepoAuthoritySurface,
-    GitRepoGrantClamp,
-    decide_gitrepo_authority_request,
-)
+from shepherd_dialect.workspace_control._authority_decision import decide_gitrepo_authority_request
 from shepherd_dialect.workspace_control.workspace_authority import (
     validate_run_authority_context,
     vcscore_authority_context_for_run_authority_context,
@@ -28,6 +23,11 @@ if TYPE_CHECKING:
     from shepherd_runtime.effects import Match
     from vcs_core.runtime_api import AuthorityDecision
 
+    from shepherd_dialect.workspace_control.authority import (
+        GitRepoAuthorityDecisionPolicy,
+        GitRepoAuthoritySurface,
+        GitRepoGrantClamp,
+    )
     from shepherd_dialect.workspace_control.may import MayProfile
     from shepherd_dialect.workspace_control.schemas import RunAuthorityContext
 

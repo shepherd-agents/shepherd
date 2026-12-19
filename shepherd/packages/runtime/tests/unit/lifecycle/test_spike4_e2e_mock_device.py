@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pydantic
 import pytest
+from pydantic import BaseModel
 from shepherd_core.foundation.protocols.device import (
     ContextStateBase,
     DeviceCapabilities,
@@ -34,7 +35,6 @@ from shepherd_core.types import ProviderCapabilities
 from shepherd_runtime._lifecycle_impl import ExecutionLifecycle
 from shepherd_runtime.task._mixin import _async_mode
 from shepherd_runtime.task.authoring import Input, Output, task
-from shepherd_runtime.task.reconstruction import reconstruct_task_class
 from shepherd_runtime.task.source_analysis import extract_task_source
 
 if TYPE_CHECKING:
@@ -165,7 +165,7 @@ class MockDevice:
     ) -> ExecutionResult:
         """Simulate ContainerDevice + task_runner.
 
-        Reconstructs the task from source, instantiates with inputs,
+        Selects a predeclared fixture, instantiates with inputs,
         calls execute(), and returns serialized outputs.
         """
         self.execute_called = True
@@ -184,14 +184,8 @@ class MockDevice:
 
         self.last_task_spec = task_spec
 
-        # --- Simulate task_runner logic (Spike 3 validated this) ---
-
-        # 1. Reconstruct task class from source
-        cls = reconstruct_task_class(
-            task_spec.task_source,
-            imports=task_spec.task_imports,
-            validate=False,
-        )
+        # Transport fixtures are inert. The mock can only select predeclared local classes.
+        cls = {SIMPLE_TASK_SOURCE: SimpleTask, CONTEXT_TASK_SOURCE: ContextTask}[task_spec.task_source]
 
         # 2. Instantiate with suppressed auto-execution
         token = _async_mode.set(True)
@@ -239,6 +233,30 @@ class MockDevice:
 # ===========================================================================
 # Test Task Definitions
 # ===========================================================================
+
+
+@task
+class SimpleTask(BaseModel):
+    """A simple programmatic task."""
+
+    name: Input(str)
+    greeting: Output(str) = ""
+
+    def execute(self):
+        self.greeting = f"Hello, {self.name}!"
+
+
+@task
+class ContextTask(BaseModel):
+    """A task that uses a context."""
+
+    name: Input(str)
+    info: Output(str) = ""
+
+    def execute(self):
+        ctx = self.my_ctx
+        self.info = f"name={self.name}, label={ctx.label}, value={ctx.value}"
+
 
 SIMPLE_TASK_SOURCE = '''\
 @task
@@ -601,10 +619,10 @@ class TestOutputDeserialization:
 
 
 @pytest.mark.spike
-class TestFallbackGuardChecks:
-    """Verify fallback conditions that would cause in-process execution."""
+class TestDeviceSourceGuardChecks:
+    """Verify task source and binding prerequisites for isolated execution."""
 
-    def test_source_unavailable_triggers_fallback(self) -> None:
+    def test_source_unavailable_prevents_device_admission(self) -> None:
         """When _task_source is None, the device path should not be taken."""
 
         @task
@@ -622,16 +640,16 @@ class TestFallbackGuardChecks:
         try:
             SourcelessTask._task_source = None
 
-            # The guard check: if _task_source is None, fall back
+            # The guard check: if _task_source is None, refuse
             task_source = getattr(SourcelessTask, "_task_source", None)
             should_use_device = task_source is not None
 
-            assert not should_use_device, "_task_source=None should trigger fallback"
+            assert not should_use_device, "_task_source=None prevents device admission"
         finally:
             SourcelessTask._task_source = original_source
 
-    def test_non_bound_executor_triggers_fallback(self) -> None:
-        """A lambda executor without __self__ should trigger fallback."""
+    def test_non_bound_executor_prevents_device_admission(self) -> None:
+        """A lambda executor without __self__ prevents device admission."""
         executor = lambda: None  # noqa: E731
 
         # Guard check: executor must be a bound method with __self__
@@ -645,7 +663,7 @@ class TestFallbackGuardChecks:
         else:
             has_source = False
 
-        assert not has_source, "Lambda fallback should skip device path"
+        assert not has_source, "Unbound executor has no task source"
 
     def test_bound_method_passes_guard(self) -> None:
         """A bound method on a task instance passes the guard check."""

@@ -9,10 +9,10 @@ import sys
 import time
 from pathlib import Path
 
+from commons_support import profiles
+from commons_support.spike2_coordinator import Spike2Coordinator
 from commons_vcs import Object, Repo
 from commons_vcs.backends.git import GitBackend
-from support import profiles
-from support.spike2_coordinator import Spike2Coordinator
 
 SCOPE_A = "sha256:" + "a" * 64
 SCOPE_B = "sha256:" + "b" * 64
@@ -73,8 +73,8 @@ from commons_vcs.backends.git import GitBackend
 
 sys.path.insert(0, str(Path.cwd() / "tests"))
 
-from support import profiles
-from support.spike2_coordinator import Spike2Coordinator
+from commons_support import profiles
+from commons_support.spike2_coordinator import Spike2Coordinator
 
 ZERO_DIGEST = "sha256:" + "0" * 64
 

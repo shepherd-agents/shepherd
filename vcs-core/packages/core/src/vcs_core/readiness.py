@@ -36,7 +36,11 @@ def query_readiness_json(
 
     store = Store.open_existing(str(repo_path))
     vcscore = VcsCore(str(workspace_path), store=store, allow_activate_init=False)
-    return vcscore.query_readiness(readiness_request).to_json()
+    vcscore.begin_inspection()
+    try:
+        return vcscore.query_readiness(readiness_request).to_json()
+    finally:
+        vcscore.end_control()
 
 
 def revalidate_readiness_json(
@@ -63,7 +67,11 @@ def revalidate_readiness_json(
 
     store = Store.open_existing(str(repo_path))
     vcscore = VcsCore(str(workspace_path), store=store, allow_activate_init=False)
-    return vcscore.revalidate_readiness_precondition(readiness_request, precondition).to_json()
+    vcscore.begin_inspection()
+    try:
+        return vcscore.revalidate_readiness_precondition(readiness_request, precondition).to_json()
+    finally:
+        vcscore.end_control()
 
 
 def _coerce_request(request: dict[str, object] | ReadinessRequest | None) -> ReadinessRequest | None:
@@ -85,10 +93,16 @@ def _precondition_to_json(precondition: dict[str, object] | MutationPrecondition
 
 
 def _resolve_workspace_and_repo_path(workspace: str | Path) -> tuple[Path, Path]:
+    from vcs_core._installation import resolve_installation
+    from vcs_core._workspace_association import discover_workspace
+
     path = Path(workspace).expanduser().resolve()
-    if path.name == ".vcscore":
-        return path.parent, path
-    current = path.parent if path.is_file() else path
+    current = path.parent if path.is_file() or path.name == ".vcscore" else path
+    resolved = resolve_installation(current, enclosing=True)
+    if resolved is not None and resolved.attachment is not None:
+        return resolved.attachment.project, resolved.store_path
+    if discover_workspace(current) is not None:
+        raise FileNotFoundError(f"No initialized workspace enclosing {current}. Run vcs-core init first.")
     for candidate in (current, *current.parents):
         repo_path = candidate / ".vcscore"
         if repo_path.exists():

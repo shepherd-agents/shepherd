@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from vcs_core._world_storage_manager import SubstrateStoreSpec, WorldStorageManager
+from vcs_core._world_installation import SubstrateStoreSpec
+from vcs_core._world_storage_manager import WorldStorageManager
 from vcs_core._world_types import SubstrateStoreIdentity
 
 DEFAULT_WORLD_STORAGE_ROOT = "world-vectors"

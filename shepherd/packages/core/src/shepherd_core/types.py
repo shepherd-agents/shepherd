@@ -363,9 +363,8 @@ class ProviderBinding(StrictModelWithCallables):
     custom_tools: tuple[ToolDefinition, ...] = ()
     # External MCP servers (subprocess or remote) - config only, no handlers
     # Keys are server names, values are transport configs:
-    #   stdio: {"command": "...", "args": [...], "env": {...}}
-    #   sse:   {"type": "sse", "url": "...", "headers": {...}}
-    #   http:  {"type": "http", "url": "...", "headers": {...}}
+    # stdio settings contain command, args and env; SSE and HTTP settings
+    # contain type ("sse" or "http"), url and headers.
     mcp_servers: Mapping[str, dict[str, Any]] = Field(default_factory=dict)
 
     # === Validation (for custom logic beyond capabilities) ===

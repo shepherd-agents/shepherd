@@ -1,0 +1,748 @@
+{
+  "captured_with": "shepherd-ai==0.3.0-record-shape",
+  "expected": {
+    "output_state": "unconsumed",
+    "resolved_dependency_aliases": [
+      "repair",
+      "repair.finish"
+    ],
+    "run_status": "retained",
+    "task_count": 3,
+    "upgrade_disposition": "settle-or-export-before-upgrade; re-register-tasks-after-upgrade"
+  },
+  "fixture_schema": "shepherd.v03_workspace_compatibility.v1",
+  "run_outputs": [
+    {
+      "candidate_ref": "refs/vcscore/candidates/b64u_d3Zfb3ZlcmxheV9tZXJnZV9vcF8xNjk2ZDgxNDU0NWRfZGQ3NzUzOWQzYzg0/b64u_d29ya3NwYWNl/b64u_cHJpbWFyeQ",
+      "changed_paths": [
+        "candidate.txt"
+      ],
+      "descriptor": {
+        "materialization_kind": "tree",
+        "output_name": "workspace",
+        "resource_id": "fs:repo-main",
+        "store_id": "store_workspace",
+        "world_binding": "workspace"
+      },
+      "descriptor_locator": {
+        "descriptor_fact_id": "sha256:6f76199c196884d51151e1e86309534593fdf40ea2c8bc55802ed545b5bdc057",
+        "execution_id": "exec:ec94d48f9feb6393ec7b02102245d874",
+        "frontier_id": "frontier:workspace-control:run-c2ec1d5b6ece:terminal",
+        "output_name": "workspace",
+        "schema_ref": "shepherd2.skeleton.run_output_descriptor.v1"
+      },
+      "identity": {
+        "binding": "workspace",
+        "candidate_head": "76129f8eb0bbb6e16ccd64ca774d1910f182c19d",
+        "candidate_id": "primary",
+        "handoff_ref": "refs/vcscore/seals/b64u_cnVuLTRhM2RhMTFjYTBkMg/b64u_NGJhMWI1MDg2ZDcw",
+        "output_id": "run-output:f9840af99ebbe4f4ded692bd4c55cdc3c3ee7f32a93483b2e7b18cdb75104bb5",
+        "output_name": "workspace",
+        "output_world_oid": "ec2cde7ebb66ec6f883b4cf894c75077b803abda",
+        "parent_ref": "refs/vcscore/ground",
+        "parent_scope_instance_id": null,
+        "parent_scope_name": "ground",
+        "scope_instance_id": "4ba1b5086d70",
+        "scope_name": "run-4a3da11ca0d2",
+        "scope_ref": "refs/vcscore/scopes/run-4a3da11ca0d2"
+      },
+      "invalid_reason": null,
+      "owner": {
+        "execution_id": "exec:ec94d48f9feb6393ec7b02102245d874",
+        "frontier_id": "frontier:workspace-control:run-c2ec1d5b6ece:terminal",
+        "kind": "run",
+        "run_id": "run-c2ec1d5b6ece"
+      },
+      "parent_basis_world_oid": "a4a8956fa04e6dc878d9db0bed2e4f651c03a82f",
+      "resource_id": "fs:repo-main",
+      "settlement_ref": "refs/vcscore/settlements/b64u_cnVuLTRhM2RhMTFjYTBkMg/b64u_NGJhMWI1MDg2ZDcw/b64u_d29ya3NwYWNl/b64u_cHJpbWFyeQ",
+      "state": "unconsumed",
+      "store_id": "store_workspace"
+    }
+  ],
+  "run_record": {
+    "args_digest": "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+    "args_ref": "run-c2ec1d5b6ece:args:44136fa355b3678a",
+    "authority_context": {
+      "authority_surface_plan_digest": "cd503fc8543617c432096227cbfefcb0c09f647a99849574d1e6b27144eafe44",
+      "classifier_policy": {
+        "allow_changed_paths_fallback": true,
+        "allow_changed_paths_fallback_for_path_sensitive": false,
+        "allow_control_plane": false,
+        "allow_reason_code": "gitrepo_grant_retained_output_selection_match",
+        "allowed_classification_bases": [
+          "exact_tree_diff"
+        ],
+        "binding_refs": [
+          "workspace"
+        ],
+        "default_monitor_basis": "carrier_check_at_commit",
+        "denied_when_mutates_outside_match": true,
+        "domain": "gitrepo.v0",
+        "invalid_view_reason_code_prefix": "retained_output_match_view_invalid",
+        "match_evaluation_failed_reason_code_prefix": "retained_output_match_evaluation_failed",
+        "mutating_outside_match_reason_code": "gitrepo_grant_retained_output_selection_mutates_outside_effective_grant",
+        "outside_match_reason_code": "gitrepo_grant_retained_output_selection_outside_effective_grant",
+        "path_fallback_incomplete_reason_code": "changed_paths_fallback_incomplete_for_path_authority",
+        "reason_code_subject": "retained_output",
+        "routes": [
+          "retained_output_selection"
+        ],
+        "schema": "shepherd.workspace-control.gitrepo-authority-policy.v1",
+        "unclassifiable_reason_code": "unclassifiable_retained_output"
+      },
+      "effective_grant": {
+        "clauses": [
+          {
+            "binding_ref": "workspace"
+          }
+        ],
+        "grant_ref": "workspace-effective:ReadWrite:1b4ad4c1671217565d77b6d368d1fcc541218ebb663b9db89688f6d1ef40b04e",
+        "schema": "shepherd.workspace-control.gitrepo-grant.v1"
+      },
+      "effective_grant_digest": "c7553112c8a30e267f5601a920fb27d8193baa739d48b98f8d02bfbb6dadff91",
+      "effective_match_digest": "ea42260af00dbcf139d5f2e0ebd8e5ae88910a48991326dd6cb4ea3b901af607",
+      "effective_may": "ReadWrite",
+      "grant_clamp": {
+        "digest": "52fff4b29a377d4886c746bdd8ad589fe3f8f6c80ac7f2d1d477aa785d97cf4d",
+        "effective": {
+          "clauses": [
+            {
+              "binding_ref": "workspace"
+            }
+          ],
+          "grant_ref": "workspace-effective:ReadWrite:1b4ad4c1671217565d77b6d368d1fcc541218ebb663b9db89688f6d1ef40b04e",
+          "schema": "shepherd.workspace-control.gitrepo-grant.v1"
+        },
+        "effective_clause_count": 1,
+        "effective_digest": "c7553112c8a30e267f5601a920fb27d8193baa739d48b98f8d02bfbb6dadff91",
+        "parent_ceiling": {
+          "clauses": [
+            {
+              "binding_ref": "workspace"
+            }
+          ],
+          "grant_ref": "workspace-effective-profile:ReadWrite",
+          "schema": "shepherd.workspace-control.gitrepo-grant.v1"
+        },
+        "parent_ceiling_digest": "ef1f77e1e8d4312394d4282dc04b23e7a1b8dcbf77fddc52c9f0bd32c68f2ec9",
+        "requested": {
+          "clauses": [
+            {
+              "binding_ref": "workspace"
+            }
+          ],
+          "grant_ref": "signature:repo",
+          "schema": "shepherd.workspace-control.gitrepo-grant.v1"
+        },
+        "requested_digest": "1b4ad4c1671217565d77b6d368d1fcc541218ebb663b9db89688f6d1ef40b04e",
+        "schema": "shepherd.workspace-control.gitrepo-grant-clamp.v1"
+      },
+      "per_binding_authority": null,
+      "repo_authority": "readwrite",
+      "requested_may": null,
+      "schema": "shepherd.workspace_control.run_authority_context.v1",
+      "task_default_may": "ReadWrite",
+      "workspace_selection_can_mutate": true
+    },
+    "caused_by": null,
+    "enforcement": "advisory",
+    "error": null,
+    "execution_evidence": {
+      "enforcement_basis": "explicit_advisory",
+      "execution_descriptor": {
+        "enforcement": "advisory",
+        "mode": "in_process",
+        "profile": "Permissive",
+        "provider": "in-process"
+      },
+      "requested_placement": "advisory",
+      "resolved_placement": "advisory"
+    },
+    "finished_at": "2026-07-11T19:00:32Z",
+    "handler_env_ref": null,
+    "input_workspace_world_oid": "85635bef489a3e608a72638c5f72b9ccb812b411",
+    "launch_context": {
+      "authority_ref": null,
+      "caused_by_event_ref": null,
+      "handler_env_ref": null,
+      "inherited_may": null,
+      "inherited_plan_ref": null,
+      "launch_surface": "python",
+      "launched_by": null,
+      "may_profile": "ReadWrite",
+      "parent_run_ref": null,
+      "settlement_policy": {
+        "authority_context": {
+          "authority_surface_plan_digest": "cd503fc8543617c432096227cbfefcb0c09f647a99849574d1e6b27144eafe44",
+          "clamp": {
+            "descriptor": {
+              "digest": "52fff4b29a377d4886c746bdd8ad589fe3f8f6c80ac7f2d1d477aa785d97cf4d",
+              "effective": {
+                "clauses": [
+                  {
+                    "binding_ref": "workspace"
+                  }
+                ],
+                "grant_ref": "workspace-effective:ReadWrite:1b4ad4c1671217565d77b6d368d1fcc541218ebb663b9db89688f6d1ef40b04e",
+                "schema": "shepherd.workspace-control.gitrepo-grant.v1"
+              },
+              "effective_clause_count": 1,
+              "effective_digest": "c7553112c8a30e267f5601a920fb27d8193baa739d48b98f8d02bfbb6dadff91",
+              "parent_ceiling": {
+                "clauses": [
+                  {
+                    "binding_ref": "workspace"
+                  }
+                ],
+                "grant_ref": "workspace-effective-profile:ReadWrite",
+                "schema": "shepherd.workspace-control.gitrepo-grant.v1"
+              },
+              "parent_ceiling_digest": "ef1f77e1e8d4312394d4282dc04b23e7a1b8dcbf77fddc52c9f0bd32c68f2ec9",
+              "requested": {
+                "clauses": [
+                  {
+                    "binding_ref": "workspace"
+                  }
+                ],
+                "grant_ref": "signature:repo",
+                "schema": "shepherd.workspace-control.gitrepo-grant.v1"
+              },
+              "requested_digest": "1b4ad4c1671217565d77b6d368d1fcc541218ebb663b9db89688f6d1ef40b04e",
+              "schema": "shepherd.workspace-control.gitrepo-grant-clamp.v1"
+            },
+            "digest": "52fff4b29a377d4886c746bdd8ad589fe3f8f6c80ac7f2d1d477aa785d97cf4d",
+            "effective": {
+              "clauses": [
+                {
+                  "binding_ref": "workspace"
+                }
+              ],
+              "grant_ref": "workspace-effective:ReadWrite:1b4ad4c1671217565d77b6d368d1fcc541218ebb663b9db89688f6d1ef40b04e",
+              "schema": "shepherd.workspace-control.gitrepo-grant.v1"
+            },
+            "parent_ceiling": {
+              "clauses": [
+                {
+                  "binding_ref": "workspace"
+                }
+              ],
+              "grant_ref": "workspace-effective-profile:ReadWrite",
+              "schema": "shepherd.workspace-control.gitrepo-grant.v1"
+            },
+            "requested": {
+              "clauses": [
+                {
+                  "binding_ref": "workspace"
+                }
+              ],
+              "grant_ref": "signature:repo",
+              "schema": "shepherd.workspace-control.gitrepo-grant.v1"
+            }
+          },
+          "effective_match_digest": "ea42260af00dbcf139d5f2e0ebd8e5ae88910a48991326dd6cb4ea3b901af607",
+          "grant": {
+            "grant_digest": "c7553112c8a30e267f5601a920fb27d8193baa739d48b98f8d02bfbb6dadff91",
+            "grant_ref": "workspace-effective:ReadWrite:1b4ad4c1671217565d77b6d368d1fcc541218ebb663b9db89688f6d1ef40b04e"
+          },
+          "may_profile": "ReadWrite",
+          "profile": {
+            "name": "ReadWrite",
+            "workspace_repo_authority": "readwrite",
+            "workspace_selection_can_mutate": true
+          },
+          "schema": "shepherd.workspace-control.authority-context.v1",
+          "shepherd": {
+            "launch_surface": "python",
+            "may_profile": "ReadWrite",
+            "run_ref": "run-c2ec1d5b6ece",
+            "task_id": "compat_parent.fix",
+            "task_version": "v1"
+          },
+          "source": "shepherd.workspace_control",
+          "transaction_kind": "retained_output_selection"
+        },
+        "execution_enforcement": {
+          "authority_basis": "effective_gitrepo_readwrite",
+          "body_refusal": null,
+          "established_monitor": null,
+          "executor_kind": "in_process",
+          "mode": "in_process",
+          "monitor_refusal": null,
+          "monitor_required": false,
+          "prelaunch_refusal": null,
+          "profile": "Permissive",
+          "provider": "in-process",
+          "requested_monitor": null
+        },
+        "kind": "skeleton.retained_output_selection"
+      }
+    },
+    "launch_context_ref": null,
+    "may_profile": "ReadWrite",
+    "operation_refs": {
+      "authority_operation": null,
+      "authority_settlement_operation": null,
+      "run_start_revision": "1f02d0e38b1d8e98218bc70d0bc681171f807788",
+      "runtime_operation": "op_bbbc539e5a3f",
+      "runtime_value_ref": null,
+      "trace_head": "3163cc7d5c80d6af4814d61fb69fba1b172d3021"
+    },
+    "outputs": {
+      "workspace": {
+        "binding": "workspace",
+        "custody_ref": "refs/vcscore/seals/b64u_cnVuLTRhM2RhMTFjYTBkMg/b64u_NGJhMWI1MDg2ZDcw",
+        "descriptor_locator": {
+          "descriptor_fact_id": "sha256:6f76199c196884d51151e1e86309534593fdf40ea2c8bc55802ed545b5bdc057",
+          "execution_id": "exec:ec94d48f9feb6393ec7b02102245d874",
+          "frontier_id": "frontier:workspace-control:run-c2ec1d5b6ece:terminal",
+          "output_name": "workspace",
+          "schema": "shepherd2.skeleton.run_output_descriptor_locator.v1",
+          "schema_ref": "shepherd2.skeleton.run_output_descriptor.v1"
+        },
+        "materialization_kind": "tree",
+        "output_id": "run-output:f9840af99ebbe4f4ded692bd4c55cdc3c3ee7f32a93483b2e7b18cdb75104bb5",
+        "output_name": "workspace",
+        "output_world_oid": "ec2cde7ebb66ec6f883b4cf894c75077b803abda",
+        "parent_basis_world_oid": "a4a8956fa04e6dc878d9db0bed2e4f651c03a82f",
+        "resource_id": "fs:repo-main",
+        "store_id": "store_workspace",
+        "trace_ref": {
+          "execution_id": "exec:ec94d48f9feb6393ec7b02102245d874",
+          "frontier_id": "frontier:workspace-control:run-c2ec1d5b6ece:terminal",
+          "run_id": "run-c2ec1d5b6ece"
+        }
+      }
+    },
+    "parent_run_ref": null,
+    "pending_effects": [],
+    "proof": {
+      "evidence_id": null,
+      "metadata": {},
+      "profile": "runtime_only",
+      "program_ref": null,
+      "schema_version": "shepherd_kernel_v3_reference.proof-envelope.v1",
+      "strength": "runtime_only",
+      "theorem_ids": [],
+      "trace_ref": null,
+      "validator": "shepherd-kernel-v3-reference.proof-envelope.v1"
+    },
+    "provider": "shepherd.workspace_control.nucleus.v0",
+    "resolved_task_graph": {
+      "dependencies": {
+        "repair": {
+          "alias": "repair",
+          "artifact_digest": "sha256:27af55e6bb597f015f3a9953b517d82d5c962fe5066d555ad542c68b62cf5caf",
+          "artifact_ref": {
+            "artifact_digest": "sha256:27af55e6bb597f015f3a9953b517d82d5c962fe5066d555ad542c68b62cf5caf",
+            "binding": "shepherd.task-artifacts",
+            "head": "37b9309337ab2d8f8bc1c24d2ed9ed1d4e07f8ce",
+            "resource_id": "shepherd-task-artifacts:main",
+            "schema": "shepherd.workspace_control.task_artifact_ref.v1",
+            "store_id": "store_shepherd_task_artifacts"
+          },
+          "schema_digest": "sha256:e61cd6e770d387272121931c6f83de85b25e4b4c752fca706cee32f43671d92d",
+          "selector": "active",
+          "signature_schema": {
+            "parameters": [
+              {
+                "annotation": "GitRepo",
+                "default": null,
+                "gitrepo_grant": {
+                  "clauses": [
+                    {
+                      "binding_ref": "workspace"
+                    }
+                  ],
+                  "grant_ref": "signature:repo",
+                  "schema": "shepherd.workspace-control.gitrepo-grant.v1"
+                },
+                "gitrepo_grant_spelling": "bare",
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "repo",
+                "required": true
+              }
+            ],
+            "return": null
+          },
+          "task_id": "compat_child.repair",
+          "version": "v1"
+        },
+        "repair.finish": {
+          "alias": "repair.finish",
+          "artifact_digest": "sha256:292bd765d2e47e343f893e56a9cb58b00993d6e47199506d647e8a191d87c592",
+          "artifact_ref": {
+            "artifact_digest": "sha256:292bd765d2e47e343f893e56a9cb58b00993d6e47199506d647e8a191d87c592",
+            "binding": "shepherd.task-artifacts",
+            "head": "c5200e7d085d6c2cc2c4a308c7d71e22f6a20441",
+            "resource_id": "shepherd-task-artifacts:main",
+            "schema": "shepherd.workspace_control.task_artifact_ref.v1",
+            "store_id": "store_shepherd_task_artifacts"
+          },
+          "schema_digest": "sha256:687b8c548312efc0ff7fb09dcde68c8c24ac16bd6440f8517bcc009e7a0e73f4",
+          "selector": "active",
+          "signature_schema": {
+            "parameters": [
+              {
+                "annotation": "GitRepo",
+                "default": null,
+                "gitrepo_grant": {
+                  "clauses": [
+                    {
+                      "binding_ref": "workspace"
+                    }
+                  ],
+                  "grant_ref": "signature:repo",
+                  "schema": "shepherd.workspace-control.gitrepo-grant.v1"
+                },
+                "gitrepo_grant_spelling": "bare",
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "repo",
+                "required": true
+              }
+            ],
+            "return": null
+          },
+          "task_id": "compat_grand.finish",
+          "version": "v1"
+        }
+      },
+      "root": {
+        "artifact_digest": "sha256:a6c1d3ffe5374dbf8ddb9d839bcc1a9fba8d1951211839d244697f80da396556",
+        "artifact_ref": {
+          "artifact_digest": "sha256:a6c1d3ffe5374dbf8ddb9d839bcc1a9fba8d1951211839d244697f80da396556",
+          "binding": "shepherd.task-artifacts",
+          "head": "fae03156da8f471fe59f0338f1c319acbfab316a",
+          "resource_id": "shepherd-task-artifacts:main",
+          "schema": "shepherd.workspace_control.task_artifact_ref.v1",
+          "store_id": "store_shepherd_task_artifacts"
+        },
+        "schema_digest": "sha256:cebad1cc8d40c554485500008b8daa83a8a2acc7015468763cf406dbe4d064f3",
+        "signature_schema": {
+          "parameters": [
+            {
+              "annotation": "GitRepo",
+              "default": null,
+              "gitrepo_grant": {
+                "clauses": [
+                  {
+                    "binding_ref": "workspace"
+                  }
+                ],
+                "grant_ref": "signature:repo",
+                "schema": "shepherd.workspace-control.gitrepo-grant.v1"
+              },
+              "gitrepo_grant_spelling": "bare",
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "repo",
+              "required": true
+            }
+          ],
+          "return": null
+        },
+        "task_id": "compat_parent.fix",
+        "version": "v1"
+      }
+    },
+    "run_ref": "run-c2ec1d5b6ece",
+    "started_at": "2026-07-11T19:00:31Z",
+    "status": "retained",
+    "task_executions": [
+      {
+        "call_kind": "root_run",
+        "environment_ref": null,
+        "error": null,
+        "execution_id": "task-execution-8cea3bd9677a",
+        "executor_id": "shepherd.workspace_control.executor.in_process.v0",
+        "executor_kind": "in_process",
+        "executor_policy": "trusted_bridge",
+        "finished_at": "2026-07-11T19:00:31Z",
+        "metadata": {
+          "placement": "advisory",
+          "requested_placement": "advisory",
+          "resolved_placement": "advisory"
+        },
+        "resolution_id": "task-resolution-bc990d484308",
+        "run_ref": "run-c2ec1d5b6ece",
+        "started_at": "2026-07-11T19:00:31Z",
+        "status": "completed",
+        "task_lock": {
+          "artifact_digest": "sha256:a6c1d3ffe5374dbf8ddb9d839bcc1a9fba8d1951211839d244697f80da396556",
+          "artifact_ref": {
+            "artifact_digest": "sha256:a6c1d3ffe5374dbf8ddb9d839bcc1a9fba8d1951211839d244697f80da396556",
+            "binding": "shepherd.task-artifacts",
+            "head": "fae03156da8f471fe59f0338f1c319acbfab316a",
+            "resource_id": "shepherd-task-artifacts:main",
+            "schema": "shepherd.workspace_control.task_artifact_ref.v1",
+            "store_id": "store_shepherd_task_artifacts"
+          },
+          "schema_digest": "sha256:cebad1cc8d40c554485500008b8daa83a8a2acc7015468763cf406dbe4d064f3",
+          "signature_schema": {
+            "parameters": [
+              {
+                "annotation": "GitRepo",
+                "default": null,
+                "gitrepo_grant": {
+                  "clauses": [
+                    {
+                      "binding_ref": "workspace"
+                    }
+                  ],
+                  "grant_ref": "signature:repo",
+                  "schema": "shepherd.workspace-control.gitrepo-grant.v1"
+                },
+                "gitrepo_grant_spelling": "bare",
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "repo",
+                "required": true
+              }
+            ],
+            "return": null
+          },
+          "task_id": "compat_parent.fix",
+          "version": "v1"
+        }
+      }
+    ],
+    "task_id": "compat_parent.fix",
+    "task_resolutions": [
+      {
+        "declared_alias": null,
+        "launch_surface": "python",
+        "metadata": {},
+        "parent_run_ref": null,
+        "reason": "run_start",
+        "requested_ref": "compat_parent.fix",
+        "requester_task_id": null,
+        "requester_task_version": null,
+        "resolution_id": "task-resolution-bc990d484308",
+        "resolved_at": "2026-07-11T19:00:31Z",
+        "task_ledger_head": "73d5c4576ccd4df92f82746014daa344cfc83050",
+        "task_lock": {
+          "artifact_digest": "sha256:a6c1d3ffe5374dbf8ddb9d839bcc1a9fba8d1951211839d244697f80da396556",
+          "artifact_ref": {
+            "artifact_digest": "sha256:a6c1d3ffe5374dbf8ddb9d839bcc1a9fba8d1951211839d244697f80da396556",
+            "binding": "shepherd.task-artifacts",
+            "head": "fae03156da8f471fe59f0338f1c319acbfab316a",
+            "resource_id": "shepherd-task-artifacts:main",
+            "schema": "shepherd.workspace_control.task_artifact_ref.v1",
+            "store_id": "store_shepherd_task_artifacts"
+          },
+          "schema_digest": "sha256:cebad1cc8d40c554485500008b8daa83a8a2acc7015468763cf406dbe4d064f3",
+          "signature_schema": {
+            "parameters": [
+              {
+                "annotation": "GitRepo",
+                "default": null,
+                "gitrepo_grant": {
+                  "clauses": [
+                    {
+                      "binding_ref": "workspace"
+                    }
+                  ],
+                  "grant_ref": "signature:repo",
+                  "schema": "shepherd.workspace-control.gitrepo-grant.v1"
+                },
+                "gitrepo_grant_spelling": "bare",
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "repo",
+                "required": true
+              }
+            ],
+            "return": null
+          },
+          "task_id": "compat_parent.fix",
+          "version": "v1"
+        }
+      }
+    ],
+    "task_schema_digest": "sha256:cebad1cc8d40c554485500008b8daa83a8a2acc7015468763cf406dbe4d064f3",
+    "task_source_identity": null,
+    "task_version": "v1",
+    "terminal_workspace_world_oid": "ec2cde7ebb66ec6f883b4cf894c75077b803abda",
+    "terminalization": {
+      "body_status": "completed",
+      "output_publication_status": "published",
+      "publication_error": null,
+      "retained_custody": {
+        "binding": "workspace",
+        "custody_ref": "refs/vcscore/seals/b64u_cnVuLTRhM2RhMTFjYTBkMg/b64u_NGJhMWI1MDg2ZDcw",
+        "output_world_oid": "ec2cde7ebb66ec6f883b4cf894c75077b803abda",
+        "parent_basis_world_oid": "a4a8956fa04e6dc878d9db0bed2e4f651c03a82f",
+        "resource_id": "fs:repo-main",
+        "store_id": "store_workspace"
+      },
+      "world_disposition": "retained"
+    },
+    "trace_ref": {
+      "execution_id": "exec:ec94d48f9feb6393ec7b02102245d874",
+      "frontier_id": "frontier:workspace-control:run-c2ec1d5b6ece:terminal",
+      "run_id": "run-c2ec1d5b6ece"
+    }
+  },
+  "task_ledger": {
+    "schema": "shepherd.workspace_control.tasks.v2",
+    "tasks": {
+      "compat_child.repair": [
+        {
+          "artifact_digest": "sha256:27af55e6bb597f015f3a9953b517d82d5c962fe5066d555ad542c68b62cf5caf",
+          "artifact_ref": {
+            "artifact_digest": "sha256:27af55e6bb597f015f3a9953b517d82d5c962fe5066d555ad542c68b62cf5caf",
+            "binding": "shepherd.task-artifacts",
+            "head": "37b9309337ab2d8f8bc1c24d2ed9ed1d4e07f8ce",
+            "resource_id": "shepherd-task-artifacts:main",
+            "schema": "shepherd.workspace_control.task_artifact_ref.v1",
+            "store_id": "store_shepherd_task_artifacts"
+          },
+          "base_version": null,
+          "created_at": "2026-07-11T19:00:30Z",
+          "declared_dependencies": {
+            "finish": {
+              "selector": "active",
+              "task_id": "compat_grand.finish"
+            }
+          },
+          "derived_from": [],
+          "import_path": "compat_child:repair",
+          "may_default": "ReadWrite",
+          "metadata": {
+            "shepherd.ceiling_provenance": "explicit"
+          },
+          "produced_by_run": null,
+          "schema_digest": "sha256:e61cd6e770d387272121931c6f83de85b25e4b4c752fca706cee32f43671d92d",
+          "signature_schema": {
+            "parameters": [
+              {
+                "annotation": "GitRepo",
+                "default": null,
+                "gitrepo_grant": {
+                  "clauses": [
+                    {
+                      "binding_ref": "workspace"
+                    }
+                  ],
+                  "grant_ref": "signature:repo",
+                  "schema": "shepherd.workspace-control.gitrepo-grant.v1"
+                },
+                "gitrepo_grant_spelling": "bare",
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "repo",
+                "required": true
+              }
+            ],
+            "return": null
+          },
+          "source_identity": null,
+          "status": "active",
+          "task_id": "compat_child.repair",
+          "version": "v1"
+        }
+      ],
+      "compat_grand.finish": [
+        {
+          "artifact_digest": "sha256:292bd765d2e47e343f893e56a9cb58b00993d6e47199506d647e8a191d87c592",
+          "artifact_ref": {
+            "artifact_digest": "sha256:292bd765d2e47e343f893e56a9cb58b00993d6e47199506d647e8a191d87c592",
+            "binding": "shepherd.task-artifacts",
+            "head": "c5200e7d085d6c2cc2c4a308c7d71e22f6a20441",
+            "resource_id": "shepherd-task-artifacts:main",
+            "schema": "shepherd.workspace_control.task_artifact_ref.v1",
+            "store_id": "store_shepherd_task_artifacts"
+          },
+          "base_version": null,
+          "created_at": "2026-07-11T19:00:29Z",
+          "declared_dependencies": {},
+          "derived_from": [],
+          "import_path": "compat_grand:finish",
+          "may_default": "ReadWrite",
+          "metadata": {
+            "shepherd.ceiling_provenance": "explicit"
+          },
+          "produced_by_run": null,
+          "schema_digest": "sha256:687b8c548312efc0ff7fb09dcde68c8c24ac16bd6440f8517bcc009e7a0e73f4",
+          "signature_schema": {
+            "parameters": [
+              {
+                "annotation": "GitRepo",
+                "default": null,
+                "gitrepo_grant": {
+                  "clauses": [
+                    {
+                      "binding_ref": "workspace"
+                    }
+                  ],
+                  "grant_ref": "signature:repo",
+                  "schema": "shepherd.workspace-control.gitrepo-grant.v1"
+                },
+                "gitrepo_grant_spelling": "bare",
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "repo",
+                "required": true
+              }
+            ],
+            "return": null
+          },
+          "source_identity": null,
+          "status": "active",
+          "task_id": "compat_grand.finish",
+          "version": "v1"
+        }
+      ],
+      "compat_parent.fix": [
+        {
+          "artifact_digest": "sha256:a6c1d3ffe5374dbf8ddb9d839bcc1a9fba8d1951211839d244697f80da396556",
+          "artifact_ref": {
+            "artifact_digest": "sha256:a6c1d3ffe5374dbf8ddb9d839bcc1a9fba8d1951211839d244697f80da396556",
+            "binding": "shepherd.task-artifacts",
+            "head": "fae03156da8f471fe59f0338f1c319acbfab316a",
+            "resource_id": "shepherd-task-artifacts:main",
+            "schema": "shepherd.workspace_control.task_artifact_ref.v1",
+            "store_id": "store_shepherd_task_artifacts"
+          },
+          "base_version": null,
+          "created_at": "2026-07-11T19:00:30Z",
+          "declared_dependencies": {
+            "repair": {
+              "selector": "active",
+              "task_id": "compat_child.repair"
+            }
+          },
+          "derived_from": [],
+          "import_path": "compat_parent:fix",
+          "may_default": "ReadWrite",
+          "metadata": {
+            "shepherd.ceiling_provenance": "explicit"
+          },
+          "produced_by_run": null,
+          "schema_digest": "sha256:cebad1cc8d40c554485500008b8daa83a8a2acc7015468763cf406dbe4d064f3",
+          "signature_schema": {
+            "parameters": [
+              {
+                "annotation": "GitRepo",
+                "default": null,
+                "gitrepo_grant": {
+                  "clauses": [
+                    {
+                      "binding_ref": "workspace"
+                    }
+                  ],
+                  "grant_ref": "signature:repo",
+                  "schema": "shepherd.workspace-control.gitrepo-grant.v1"
+                },
+                "gitrepo_grant_spelling": "bare",
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "repo",
+                "required": true
+              }
+            ],
+            "return": null
+          },
+          "source_identity": null,
+          "status": "active",
+          "task_id": "compat_parent.fix",
+          "version": "v1"
+        }
+      ]
+    }
+  }
+}

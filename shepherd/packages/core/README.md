@@ -24,20 +24,10 @@ materialization) lives in `shepherd-runtime`. Export/import lives in
 
 ## Installation
 
-```bash
-pip install shepherd-core
-```
-
-The only dependency is `pydantic>=2.0`.
-
-For a working agent, also install the runtime and a provider:
-
-```bash
-pip install shepherd-runtime
-pip install shepherd-providers   # Claude, OpenAI, etc.
-pip install shepherd-contexts    # WorkspaceRef, SessionState, etc.
-pip install shepherd-tests       # MockProvider and shared test helpers
-```
+The public [`shepherd-ai` distribution](../../../README.md#installation)
+includes `shepherd_core`. Component names on PyPI may refer to unrelated
+projects. The examples below assume a [source checkout](../../../CONTRIBUTING.md)
+with the required dependencies.
 
 ## Quick Start
 

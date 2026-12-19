@@ -11,13 +11,14 @@ Focus is the contract, not effect recording:
 from __future__ import annotations
 
 import sys
+import threading
 import types
 import uuid
 from pathlib import Path
 
 import pytest
 from vcs_core import UnresolvedPatchPathError
-from vcs_core._patch_manager import PatchManager
+from vcs_core._patch_manager import PatchManager, trusted_host_file_io
 from vcs_core._patch_paths import PatchPathCandidate
 from vcs_core._substrate_runtime import PerformedEventSpec, PythonPatch
 
@@ -201,6 +202,77 @@ def test_install_substrates_rejects_after_translator_provider_without_performed_
         manager.install_substrates([sub])
 
     assert module.fn is original
+
+
+def test_trusted_host_guard_precedes_all_active_workspace_classifiers(synthetic_module, tmp_path: Path) -> None:
+    mod_name, module, _original = synthetic_module
+    paths: list[str] = []
+    managers = [PatchManager(tmp_path / name, _FakePipeline()) for name in ("one", "two")]
+
+    def patch(name: str) -> PythonPatch:
+        def candidates(*_args, **_kwargs):
+            paths.append(name)
+            return (tmp_path / name / "file",)
+
+        return PythonPatch(
+            target=f"{mod_name}.fn",
+            wrap_handler=lambda original, *_args, **_kwargs: original(),
+            path_candidates=candidates,
+        )
+
+    first, second = patch("one"), patch("two")
+    with (
+        managers[0].extra_patches(_FakeSubstrate([first]), [first]),
+        managers[1].extra_patches(_FakeSubstrate([second]), [second]),
+    ):
+        with trusted_host_file_io():
+            assert module.fn() == "ORIGINAL"
+        assert paths == []
+        assert module.fn() == "ORIGINAL"
+        assert set(paths) == {"one", "two"}
+
+
+def test_trusted_host_guard_is_thread_local_and_unwinds(
+    synthetic_module, manager: PatchManager, tmp_path: Path
+) -> None:
+    mod_name, module, _original = synthetic_module
+    classified = threading.Event()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def candidates(*_args, **_kwargs):
+        classified.set()
+        return (tmp_path / "file",)
+
+    patch = PythonPatch(
+        target=f"{mod_name}.fn",
+        wrap_handler=lambda original, *_args, **_kwargs: original(),
+        path_candidates=candidates,
+    )
+
+    def guarded() -> None:
+        with trusted_host_file_io():
+            entered.set()
+            assert release.wait(5)
+            assert module.fn() == "ORIGINAL"
+
+    with manager.extra_patches(_FakeSubstrate([patch]), [patch]):
+        thread = threading.Thread(target=guarded)
+        thread.start()
+        assert entered.wait(5)
+        try:
+            assert module.fn() == "ORIGINAL"
+            assert classified.is_set()
+        finally:
+            release.set()
+            thread.join(5)
+        classified.clear()
+        with pytest.raises(RuntimeError, match="boom"), trusted_host_file_io(), trusted_host_file_io():
+            assert module.fn() == "ORIGINAL"
+            assert not classified.is_set()
+            raise RuntimeError("boom")
+        assert module.fn() == "ORIGINAL"
+        assert classified.is_set()
 
 
 def test_extra_patches_rejects_after_translator_provider_without_performed_events(

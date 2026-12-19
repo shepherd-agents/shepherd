@@ -2,14 +2,10 @@
 
 Coding domain package for the Shepherd framework - provides GitHub integration and code review tasks for AI agents.
 
-## Installation
+## Source checkout
 
-```bash
-pip install shepherd-coding
-
-# With GitHub support
-pip install shepherd-coding[github]
-```
+These domain examples are available in the [contributor workspace](../../../CONTRIBUTING.md)
+and are outside the `shepherd-ai` 0.4.0 distribution.
 
 ## Quick Start
 
@@ -46,9 +42,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-The legacy PR workflow classes are still available for existing workflow
-pipelines, but the current public migration path is the function-form task
-surface.
+Use declared functions for new tasks. Legacy task class reconstruction is disabled.
 
 ```python
 from shepherd_coding import GitHubContext

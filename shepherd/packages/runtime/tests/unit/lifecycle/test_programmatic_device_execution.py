@@ -12,13 +12,11 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock
 
 import pytest
 from shepherd_core.effects import TaskCompleted, TaskStarted
-from shepherd_core.errors import TaskExecutionError
 from shepherd_core.foundation.protocols.device import (
     DeviceCapabilities,
     EffectBundle,
     ExecutionResult,
     ExecutionSpec,
-    SandboxExecutionError,
     TaskSpec,
 )
 from shepherd_core.types import ProviderCapabilities
@@ -188,10 +186,10 @@ class TestRunExecutorDeviceRouting:
     """Device routing in run_executor()."""
 
     @pytest.mark.asyncio
-    async def test_device_routing_triggers(self) -> None:
-        """When scope.current_device is set and executor is a bound @task method,
-        device.execute() is called."""
+    async def test_device_refuses_captured_source_before_start(self) -> None:
+        emitted: list[Any] = []
         scope = _make_scope()
+        scope.emit = lambda effect: emitted.append(effect)
         device = _make_mock_device(task_outputs={"greeting": "hello"})
         scope.current_device = device
 
@@ -202,9 +200,11 @@ class TestRunExecutorDeviceRouting:
             executor=instance.execute,
             task_name="GreetTask",
         ) as lifecycle:
-            await lifecycle.run_executor()
+            with pytest.raises(RuntimeError, match="class reconstruction is disabled"):
+                await lifecycle.run_executor()
 
-        device.execute.assert_called_once()
+        assert not any(isinstance(item, TaskStarted) for item in emitted)
+        device.execute.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_in_process_fallback_no_device(self) -> None:
@@ -259,8 +259,8 @@ class TestRunExecutorDeviceRouting:
         device.execute.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_in_process_fallback_no_task_source(self) -> None:
-        """Executor's class has _task_source=None: runs in-process."""
+    async def test_isolated_executor_refuses_no_task_source(self) -> None:
+        """Missing source cannot authorize local execution."""
         scope = _make_scope()
         device = _make_mock_device()
         scope.current_device = device
@@ -277,15 +277,16 @@ class TestRunExecutorDeviceRouting:
                 executor=instance.execute,
                 task_name="NoSourceTask",
             ) as lifecycle:
-                await lifecycle.run_executor()
+                with pytest.raises(RuntimeError, match="class reconstruction is disabled"):
+                    await lifecycle.run_executor()
 
             device.execute.assert_not_called()
         finally:
             instance.__class__._task_source = original_source
 
     @pytest.mark.asyncio
-    async def test_in_process_fallback_non_bound_executor(self) -> None:
-        """Lambda (non-bound method) executor: runs in-process."""
+    async def test_isolated_executor_refuses_non_bound_executor(self) -> None:
+        """Plain callables cannot silently run locally on an isolated device."""
         scope = _make_scope()
         device = _make_mock_device()
         scope.current_device = device
@@ -304,178 +305,14 @@ class TestRunExecutorDeviceRouting:
             executor=plain_fn,
             task_name="LambdaTask",
         ) as lifecycle:
-            await lifecycle.run_executor()
-
-        assert called
-        device.execute.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_device_outputs_deserialized(self) -> None:
-        """After device routing, _device_task_outputs has expected values."""
-        scope = _make_scope()
-        device = _make_mock_device(task_outputs={"greeting": "hello world"})
-        scope.current_device = device
-
-        instance = _make_greet_instance()
-        async with ExecutionLifecycle(
-            scope=scope,
-            provider=None,
-            executor=instance.execute,
-            task_name="GreetTask",
-        ) as lifecycle:
-            await lifecycle.run_executor()
-            assert lifecycle._device_task_outputs == {"greeting": "hello world"}
-
-    @pytest.mark.asyncio
-    async def test_effects_emitted_for_device_path(self) -> None:
-        """TaskStarted and TaskCompleted are emitted even on device path."""
-        scope = _make_scope()
-        device = _make_mock_device(task_outputs={"greeting": "hi"})
-        scope.current_device = device
-        emitted: list[Any] = []
-        scope.emit = lambda effect: emitted.append(effect)
-
-        instance = _make_greet_instance()
-        async with ExecutionLifecycle(
-            scope=scope,
-            provider=None,
-            executor=instance.execute,
-            task_name="GreetTask",
-        ) as lifecycle:
-            await lifecycle.run_executor()
-
-        started = [e for e in emitted if isinstance(e, TaskStarted)]
-        completed = [e for e in emitted if isinstance(e, TaskCompleted)]
-        assert len(started) == 1
-        assert started[0].task_name == "GreetTask"
-        assert len(completed) == 1
-
-    @pytest.mark.asyncio
-    async def test_cleanup_called_after_device_error(self) -> None:
-        """When device.execute() raises SandboxExecutionError, cleanup() is still called."""
-        scope = _make_scope()
-        device = _make_mock_device()
-        device.execute = AsyncMock(side_effect=SandboxExecutionError("boom", phase="task_execution"))
-        scope.current_device = device
-
-        instance = _make_greet_instance()
-        async with ExecutionLifecycle(
-            scope=scope,
-            provider=None,
-            executor=instance.execute,
-            task_name="GreetTask",
-        ) as lifecycle:
-            with pytest.raises(TaskExecutionError):
+            with pytest.raises(RuntimeError, match="class reconstruction is disabled"):
                 await lifecycle.run_executor()
 
-        device.cleanup.assert_called_once()
+        assert not called
+        assert not any(isinstance(item, TaskStarted) for item in emitted)
+        device.execute.assert_not_called()
 
 
-# ===========================================================================
-# 4. _build_programmatic_spec
-# ===========================================================================
-
-
-class TestBuildProgrammaticSpec:
-    """_build_programmatic_spec returns correct ExecutionSpec."""
-
-    @pytest.mark.asyncio
-    async def test_spec_fields(self) -> None:
-        """Returned spec has expected prompt, provider_config, and task_spec."""
-        scope = _make_scope()
-        # We need a lifecycle instance to call _build_programmatic_spec
-        instance = _make_greet_instance("world")
-
-        async with ExecutionLifecycle(
-            scope=scope,
-            provider=None,
-            executor=instance.execute,
-            task_name="GreetTask",
-        ) as lifecycle:
-            build_fn = lifecycle._build_programmatic_spec(instance.execute)
-            spec = build_fn({})
-
-        assert spec.prompt == ""
-        assert spec.provider_config == {}
-        assert spec.task_spec is not None
-        assert spec.task_spec.task_class_name == "GreetTask"
-
-    @pytest.mark.asyncio
-    async def test_task_spec_source(self) -> None:
-        """task_spec.task_source contains class source code."""
-        scope = _make_scope()
-        instance = _make_greet_instance()
-
-        async with ExecutionLifecycle(
-            scope=scope,
-            provider=None,
-            executor=instance.execute,
-            task_name="GreetTask",
-        ) as lifecycle:
-            build_fn = lifecycle._build_programmatic_spec(instance.execute)
-            spec = build_fn({})
-
-        assert spec.task_spec is not None
-        # Source should contain the class definition
-        assert "GreetTask" in spec.task_spec.task_source
-        assert "execute" in spec.task_spec.task_source
-
-    @pytest.mark.asyncio
-    async def test_task_spec_inputs(self) -> None:
-        """task_spec.task_inputs matches serialized inputs."""
-        scope = _make_scope()
-        instance = _make_greet_instance("world")
-
-        async with ExecutionLifecycle(
-            scope=scope,
-            provider=None,
-            executor=instance.execute,
-            task_name="GreetTask",
-        ) as lifecycle:
-            build_fn = lifecycle._build_programmatic_spec(instance.execute)
-            spec = build_fn({})
-
-        assert spec.task_spec is not None
-        assert spec.task_spec.task_inputs == {"name": "world"}
-
-    @pytest.mark.asyncio
-    async def test_task_spec_output_fields(self) -> None:
-        """task_spec.output_fields contains 'greeting'."""
-        scope = _make_scope()
-        instance = _make_greet_instance()
-
-        async with ExecutionLifecycle(
-            scope=scope,
-            provider=None,
-            executor=instance.execute,
-            task_name="GreetTask",
-        ) as lifecycle:
-            build_fn = lifecycle._build_programmatic_spec(instance.execute)
-            spec = build_fn({})
-
-        assert spec.task_spec is not None
-        assert "greeting" in spec.task_spec.output_fields
-
-    @pytest.mark.asyncio
-    async def test_task_spec_is_async(self) -> None:
-        """task_spec.is_async is False for sync execute."""
-        scope = _make_scope()
-        instance = _make_greet_instance()
-
-        async with ExecutionLifecycle(
-            scope=scope,
-            provider=None,
-            executor=instance.execute,
-            task_name="GreetTask",
-        ) as lifecycle:
-            build_fn = lifecycle._build_programmatic_spec(instance.execute)
-            spec = build_fn({})
-
-        assert spec.task_spec is not None
-        assert spec.task_spec.is_async is False
-
-
-# ===========================================================================
 # 5. Preflight validation
 # ===========================================================================
 
@@ -499,8 +336,8 @@ class TestPreflightValidation:
         result = preflight_check_spec(spec)
         assert result.is_ok
 
-    def test_programmatic_spec_no_error(self) -> None:
-        """Programmatic spec (with task_spec) passes even with empty prompt."""
+    def test_programmatic_spec_refused(self) -> None:
+        """Reject even well-formed class specifications."""
         ts = TaskSpec(
             task_source="class Foo: pass",
             task_class_name="Foo",
@@ -511,7 +348,8 @@ class TestPreflightValidation:
         )
         spec = ExecutionSpec(prompt="", provider_config={}, task_spec=ts)
         result = preflight_check_spec(spec)
-        assert result.is_ok
+        assert not result.is_ok
+        assert "class reconstruction is disabled" in result.errors[0]
 
     def test_programmatic_spec_empty_source_error(self) -> None:
         """Programmatic spec with empty task_source produces error."""

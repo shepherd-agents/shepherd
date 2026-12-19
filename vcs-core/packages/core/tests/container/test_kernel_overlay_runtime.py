@@ -8,6 +8,7 @@ import subprocess
 import sys
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from vcs_core import build_builtin_substrate_context
@@ -451,8 +452,7 @@ def test_kernel_runtime_push_crash_recovery(
     runtime_workspace: Path,
     kernel_overlay_state_root: Path,
 ) -> None:
-    """R1b test 7: dirty flag protocol interacts correctly with overlay."""
-    from vcs_core.testing import write_dirty_flag
+    """R1b test 7: a retained original push run repairs physical bytes after reopening."""
 
     repo_path = runtime_workspace / ".vcscore"
 
@@ -478,20 +478,24 @@ def test_kernel_runtime_push_crash_recovery(
     mg1.exec("filesystem", "write", scope=task, path="crash.txt", content=b"crash-data")
     mg1.merge(task, mg1.ground)
 
-    # Simulate crash: write dirty flag without completing push
-    write_dirty_flag(str(repo_path), "crash-session")
+    # Interrupt a real versioned push after original inputs and its dirty marker
+    # are retained. A naked old dirty flag is deliberately no longer recoverable.
+    with (
+        patch("vcs_core.materialization.apply_workspace", side_effect=OSError("interrupted push")),
+        pytest.raises(OSError, match="interrupted push"),
+    ):
+        mg1.push()
+    assert not (runtime_workspace / "crash.txt").exists()
     mg1.deactivate()
 
     # Session 2: activate with recover="repair"
     mg2 = _make_mg()
     mg2.activate(recover="repair")
 
-    # Repair should have advanced materialized ref
+    # Repair proves the original physical target before advancing bookkeeping.
     assert mg2.status().commits_ahead == 0
-
-    # The synthetic repair advanced bookkeeping without applying the physical
-    # side effect, so fail-closed admission should report the mismatch.
-    with pytest.raises(RuntimeError, match=r"crash.txt.*worktree-not-adopted"):
-        mg2.push()
+    assert (runtime_workspace / "crash.txt").read_bytes() == b"crash-data"
+    assert mg2.push().total_operations == 0
+    assert (runtime_workspace / "crash.txt").read_bytes() == b"crash-data"
 
     mg2.deactivate()

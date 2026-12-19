@@ -144,3 +144,27 @@ def test_workspace_run_wrapper_delegates_outputs_refresh_and_json_projection() -
         run.output().settlement_policy()
     with pytest.raises(WorkspaceControlError, match="no output named"):
         run.output("other")
+
+
+def test_direct_review_requires_one_owned_workspace_output() -> None:
+    record = RunRecordStub(run_ref="run-1", status="failed")
+    workspace = FakeWorkspace(runs=FakeRuns(output_refs=(), shown={"run-1": record}))
+    run = WorkspaceRun(workspace, record)
+    assert run.status == "failed"
+    with pytest.raises(WorkspaceControlError, match=r"run-1.*failed"):
+        _ = run.output_state
+    out = run_output_ref()
+    workspace.runs.output_refs = (out, out)
+    with pytest.raises(WorkspaceControlError, match="multiple"):
+        _ = run.outputs
+    with pytest.raises(WorkspaceControlError, match="multiple"):
+        run.select()
+    other = run_output_ref(output_name="other")
+    workspace.runs.output_refs = (out, other)
+    assert run.output("other").output_name == "other"
+    with pytest.raises(WorkspaceControlError, match="multiple"):
+        _ = run.changed_paths
+    workspace.runs.output_refs = (other,)
+    with pytest.raises(WorkspaceControlError, match="workspace"):
+        run.discard()
+    assert not workspace.settlements

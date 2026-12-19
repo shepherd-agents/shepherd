@@ -270,6 +270,7 @@ def _resolve_contexts(
         try:
             ctx = scope.get_context(name)
             if isinstance(ctx, expected_type):
+                # Context field metadata names ExecutionContext subtypes; isinstance checks that declared type.
                 resolved[name] = cast("ExecutionContext", ctx)
                 continue
         except KeyError:

@@ -1,97 +1,107 @@
 # Tasks
 
 > Page status: release-ready
-> Source state: shipped-source
-> Applies to: Shepherd v0.3.0
-> Owner: @docs-system-owner (TBD)
-> Validation: scripts/check_shepherd_docs.py
+> Source state: checked-example
+> Applies to: Shepherd v0.4.0
+> Owner: Shepherd maintainers
+> Validation: docs/_src/shepherd/quickstart/test_world_hero.py
 
-*Concept. The mental model behind Shepherd. Steps live in the quickstart, signatures in the reference.*
+*Concept. Decide who supplies the work and what access they need.*
 
-A **task** is a typed Python function used as a **contract**. The signature
-declares what the task is given and what it may touch; the docstring states
-the goal. In shipped 0.3.0, the way that contract is executed is a
-**retained run**: a provider-run agent acts as the task's body, and its work
-comes back as a retained output you inspect and settle
-(see [Runs](runs.md)).
+If you already have the new text, [propose it directly](../start/index.md#bring-your-own-editor)
+with `ws.edit(path, text)`. For an agent or executable Python, register the task
+once and use the returned handle to start a run. Every run gets its own
+ID and review decision.
+
+## Declare instructions
+
+Save this as `declare.py` in a new project with a `README.md`. Run
+`shepherd init` and `python declare.py`.
+
+```python title="declare.py"
+--8<-- "quickstart/instructions.py:declare"
+```
+
+The script prints `improve_readme@v1`. It needs no credentials or worker.
+Inspect the declaration with `shepherd task show improve_readme@v1`.
+The docstring supplies instructions. The [signature](permissions.md) grants
+read-write access to the repository and accepts a string goal.
+
+Use `@sp.agent` on a trusted function with a docstring and optional
+`...`. Python can execute module-level statements when you import a file.
+Never import generated or untrusted code to extract instructions.
+If source is unavailable, for instance in a notebook, construct the same
+declaration as data.
+
+```python
+--8<-- "quickstart/declaration_data.py:data"
+```
+
+## Delegate to Claude
+
+On a [supported Mac](../roadmap.md#host-requirements) with CPython 3.12,
+install the Claude CLI, sign in and check `shepherd doctor claude` inside the project. Review the
+files and access you grant. Running this next block sends a **live request**
+that can incur costs. Only run it with a project you are willing to share
+with the provider. A separate Python worker is unnecessary.
 
 ```python
 import shepherd as sp
 
-@sp.task
-def write_note(repo: sp.May[sp.GitRepo, sp.ReadWrite], topic: str) -> None:
-    """Write one note about `topic` into the repository."""
+with sp.open(".") as ws:
+    task = ws.tasks.task("improve_readme@v1")
+    run = task.run(
+        repo=ws.git_repo(),
+        goal="Explain the offline demo",
+        runtime={"provider": "claude"},
+    )
+    print(ws.ref.id, run.run_ref, run.changed_paths)
+    print(run.read_text("README.md"))
 ```
 
-That function has no body, and that is the point: the contract *is* the
-program. What the agent is asked to do, and what it is allowed to touch, are
-both projections of those few lines.
+Use the run ID to [inspect the proposal](runs.md#inspect-a-run).
+The managed Claude route requires one repository and an explicit
+provider. Unsupported configurations fail before the provider starts.
 
-## The signature carries the meaning
+## Run Python in a worker
 
-Every part of a task's declaration does semantic work; nothing is decoration.
+Put the function body in its own Python file, such as `tasks.py`.
+When that module resolves to one source file, use
+`task = ws.tasks.register("tasks:fix")`. With isolated Python or an
+ambiguous module name, use `ws.tasks.register_file("tasks.py", entrypoint="fix")`.
+For generated source, use `ws.tasks.register_source` with `task_id`,
+`module`, `entrypoint` and `source_text`.
 
-- **Parameters are the inputs.** The arguments you pass are the material the
-  work is done over — the repository, the topic — presented under the name
-  and type you gave them.
-- **Grants ride the parameters.** `May[GitRepo, ReadWrite]` on `repo` is a
-  [permission](permissions.md) declaration — a bare `repo: GitRepo` is its
-  writable shorthand: reading the signature *is* reading the permission
-  surface, and under a jailed [placement](placements.md) the grant is
-  enforced by the operating system.
-- **The docstring is the instruction.** It states the goal in plain English,
-  and it is what the executing agent is actually asked to do — not
-  documentation kept around for human readers only.
+Shepherd captures a single source file. It loads submitted code in the
+confined worker, so keep the calling script separate. Omit provider
+options when running the body. See the [two-directory example](../guides/grant-repo-access.md)
+for setup, accepted imports and the task's file interface.
 
-## The docstring is not a comment
+## Update a definition
 
-In ordinary Python a docstring is inert documentation. On a task it is
-behavioral: edit the docstring and you have edited the program, exactly as if
-you had edited a function body in classical code. Two tasks identical except
-for their docstrings are two different programs sharing a signature.
+Registering the same active definition again returns its exact handle.
+Changing a goal at run time does not create a new task version. A change to
+the declaration or implementation requires an explicit update. For example,
+after editing the instructions in `declare.py`, replace the registration line
+with `task = ws.tasks.update("improve_readme", improve_readme, base_version="v1")`.
+Use the version you actually reviewed. If it is stale, inspect the current
+definition before updating.
 
-Treat docstring edits accordingly — review them as behavior changes, not
-style fixes. "Tightened the wording" on a task docstring is the same kind of
-change as "tightened the loop condition" anywhere else.
+`task.task_ref` gives the exact reference, and `task.definition` gives its
+recorded definition. An existing v1 handle still names v1 after an update.
+On reopening, use `ws.tasks.task("improve_readme@v1")` for that version or
+`ws.tasks.task("improve_readme")` to follow the active version. Switching
+between instructions and an executable body requires a new name.
 
-## Bodyless and bodied tasks
+## Run trusted Python locally
 
-The bodyless form above is the purest shape: signature plus docstring, the
-whole body delegated to the executing agent of a retained run
-(`workspace.run(...)` — the [quickstart](../start/index.md) runs one
-end-to-end). A task can instead have a **body** — ordinary Python you wrote —
-which runs as ordinary Python.
+The `offline-task` demo uses `@sp.task` to invoke a local function with
+your own privileges. Try it in an ordinary directory outside a managed project.
 
-Two boundaries to be explicit about, because they are easy to assume
-otherwise. **Calling a bodyless task directly** — `my_task(...)` inside
-`with sp.workspace(model=...)` — is a planned surface that has **not**
-shipped: nothing serves the ambient call yet — it fails loudly rather
-than reaching a model, and a task that declares repository access refuses
-outright (`AmbientWorldAccessRefused`) with the retained-run remedy. And
-handles are **one-directional today**: `repo: GitRepo` in a signature is a
-shipped grant, but a handle-typed *return* (`-> GitRepo`) refuses — returned
-handles are a planned surface, and a task's world output arrives as a
-retained changeset instead. See
-[Roadmap](../roadmap.md).
+```bash
+shepherd demo write offline-task > local.py
+python local.py
+```
 
-## What a task is not
-
-- **Not a prompt template.** A template produces a string and walks away. A
-  task carries typed inputs, declares what it may touch, and its execution
-  leaves a durable record (see [Runs](runs.md)). The prompt is a *derived
-  artifact* of the contract, not the thing you author.
-- **Not a raw model call.** Calling a provider directly gets you text and a
-  shrug. Running a task gets you a recorded run, a reviewable retained
-  output, and an explicit settlement step — the difference between an HTTP
-  request and a database transaction.
-- **Not an implicit side-effecting agent.** A task's work is captured to a
-  retained output beside your files; nothing lands silently. What crossed the
-  boundary is recorded on the run as [effects](effects.md).
-
-## Where tasks sit
-
-A task is the *declaration*. Executing it as a retained run produces a
-[run](runs.md), the durable record of that one execution; its declared
-[permissions](permissions.md) bound what the execution may touch, and the
-[placement](placements.md) decides whether the OS enforces that bound. The
-[quickstart](../start/index.md) shows all of it in one working program.
+This returns a string directly. For a retained workspace proposal, use one
+of the [managed operations](../start/index.md).

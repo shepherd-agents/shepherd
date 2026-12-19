@@ -12,7 +12,7 @@ fresh GitBackend over a tmp_path .git/ directory, and asserts:
   coordinator commit) lands and the index correctly returns two
   citers.
 
-Treats build_oracle_graph and run_phase_b from tests.support.oracle as
+Treats build_oracle_graph and run_phase_b from tests.commons_support.oracle as
 the shared harness: same inputs, different backend.
 """
 
@@ -21,8 +21,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
+from commons_support import oracle
 from commons_vcs.backends.git import GitBackend
-from support import oracle
 
 if TYPE_CHECKING:
     from pathlib import Path

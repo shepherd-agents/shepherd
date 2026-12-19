@@ -125,8 +125,8 @@ def _resolve(target_type: type[T]) -> T:
         raise NoBindingForTypeError(target_type)
 
     bindings = scope.all_bindings()  # innermost-first order from the scope chain
-    exact: list[Any] = []
-    iso: list[Any] = []
+    exact: list[T] = []
+    iso: list[T] = []
     for b in bindings:
         ctx = b.context
         if type(ctx) is target_type:

@@ -87,6 +87,10 @@ EXPECTED_PACKAGE_ROOT_EXPORTS = {
     "SubstrateCommandError",
     "SiblingGroupRecoveryRequiredError",
     "WorkspaceAuthorityRecoveryRequiredError",
+    # Exact-head read failures named by the selected-binding reader extraction
+    # (docs/readiness/execplans/2026-09-28-vcscore-selected-binding-reader.md).
+    "MalformedRevisionHeadError",
+    "UnknownRevisionHeadError",
     # Recovery's SIGTERM-to-interrupt bridge, promoted to the package root by the
     # interrupted-run-recovery feature.
     "terminate_as_interrupt",
@@ -102,6 +106,7 @@ EXPECTED_SPI_EXPORTS = {
     "DriverAuthorityRequiredError",
     "GrowthBound",
     "KeyedJsonPut",
+    "RawFilePut",
     "KeyedJsonTreeDraft",
     "ReadSafety",
     "RevisionContentDraft",

@@ -27,10 +27,16 @@ from shepherd_dialect.workspace_control import (
 from vcs_core import FilesystemSubstrate, MarkerSubstrate, Store, VcsCore, build_builtin_substrate_context
 from vcs_core.runtime_api import native_jail_available
 from vcs_core.runtime_substrate import TaskTraceSubstrateDriver
-from vcs_core.substrates import detect_overlay_backend
 
 from .recovery_core import AMENDMENT, PLAN_PATH, classify_failure, make_plan
-from .tasks import LIVE_ARTIFACT_TASK_REF, LIVE_REVIEW_TASK_REF, STATIC_ARTIFACT_TASK_REF
+from .tasks import (
+    LIVE_ARTIFACT_TASK_REF,
+    LIVE_REVIEW_TASK_REF,
+    STATIC_ARTIFACT_TASK_REF,
+    live_artifact_task,
+    live_review_task,
+    static_artifact_task,
+)
 from .tile import (
     ARTIFACT_PATH,
     DEFAULT_MODEL,
@@ -117,7 +123,6 @@ def bootstrap(*, example_root: str | Path | None = None) -> None:
     _require_example_root(example_root)
     _require_importable("shepherd_dialect", "Shepherd workspace-control")
     _require_importable("vcs_core", "VcsCore retained-output custody")
-    _require_overlay_backend()
 
 
 def default_prompt() -> str:
@@ -141,14 +146,8 @@ def open_workspace(
     root = Path(tempfile.mkdtemp(prefix=f"shepherd-{_slug(name)}-"))
     root.mkdir(parents=True, exist_ok=True)
     store = Store(str(root / ".vcscore"))
-    # Pick a copy-on-write carrier for the isolated run scopes: kernel/fuse overlay on
-    # Linux, APFS clonefile on macOS. Auto-detect so the notebooks run on any platform
-    # with a usable backend instead of hardcoding the macOS carrier.
-    backend = detect_overlay_backend()
-    if backend is None and sys.platform == "darwin":
-        backend = "clonefile"
-    config = {"backend": backend} if backend else None
-    context = build_builtin_substrate_context(store=store, workspace=root, config=config)
+    # The public platform policy supplies an overlay, clonefile or portable copy carrier.
+    context = build_builtin_substrate_context(store=store, workspace=root)
     mg = VcsCore(
         str(root),
         substrates=[
@@ -176,7 +175,7 @@ def open_workspace(
         trace_store_path=root / ".vcscore" / "shepherd" / "trace.sqlite",
         workspace_path=root,
     )
-    control.tasks.register(TASK_REF, may_default="ReadWrite")
+    control.tasks.register(static_artifact_task)
     flow = control.flows.open(name=name, metadata=dict(metadata or {}))
     return LaunchWorkspace(control=control, flow=flow, repo=control.git_repo(), root=root)
 
@@ -197,7 +196,7 @@ def run_static(
     if output_text is not None:
         args["output_text"] = output_text
     elif output_content is not None:
-        args["output_content"] = output_content
+        args["output_text"] = json.dumps(output_content, indent=2, sort_keys=True)
     return workspace.flow.fork(
         TASK_REF,
         repo=workspace.repo,
@@ -247,11 +246,11 @@ def run_with_artifact_refs(
     metadata: Mapping[str, object] | None = None,
 ) -> WorkspaceRun:
     """Run a static task while preserving multiple durable artifact citations."""
-    args: dict[str, object] = {"output_path": output_path, **_validated_artifact_refs(refs)}
+    args: dict[str, object] = {"output_path": output_path, "inputs": _validated_artifact_refs(refs)}
     if output_text is not None:
         args["output_text"] = output_text
     elif output_content is not None:
-        args["output_content"] = output_content
+        args["output_text"] = json.dumps(output_content, indent=2, sort_keys=True)
     return workspace.flow.fork(
         TASK_REF,
         repo=workspace.repo,
@@ -332,7 +331,7 @@ def run_claude_review(
         LIVE_REVIEW_TASK_REF,
         repo=workspace.repo,
         name=name,
-        args={"prompt": prompt, "output_path": output_path, **_validated_artifact_refs(refs)},
+        args={"prompt": prompt, "output_path": output_path, "inputs": _validated_artifact_refs(refs)},
         after=after,
         runtime=_claude_runtime(model=model),
         placement="auto",
@@ -500,8 +499,8 @@ def _claude_runtime(*, model: str | None = None) -> dict[str, object]:
 def _ensure_live_tasks_registered(workspace: LaunchWorkspace) -> None:
     if workspace._live_tasks_registered:
         return
-    workspace.control.tasks.register(LIVE_ARTIFACT_TASK_REF, may_default="ReadWrite")
-    workspace.control.tasks.register(LIVE_REVIEW_TASK_REF, may_default="ReadWrite")
+    workspace.control.tasks.register(live_artifact_task)
+    workspace.control.tasks.register(live_review_task)
     workspace._live_tasks_registered = True
 
 
@@ -539,23 +538,6 @@ def _require_importable(module_name: str, label: str) -> None:
         raise NotebookSetupError(
             f"{label} is not importable in this kernel. Launch from the repository root with `make notebooks`."
         )
-
-
-def _require_overlay_backend() -> None:
-    """Each run forks an isolated, reversible scope, which needs a copy-on-write carrier.
-
-    macOS uses the APFS clonefile carrier automatically. Linux uses a kernel or FUSE
-    overlay; unprivileged containers need fuse-overlayfs. Fail early with an actionable
-    message instead of the low-level "no overlay backend is available" raised mid-run.
-    """
-    if detect_overlay_backend() is not None or sys.platform == "darwin":
-        return
-    raise NotebookSetupError(
-        "These notebooks fork an isolated, reversible workspace scope per run, which needs a "
-        "copy-on-write overlay backend. None is available on this Linux host. Install FUSE "
-        "overlayfs (Debian/Ubuntu: `sudo apt-get install -y fuse-overlayfs`), then restart the "
-        "kernel. `make notebooks` checks this for you."
-    )
 
 
 def _validated_artifact_refs(refs: Mapping[str, object]) -> dict[str, object]:

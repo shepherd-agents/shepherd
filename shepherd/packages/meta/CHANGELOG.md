@@ -5,6 +5,98 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0]
+
+Start with a fresh workspace and keep older stores separately. There is no
+migration from earlier workspace formats. On the same host, you can restore
+a saved selection after losing the checkout if the local history is intact.
+An interrupted checkout update can still require the original directory.
+Keep separate backups of your Git history and any uncaptured edits.
+
+Propose an edit, review it and keep working from the accepted result
+before changing your local files. Two proposals can start from the same
+snapshot. Select one, apply a disjoint edit and read both in a fresh
+process. Try the [continuation example](../../../examples/workspace-handles/continue_after_apply.py)
+in a temporary project.
+
+### Added
+
+- Run `shepherd demo write quickstart > demo.py`, `shepherd init`,
+  `shepherd doctor` and `python demo.py` in a fresh directory. The offline
+  demo needs Git and CPython 3.11–3.14 on Apple Silicon or glibc Linux
+  (x86-64 or ARM64). No model account or worker is required.
+- Read selected text with `ws.read_text(path)`. Use `ws.edit(path, text)`
+  for text from your editor or model, or `ws.edit(path, sp.FROM_CHECKOUT)`
+  for a local edit. Review the returned run with `run.read_text(path)`,
+  then call `run.select()`, `run.apply()` or `run.discard()` once.
+  Each proposal covers one regular non-executable file up to 1 MiB of UTF-8.
+- Save local history outside a Git checkout. Find the full workspace ID with
+  `shepherd workspace list` and inspect pending proposals with
+  `shepherd workspace info ID`. If the checkout disappears, use
+  `shepherd workspace restore ID NEW_DIRECTORY` on the same host to restore
+  the selection into a new Git worktree with an empty index. The original
+  Git history and unsaved edits are outside the saved workspace.
+- Use `shepherd workspace delete ID` to remove one local history after
+  reviewing what will be lost and confirming the full ID. Your checkout
+  and Git history stay in place.
+- Declare instructions with `@sp.agent` in a trusted Python file or
+  `sp.AgentSpec` in a notebook. Registration needs no provider. Run a
+  single-repository agent with the signed-in Claude CLI on Apple Silicon
+  using CPython 3.12 and Seatbelt. Check readiness with `shepherd doctor claude`.
+- Register a Python implementation by file, unique module path or explicit
+  source. A managed function uses `TaskRepo` to read and write bytes.
+  Give it disjoint roots with separate grants, inspect changes per binding
+  and decide once for the complete output.
+- Install the verified worker interpreter with `shepherd runtime install`.
+  Run `shepherd doctor python` to check assembly and confined imports.
+- Preview local checkout updates with `vcs-core push --dry-run`. Add
+  `--json` for a file-by-file report of matching paths and remaining writes.
+  Use `vcs-core push` to update the files. Staged and intent-to-add entries
+  in the managed project block physical updates until you resolve them.
+- Inspect an interrupted run with `shepherd run repair --seal RUN_ID`.
+  Use `--resume` to restore a retained proposal and its trace for review
+  without running the task again. Use `--cancel` to abandon an identified
+  unsealed child or staged text. You can repeat an interrupted repair.
+
+### Changed
+
+- Start in a fresh project with `shepherd init`. Preserve any earlier stores
+  and project files. The new installer rejects older pre-1.0 stores and
+  path-based workspace references.
+- Replacement and recovery preserve modes `0600`, `0644`, `0700` and `0755`.
+  Other file modes are unsupported.
+
+- Registration returns an exact versioned task handle. Repeating an
+  identical active definition reuses it. A changed definition requires an
+  explicit update against the current version. Producer attribution and
+  linked execution of a task graph are unsupported.
+- Managed Python uses a separate CPython 3.12.13 worker. Third-party client
+  packages are unavailable inside it. Use Apple Silicon with Seatbelt or
+  unprivileged glibc Linux ARM64 with Landlock ABI 7 or later and no active
+  capabilities. The client supports CPython 3.11–3.14 on both hosts.
+
+### Fixed
+
+- Preserve both accepted edits across a restart and retain the decision
+  records needed to retry an interrupted application.
+- Give the Claude CLI a writable per-run temporary directory for project
+  shell checks on macOS ARM64.
+
+### Removed
+
+- The legacy `shepherd.agent` module. For instructions, import `shepherd as sp`,
+  use the `@sp.agent` decorator and register the result with `ws.tasks.register`.
+- The `citation-checker` extra and `shepherd-check-citations` command from
+  the bundled distribution.
+
+### Security
+
+- Loading task classes from source is disabled for direct calls, provider
+  responses, cached results and transforms. Declare local tasks in trusted
+  Python or register source for prepared execution.
+- Linux confinement now protects existing file sizes outside permitted
+  write locations. Unsupported Landlock versions fail the worker readiness check.
+
 ## [0.3.1] - 2026-09-09
 
 ### Added

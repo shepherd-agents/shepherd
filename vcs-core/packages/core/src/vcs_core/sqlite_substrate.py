@@ -338,7 +338,7 @@ class SQLiteSubstrate:
             self._db_path = candidate.resolve(strict=False)
         configured_runtime_root = config.get("runtime_root")
         if configured_runtime_root is None:
-            self._runtime_root = self._workspace / ".vcscore" / "runtime" / "sqlite"
+            self._runtime_root = Path(ctx.store.repo_path) / "runtime" / "sqlite"
         else:
             candidate = Path(str(configured_runtime_root))
             if not candidate.is_absolute():
@@ -524,7 +524,7 @@ class SQLiteSubstrate:
 
     def latest_reconcile_preflight(self, plan: SqlReplayPlan) -> PreflightResult | None:
         latest: dict[str, object] | None = None
-        for commit in self._pipeline.store.walk_pending(max_count=10_000):
+        for commit in self._pipeline.store.walk_pending():
             meta = commit.metadata
             if meta.get("substrate") != self.name or meta.get("type") != "SqlReconcileRecorded":
                 continue

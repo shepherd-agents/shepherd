@@ -157,11 +157,8 @@ def _apply_task_decorator(cls: type, guidance: str, cacheable: bool | None = Non
         # or simpler: just return the class if we didn't need to wrap it?
         # But wait, 'cls' here IS the class being defined.
         # If it inherits from a Taskified class, then TaskMixin is in MRO.
-        # Examples:
-        # @task
-        # class Child(Parent): ...
-        # Parent is already Taskified.
-        # So Child.__mro__ contains TaskMixin.
+        # A child decorated with @task already has TaskMixin in its MRO when
+        # its parent is taskified.
 
         # In this case, we simply wrap it in a standard class to attach new metadata/helpers?
         # Actually, if we re-apply TaskMixin, we get MRO conflict.

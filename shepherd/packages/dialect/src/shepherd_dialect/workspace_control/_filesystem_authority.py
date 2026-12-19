@@ -8,11 +8,11 @@ from typing import TYPE_CHECKING, Any, cast
 
 from shepherd_dialect.permission_plan import CarrierCheckAuthority, PermissionPlan
 from shepherd_dialect.permission_plan import install as install_permission_plan
+from shepherd_dialect.workspace_control._authority_decision import decide_gitrepo_authority_request
 from shepherd_dialect.workspace_control.authority import (
     GitRepoAuthorityDecisionPolicy,
     GitRepoAuthoritySurface,
     GitRepoGrantClamp,
-    decide_gitrepo_authority_request,
     gitrepo_authority_surface_for_grant,
 )
 
@@ -35,11 +35,11 @@ class WorkspaceFilesystemAuthorityMergeProvider:
 
     @property
     def effective_match_digest(self) -> str:
-        return cast("str", self.surface.effective_match_digest)
+        return self.surface.effective_match_digest
 
     @property
     def authority_surface_plan_digest(self) -> str:
-        return cast("str", self.surface.authority_surface_plan_digest)
+        return self.surface.authority_surface_plan_digest
 
     @property
     def permission_plan(self) -> PermissionPlan:
@@ -66,10 +66,7 @@ class WorkspaceFilesystemAuthorityMergeProvider:
 
     def decide(self, request: object) -> AuthorityDecision:
         """Evaluate one classified vcs-core request through the dialect Match surface."""
-        return cast(
-            "AuthorityDecision",
-            decide_gitrepo_authority_request(request=request, surface=self.surface, policy=self.policy),
-        )
+        return decide_gitrepo_authority_request(request=request, surface=self.surface, policy=self.policy)
 
     def execution_options(self) -> CommandExecutionOptions:
         """Build framework execution controls for authority terminalization."""

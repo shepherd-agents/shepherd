@@ -94,7 +94,7 @@ def lower_may_resolution_to_confinement(
 # --- v0.2: per-binding grant lowering -------------------------------------------------
 #
 # Where ``may=`` lowers one whole-workspace profile, per-binding grants lower a *set* of
-# writable roots — one bound ``GitRepo``/``Folder`` per parameter, each granted ReadOnly or
+# writable roots — one bound ``GitRepo`` per parameter, each granted ReadOnly or
 # ReadWrite in the task signature. The lowering is deliberately whole-root per binding
 # (∅-or-all), which is what keeps it sound without the two walls (W4 ``commit_prepared`` and
 # the SPI binding-discriminator): a within-binding proper subset is Tier-3, excluded here.

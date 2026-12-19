@@ -1,6 +1,6 @@
 [project]
 name = "shepherd-dialect"
-version = "0.3.0"
+version = "0.4.0"
 description = "The Shepherd dialect over vcs-core's execution-mechanism SPI: the run driver."
 requires-python = ">=3.11"
 dependencies = [
@@ -8,12 +8,18 @@ dependencies = [
     "shepherd-runtime",
     "vcs-core",
     # D1 (B4b slice 1, ratified 2026-06-10): the harvested identity library.
-    # Only the kernel ring is imported (runtime-free by the retention-facade
-    # guarantee); the dialect import-boundary test enforces it.
+    # The trace builder consumes the kernel ring; workspace-control also consumes schemas
+    # and SQLiteTraceStore for output descriptor publication/resolution. test_trace.py
+    # checks the trace component's import boundary, not the entire dialect dependency.
     "shepherd2",
     # The `shepherd` sugar CLI (B4b slice 3 W3).
     "click>=8.0",
+    # Imported directly at module level; previously supplied only through shepherd-core.
+    "pydantic>=2.0",
 ]
+# The confined declaration worker imports the minimal guest facade declared in
+# _runtime_packages.py. The full client facade depends on this package.
+# integration-tests/test_worker_image_guard.py checks every guest runtime import.
 
 # The CLI driver-plugin config (B4b slice 3 W3): vcs-core's plugin discovery
 # finds the run driver so a repo can bind it by name at the process level.
@@ -51,8 +57,15 @@ testpaths = ["tests"]
 # is on pythonpath declaratively rather than via a conftest sys.path.insert.
 pythonpath = ["src", "tests"]
 addopts = ["-q", "-m", "not container"]
+# Each native case materializes a task image of about 90 MiB in its tmp_path. With "failed",
+# pytest keeps scratch only when a test's call phase fails, in direct invocations as in the Make
+# targets; a failure in fixture setup or teardown loses it too. Pass
+# `-o tmp_path_retention_policy=all` to inspect passing cases or a fixture failure.
+tmp_path_retention_policy = "failed"
 markers = [
+    "prepared_native: real prepared registration/execution on a qualified native runtime",
     "container: needs Linux kernel features (Landlock, fuse-overlayfs); run via `make test_container` in vcs-core/packages/core",
+    "workspace_component: fast workspace-control unit/component tests with no real retained-run workspace",
     "workspace_smoke: minimal real workspace-control canaries for the local fast lane",
     "workspace_native_jail: workspace-control tests that require a proven native syscall jail",
     "slow: expensive /workspace-control scenario tests excluded from fast local dialect checks",
@@ -61,3 +74,21 @@ markers = [
 
 [tool.ruff]
 extend = "../../../ruff.toml"
+
+[tool.mypy]
+# Source-typing configuration for `make typecheck-dialect`, which runs from this directory so that
+# `shepherd` resolves to the installed facade rather than the repository-root shim. The checked
+# perimeter is named in that target; see docs/readiness/execplans/2026-09-18-engineering-feedback.md.
+python_version = "3.11"
+strict = true
+# The repository-root `shepherd/__init__.py` shim would otherwise let mypy crawl above `src/` and
+# name these files `shepherd.packages.dialect.src.*`; `src/` is the only package base.
+explicit_package_bases = true
+mypy_path = "$MYPY_CONFIG_FILE_DIR/src"
+
+[[tool.mypy.overrides]]
+# shepherd2 ships no `py.typed` (R0 open item). Read its source annotations instead of treating the
+# imported kernel ring as `Any`. This qualifies dialect's source typing only: an installed consumer
+# still sees shepherd2 as untyped.
+module = ["shepherd2", "shepherd2.*"]
+follow_untyped_imports = true

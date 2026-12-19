@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -101,9 +102,9 @@ def test_launch_helper_forwards_validated_artifact_refs_to_static_flow_without_w
     assert call["metadata"] is metadata
     args = call["args"]
     assert args["output_path"] == "consumer.json"
-    assert args["output_content"] == {"used": True}
-    assert isinstance(args["source"], RunArtifactInputRef)
-    assert args["source"].label == "source"
+    assert json.loads(args["output_text"]) == {"used": True}
+    assert isinstance(args["inputs"]["source"], RunArtifactInputRef)
+    assert args["inputs"]["source"].label == "source"
 
 
 def test_launch_helper_registers_live_tasks_lazily_without_workspace(launch_helpers) -> None:
@@ -150,7 +151,7 @@ def test_launch_helper_registers_live_tasks_lazily_without_workspace(launch_help
     assert flow.calls[0]["placement"] == "auto"
     assert flow.calls[1]["runtime"] == {"provider": "claude", "model": "sonnet"}
     assert flow.calls[1]["placement"] == "auto"
-    assert isinstance(flow.calls[1]["args"]["source"], RunArtifactInputRef)
+    assert isinstance(flow.calls[1]["args"]["inputs"]["source"], RunArtifactInputRef)
 
 
 class _FakeFlow:
@@ -166,9 +167,9 @@ class _FakeTasks:
     def __init__(self) -> None:
         self.registrations: list[str] = []
 
-    def register(self, source: str, *, may_default: str) -> None:
-        assert may_default == "ReadWrite"
-        self.registrations.append(source)
+    def register(self, source: Any) -> None:
+        assert source.contract.to_json()["intrinsic_policy"] == {"may_default": "ReadWrite"}
+        self.registrations.append(source.name)
 
 
 def _artifact_ref(*, label: str | None = None) -> RunArtifactInputRef:

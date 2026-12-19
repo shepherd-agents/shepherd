@@ -36,6 +36,7 @@ from vcs_core._execution_capability import (
     UnsupportedConfinementSpecError,
     verify_execution_negotiation,
 )
+from vcs_core._raw_file_content import RawFilePut
 from vcs_core._substrate_driver import (
     SUBSTRATE_DRIVER_CONTRACT_REVISION,
     ActiveSurface,
@@ -139,6 +140,7 @@ __all__ = [  # noqa: RUF022 — grouped by theme with section comments (a public
     "DriverIngressResult",
     "TransitionDraft",
     "KeyedJsonPut",
+    "RawFilePut",
     "KeyedJsonTreeDraft",
     "RevisionContentDraft",
     "ObservationDraft",

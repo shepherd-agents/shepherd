@@ -1,5 +1,8 @@
 # shepherd-sandboxes
 
+This component is available in the [contributor workspace](../../../CONTRIBUTING.md)
+and is outside the `shepherd-ai` 0.4.0 distribution.
+
 Optional remote sandbox integrations for Shepherd.
 
 This package contains vendor-specific sandbox wrappers such as:

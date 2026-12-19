@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from typing import TYPE_CHECKING
 
 import pytest
@@ -13,6 +14,7 @@ from vcs_core.discovery import (
     discover_substrates,
     resolve_bindings,
 )
+from vcs_core.runtime_api import initialize_project, repository_path
 from vcs_core.store import Store
 
 if TYPE_CHECKING:
@@ -54,12 +56,11 @@ def test_resolve_always_active(tmp_path: Path) -> None:
 
 
 def test_resolve_auto_detected(tmp_path: Path) -> None:
-    repo_path = tmp_path / ".vcscore"
-    repo_path.mkdir()
-    store = Store(str(repo_path))
-    store.create_root_commit()
-
-    (tmp_path / ".git").mkdir()
+    subprocess.run(["git", "init", "-q", "--template="], cwd=tmp_path, check=True)
+    setup = initialize_project(tmp_path, adoption=None)
+    assert setup.workspace_id is not None
+    assert not (tmp_path / ".vcscore").exists()
+    store = Store.open_existing(str(repository_path(tmp_path)))
 
     config = VcsCoreConfig()
     bindings = resolve_bindings(config, tmp_path, store)

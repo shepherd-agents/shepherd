@@ -82,9 +82,14 @@ class WorldAuthorityFinalizer:
         prepared_factory: Callable[[str], PreparedWorldOperation],
         target_ref: str,
         expected_input_world_oid: str | None,
+        prepared_attempt_ids: frozenset[str] = frozenset(),
     ) -> AuthorityPublicationOutcome:
-        """Complete an existing operation attempt chain, otherwise publish a new attempt."""
-        saw_attempt = False
+        """Complete journaled attempts before minting under a free operation ID.
+
+        A caller preparing a durable candidate before the journal opens can
+        supply its validated attempt IDs. Those IDs are occupied even when
+        the process stopped before the journal's first write.
+        """
         next_retry_count = 0
         for retry_count in range(MAX_AUTHORITY_RETRY_ATTEMPTS + 1):
             attempt_id = operation_id if retry_count == 0 else self.retry_operation_id(operation_id, retry_count)
@@ -94,15 +99,14 @@ class WorldAuthorityFinalizer:
                 expected_input_world_oid=expected_input_world_oid,
                 missing_ok=True,
             )
-            if existing is None:
+            if existing is None and attempt_id not in prepared_attempt_ids:
                 continue
-            saw_attempt = True
-            if existing.status != "retry_required":
+            if existing is not None and existing.status != "retry_required":
                 self.require_terminal_authority(existing, target_ref=target_ref)
                 return existing
             next_retry_count = max(next_retry_count, retry_count + 1)
 
-        if not saw_attempt:
+        if next_retry_count == 0:
             return self.publish_prepared(prepared_factory(operation_id))
         if next_retry_count > MAX_AUTHORITY_RETRY_ATTEMPTS:
             raise InvalidRepositoryStateError(

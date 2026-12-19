@@ -34,9 +34,8 @@ def main() -> None:
         repo = seed_selected_workspace(workspace)
         task = workspace.tasks.task(CANDIDATE_TASK_ID)
 
-        # N retained candidates. placement="auto": the native syscall jail on a jail-capable
-        # host, advisory in the in-process dev column — the recorded enforcement (below) says
-        # which actually happened, never a hard-coded assumption.
+        # N retained candidates. placement="auto" requires a native syscall jail; on an
+        # incapable host, planning refuses. The recorded enforcement shows what ran.
         runs = [
             task.run(repo=copy_git_repo(repo), label=label, score=score, placement="auto")
             for label, score in (("alpha", 10), ("winner", 99), ("omega", 20))

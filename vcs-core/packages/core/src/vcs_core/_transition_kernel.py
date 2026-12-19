@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
+from vcs_core._substrate_driver import DriverIngressResult, ObservationDraft, TransitionDraft
 from vcs_core._transition_kernel_records import (
     EvidenceRecord,
     EvidenceRef,
@@ -18,7 +19,7 @@ from vcs_core._world_types import canonical_digest
 if TYPE_CHECKING:
     import pygit2
 
-    from vcs_core._substrate_driver import RevisionContentDraft
+    from vcs_core._revision_content import _CoreRevisionContent
     from vcs_core._substrate_store import SubstrateStore
 
 
@@ -31,7 +32,7 @@ class PreparedCandidateDraft:
     payload: dict[str, Any]
     parents: tuple[str | pygit2.Oid, ...]
     cited_evidence_refs: tuple[EvidenceRef, ...] = ()
-    content: RevisionContentDraft | None = None
+    content: _CoreRevisionContent | None = None
 
 
 class TransitionKernelDriver(Protocol):
@@ -129,3 +130,42 @@ class JsonPayloadTransitionDriver:
             payload=payload,
             parents=parents,
         )
+
+
+def _json_driver_ingress_result(
+    *,
+    store: SubstrateStore,
+    binding: str,
+    payload: dict[str, Any],
+    parents: tuple[str | pygit2.Oid, ...],
+    ingress_kind: str,
+    semantic_op: str,
+    driver_id: str,
+    relationship_requirements: tuple[RelationshipRequirement, ...],
+) -> DriverIngressResult:
+    parent_heads = tuple(str(parent) for parent in parents)
+    payload_digest = canonical_digest(payload)
+    observation = ObservationDraft(
+        observation_id="payload",
+        evidence_kind=f"{ingress_kind}:{semantic_op}",
+        stable_observation={
+            "binding": binding,
+            "store_id": store.identity.store_id,
+            "resource_id": store.identity.resource_id,
+            "substrate_kind": store.identity.kind,
+            "semantic_op": semantic_op,
+            "parent_heads": list(parent_heads),
+            "payload_digest": payload_digest,
+        },
+        mechanism=driver_id,
+    )
+    transition = TransitionDraft(
+        transition_id="primary",
+        semantic_op=semantic_op,
+        payload=payload,
+        observation_ids=(observation.observation_id,),
+        base_heads=parent_heads,
+        payload_descriptor_claim=PayloadDescriptorClaim.for_json_payload(payload),
+        relationship_requirements=relationship_requirements,
+    )
+    return DriverIngressResult(observations=(observation,), transitions=(transition,))

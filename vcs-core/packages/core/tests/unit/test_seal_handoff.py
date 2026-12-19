@@ -188,6 +188,7 @@ def _handoff(scope: ScopeInfo, candidate_tuple: PreparedCandidateTupleRecord) ->
         parent_ref="refs/vcscore/scopes/parent",
         parent_basis_world_oid="1" * 40,
         output_world_oid="2" * 40,
+        producer_world_oid="2" * 40,
         binding=candidate.binding,
         store_id=candidate.store_id,
         resource_id=candidate.resource_id,

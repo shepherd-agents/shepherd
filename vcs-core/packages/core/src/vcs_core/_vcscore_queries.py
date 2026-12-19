@@ -5,7 +5,8 @@ constructed in ``VcsCore.__init__``. It takes a :class:`SessionState` plus a few
 injected callables (``ground``, ``scope_world_id``, ``recovery_inventory``) for the
 non-stable / sibling-function dependencies, and imports nothing from ``vcscore`` —
 so the ``_vcscore_queries <-> vcscore`` cycle dissolves. Pure helpers stay
-module-level.
+module-level. The selected and exact-head binding reads live in
+``_selected_binding_reader``; this facade composes that component and delegates.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from vcs_core.types import (
     OperationVisibility,
     RecoverySnapshot,
     ScopeInfo,
+    SelectedBindingRevision,
     Status,
 )
 
@@ -34,6 +36,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from vcs_core._query_inventory import InventoryItem, InventorySnapshot
+    from vcs_core._selected_binding_reader import SelectedBindingReader
     from vcs_core._session_state import SessionState
 
 
@@ -44,7 +47,9 @@ class QueryService:
       * ``state`` — the session's :class:`SessionState`;
       * ``ground`` — accessor for the (lazily-set) ground scope;
       * ``scope_world_id`` — owner's scope→world-id resolver;
-      * ``recovery_inventory`` — owner-bound recovery inventory snapshot.
+      * ``recovery_inventory`` — owner-bound recovery inventory snapshot;
+      * ``selected_bindings`` — the :class:`SelectedBindingReader` component that
+        owns the selected and exact-head binding reads.
     """
 
     def __init__(
@@ -54,11 +59,13 @@ class QueryService:
         ground: Callable[[], ScopeInfo | None],
         scope_world_id: Callable[[ScopeInfo], str],
         recovery_inventory: Callable[[], InventorySnapshot],
+        selected_bindings: SelectedBindingReader,
     ) -> None:
         self._state = state
         self._ground = ground
         self._scope_world_id = scope_world_id
         self._recovery_inventory = recovery_inventory
+        self._selected_bindings = selected_bindings
 
     def status(self) -> Status:
         return self._state.store.status()
@@ -259,6 +266,61 @@ class QueryService:
                 operation_id=summary.operation_id,
             )
         return self.operation_history(summary.carrier_ref)
+
+    # Selected and exact-head binding reads: owned by ``SelectedBindingReader``;
+    # this facade only delegates.
+
+    def read_selected_binding_revision(
+        self,
+        binding_name: str,
+        *,
+        scope: ScopeInfo | None = None,
+    ) -> dict[str, object] | None:
+        return self._selected_bindings.read_selected_binding_revision(binding_name, scope=scope)
+
+    def read_selected_binding_revision_with_head(
+        self,
+        binding_name: str,
+        *,
+        scope: ScopeInfo | None = None,
+    ) -> SelectedBindingRevision | None:
+        return self._selected_bindings.read_selected_binding_revision_with_head(binding_name, scope=scope)
+
+    def read_selected_binding_json_entry(
+        self,
+        binding_name: str,
+        path: str,
+        *,
+        scope: ScopeInfo | None = None,
+    ) -> dict[str, object] | None:
+        return self._selected_bindings.read_selected_binding_json_entry(binding_name, path, scope=scope)
+
+    def read_selected_binding_json_entries(
+        self,
+        binding_name: str,
+        prefix: str,
+        *,
+        scope: ScopeInfo | None = None,
+    ) -> tuple[tuple[str, dict[str, object]], ...]:
+        return self._selected_bindings.read_selected_binding_json_entries(binding_name, prefix, scope=scope)
+
+    def read_binding_revision(
+        self,
+        binding_name: str,
+        head: str,
+        *,
+        scope: ScopeInfo | None = None,
+        store_id: str | None = None,
+        resource_id: str | None = None,
+    ) -> dict[str, object]:
+        return self._selected_bindings.read_binding_revision(
+            binding_name, head, scope=scope, store_id=store_id, resource_id=resource_id
+        )
+
+    def read_trace_revision(
+        self, head: str | None = None, *, scope: ScopeInfo | None = None
+    ) -> dict[str, object] | None:
+        return self._selected_bindings.read_trace_revision(head, scope=scope)
 
 
 def _field_str(item: InventoryItem, key: str) -> str | None:

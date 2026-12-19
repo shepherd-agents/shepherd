@@ -143,18 +143,32 @@ class WorldFsckController:
         # authoritative lease refs. This is the ONLY place the authority-comparing verify (a full
         # ref scan) runs from health reporting; the readiness/recovery-inventory probe is cheap
         # (index-only, corrupt detection only) — see _recovery_inventory._active_lease_index_items.
-        lease_index_health = self._pubret.verify_active_lease_index()
-        if lease_index_health.status in ("stale", "corrupt"):
+        try:
+            lease_index_health = self._pubret.verify_active_lease_index()
+        except (InvalidRepositoryStateError, KeyError, TypeError, ValueError) as exc:
             issues.append(
                 _issue(
-                    f"active_lease_index_{lease_index_health.status}",
-                    f"active-lease accelerator is {lease_index_health.status} versus the authoritative "
-                    f"lease refs: {lease_index_health.detail}",
+                    "active_lease_authority_unreadable",
+                    f"cannot verify active-lease protection against authoritative records: {exc}",
                     store_id=self._world_store.world_store_id,
-                    ref=world_publication_lease_index_ref(self._world_store.world_store_id),
-                    recovery_hint="Run rebuild_active_lease_index() to reconcile the accelerator; the authority is unaffected.",
+                    recovery_hint=(
+                        "Restore authoritative lease/world records before rebuilding or cleanup; "
+                        "preserve unresolved evidence."
+                    ),
                 ),
             )
+        else:
+            if lease_index_health.status in ("stale", "corrupt"):
+                issues.append(
+                    _issue(
+                        f"active_lease_index_{lease_index_health.status}",
+                        f"active-lease accelerator is {lease_index_health.status} versus the authoritative "
+                        f"lease refs: {lease_index_health.detail}",
+                        store_id=self._world_store.world_store_id,
+                        ref=world_publication_lease_index_ref(self._world_store.world_store_id),
+                        recovery_hint="Run rebuild_active_lease_index() to reconcile the accelerator; the authority is unaffected.",
+                    ),
+                )
         return WorldFsckReport(world_oid=oid, pin_classification=pin_classification, issue_details=tuple(issues))
 
     def fsck_world_structural(self, oid: str) -> WorldFsckReport:

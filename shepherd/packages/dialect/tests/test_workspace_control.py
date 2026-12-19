@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import pytest
+import shepherd as sp  # noqa: TC002
 from shepherd2 import AppendBatch, AppendContext, AppendGroup, OwnerCutoffSpec, ReadContext, SQLiteTraceStore
 from shepherd2.schemas.run_outputs import (
     RUN_OUTPUT_SCHEMA,
@@ -20,7 +22,11 @@ from shepherd_kernel_v3_reference.vcscore_certificate import (
     vcscore_run_certificate_from_run_record,
     vcscore_run_proof_envelope,
 )
+from support.prepared_records import task_lock as task_artifact_lock
+from support.prepared_records import task_version
+from vcs_core import Store, VcsCore
 from vcs_core.keyed_json_tree import KeyedJsonTreeStore
+from vcs_core.spi import DriverAuthorityRequiredError
 from vcs_core.types import RetainedOutputIdentity, RetainedOutputQueryResult, ScopeInfo, SealCandidateHandoff
 
 from shepherd_dialect.workspace_control import (
@@ -41,16 +47,15 @@ from shepherd_dialect.workspace_control import (
     RunRetainedCustody,
     RunSummary,
     RunTerminalization,
+    ShepherdTaskLedgerDriver,
     ShepherdWorkspace,
-    TaskArtifactLock,
-    TaskArtifactRef,
-    TaskDefinitionVersion,
     TaskExecutionRecord,
     TaskResolutionRecord,
     TaskSummary,
     TraceDescriptorNotResolvedError,
     TraceNotMaterializedError,
     TraceRef,
+    WorkspaceControlError,
     get_task,
     list_runs,
     list_tasks,
@@ -71,6 +76,7 @@ from shepherd_dialect.workspace_control.input_refs import build_run_args_payload
 from shepherd_dialect.workspace_control.output_publication import publish_run_output_descriptor
 from shepherd_dialect.workspace_control.output_transition import publish_retained_workspace_output
 from shepherd_dialect.workspace_control.outputs import run_output_publication_from_retained_row
+from shepherd_dialect.workspace_control.prepared_task_records import PreparedTaskVersion
 from shepherd_dialect.workspace_control.run_ledger import RunLedgerPublishError, RunLedgerStore
 
 if TYPE_CHECKING:
@@ -83,6 +89,42 @@ TRACE_APPEND_CONTEXT = AppendContext(
     trust_mode="internal",
 )
 TRACE_READ_CONTEXT = ReadContext(actor_ref="reader")
+
+
+def test_raw_ledger_publish_requires_workspace_control_authority(tmp_path) -> None:
+    """A real store refuses an unminted task-ledger write before any native worker exists."""
+    root = tmp_path / "workspace"
+    root.mkdir()
+    store = Store(str(root / ".vcscore"))
+    core = VcsCore(str(root), substrates=[ShepherdTaskLedgerDriver()], store=store)
+    core.activate()
+    with pytest.raises(DriverAuthorityRequiredError, match="orchestration authority"):
+        core.exec(
+            TASK_LEDGER_BINDING,
+            "publish",
+            scope=core.ground,
+            payload={"schema": TASK_LEDGER_SCHEMA, "tasks": {}},
+            authority={},
+        )
+
+
+def test_workspace_git_repo_acquisition_fails_closed_without_selected_workspace_world(tmp_path, monkeypatch) -> None:
+    """The public handle cannot create a GitRepo or enable execution flags before selection."""
+    root = tmp_path / "workspace"
+    root.mkdir()
+    store = Store(str(root / ".vcscore"))
+    core = VcsCore(str(root), substrates=[ShepherdTaskLedgerDriver()], store=store)
+    core.activate()
+    workspace = ShepherdWorkspace(core, workspace_path=root)
+    try:
+        for name in ("SHEPHERD2_SKELETON", "VCS_CORE_NESTED_OPERATIONS"):
+            monkeypatch.delenv(name, raising=False)
+        with pytest.raises(WorkspaceControlError, match="current workspace world"):
+            workspace.git_repo()
+        for name in ("SHEPHERD2_SKELETON", "VCS_CORE_NESTED_OPERATIONS"):
+            assert os.environ.get(name) is None
+    finally:
+        workspace.close()
 
 
 @dataclass(frozen=True)
@@ -248,47 +290,6 @@ class FailingPublishVcsCore(FakeVcsCore):
             expected_head=expected_head,
             authority=authority,
         )
-
-
-def task_version(
-    task_id: str = "tasks.fix_bug",
-    version: str = "v1",
-    *,
-    status: str = "active",
-) -> TaskDefinitionVersion:
-    return TaskDefinitionVersion(
-        task_id=task_id,
-        version=version,
-        import_path="pkg.tasks:fix_bug",
-        schema_digest=f"sha256:{version}",
-        may_default="ReadOnly",
-        status=status,  # type: ignore[arg-type]
-        source_identity="world:w1:path:pkg/tasks.py",
-        signature_schema={"type": "object"},
-        metadata={"owner": "tests"},
-        derived_from=("trace:run-1",),
-        created_at="2026-06-20T00:00:00Z",
-    )
-
-
-def task_artifact_lock(
-    task_id: str = "tasks.fix_bug",
-    version: str = "v1",
-) -> TaskArtifactLock:
-    ref = TaskArtifactRef(
-        binding="shepherd.tasks.artifacts",
-        store_id="shepherd.workspace_control.task_artifacts",
-        resource_id="task_artifacts",
-        head=f"artifact-head-{version}",
-        artifact_digest=f"sha256:artifact:{version}",
-    )
-    return TaskArtifactLock(
-        task_id=task_id,
-        version=version,
-        artifact_ref=ref,
-        artifact_digest=ref.artifact_digest,
-        schema_digest=f"sha256:schema:{version}",
-    )
 
 
 def retained_output_row(*, state: str = "unconsumed") -> RetainedOutputQueryResult:
@@ -467,6 +468,7 @@ def seal_handoff(parent: ScopeInfo | None = None) -> SealCandidateHandoff:
         parent_ref=parent.ref,
         parent_basis_world_oid="w-in",
         output_world_oid="w-out",
+        producer_world_oid="w-out",
         binding="workspace",
         store_id="store_workspace",
         resource_id="workspace",
@@ -571,7 +573,7 @@ def run_record(
         run_ref=run_ref,
         task_id=task_id,
         task_version="v1",
-        task_schema_digest="sha256:v1",
+        task_revision_digest="sha256:v1",
         task_source_identity="world:w1:path:pkg/tasks.py",
         args_digest="sha256:args",
         may_profile="ReadOnly",
@@ -712,7 +714,7 @@ def retained_published_run_record(
     )
 
 
-def task_payload(*versions: TaskDefinitionVersion) -> dict[str, object]:
+def task_payload(*versions: PreparedTaskVersion) -> dict[str, object]:
     tasks: dict[str, list[dict[str, object]]] = {}
     for version in versions:
         tasks.setdefault(version.task_id, []).append(version.to_json())
@@ -757,10 +759,10 @@ def fake_mg(
 def test_task_version_round_trips_as_json() -> None:
     version = task_version()
 
-    restored = TaskDefinitionVersion.from_json(version.to_json())
+    restored = PreparedTaskVersion.from_json(version.to_json())
 
     assert restored == version
-    assert restored.resolved().to_json()["import_path"] == "pkg.tasks:fix_bug"
+    assert restored.lock.import_path == "pkg.tasks:fix_bug"
 
 
 def test_run_record_round_trips_as_json_with_pending_effects() -> None:
@@ -1403,8 +1405,11 @@ def test_task_queries_resolve_active_and_explicit_versions() -> None:
     v2 = task_version(version="v2", status="active")
     mg = fake_mg(tasks=task_payload(v1, v2))
 
-    assert list_tasks(mg) == (v1.summary(), v2.summary())
-    assert list_tasks(mg, status="active") == (v2.summary(),)
+    summaries = tuple(
+        TaskSummary(v.task_id, v.version, v.status, v.import_path, v.task_revision_digest) for v in (v1, v2)
+    )
+    assert list_tasks(mg) == summaries
+    assert list_tasks(mg, status="active") == summaries[1:]
     assert get_task(mg, "tasks.fix_bug") == v2
     assert get_task(mg, "tasks.fix_bug@v1") == v1
     assert resolve_task(mg, "tasks.fix_bug").version == "v2"
@@ -1494,9 +1499,12 @@ def test_workspace_control_cli_lists_tasks_runs_and_raw_output_citations(monkeyp
     from shepherd_dialect import cli
 
     mg = fake_mg(tasks=task_payload(task_version()), runs=run_payload(run_record(status="retained")))
-    workspace = _fake_workspace(mg)
-    monkeypatch.setattr(cli, "_open_workspace", lambda **kwargs: workspace)
+    monkeypatch.setattr(cli, "_open_workspace", lambda **kwargs: ShepherdWorkspace(mg))
     runner = CliRunner()
+
+    listing = runner.invoke(cli.main, ["task", "list"])
+    assert listing.exit_code == 0, listing.output
+    assert listing.output.splitlines()[1].split() == ["tasks.fix_bug", "v1", "active", task_version().import_path]
 
     task_result = runner.invoke(cli.main, ["task", "list", "--json"])
     assert task_result.exit_code == 0, task_result.output
@@ -1530,8 +1538,7 @@ def test_workspace_control_cli_run_show_renders_enforcement_line(monkeypatch: py
     from shepherd_dialect import cli
 
     mg = fake_mg(tasks=task_payload(task_version()), runs=run_payload(run_record(status="retained")))
-    workspace = _fake_workspace(mg)
-    monkeypatch.setattr(cli, "_open_workspace", lambda **kwargs: workspace)
+    monkeypatch.setattr(cli, "_open_workspace", lambda **kwargs: ShepherdWorkspace(mg))
 
     result = CliRunner().invoke(cli.main, ["run", "show", "@latest"])
     assert result.exit_code == 0, result.output
@@ -1546,13 +1553,13 @@ def test_workspace_control_cli_task_show_renders_signature_and_json(monkeypatch:
     from shepherd_dialect import cli
 
     mg = fake_mg(tasks=task_payload(task_version()))
-    workspace = _fake_workspace(mg)
-    monkeypatch.setattr(cli, "_open_workspace", lambda **kwargs: workspace)
+    monkeypatch.setattr(cli, "_open_workspace", lambda **kwargs: ShepherdWorkspace(mg))
     runner = CliRunner()
 
     human = runner.invoke(cli.main, ["task", "show", "tasks.fix_bug"])
     assert human.exit_code == 0, human.output
     assert "Task tasks.fix_bug@v1" in human.output
+    assert f"import:  {task_version().import_path}" in human.output
     assert "Fix one bug" in human.output
     assert "ReadOnly" in human.output
 
@@ -1560,55 +1567,59 @@ def test_workspace_control_cli_task_show_renders_signature_and_json(monkeypatch:
     assert raw.exit_code == 0, raw.output
     payload = json.loads(raw.output)
     assert payload["task"]["task_id"] == "tasks.fix_bug"
-    assert payload["artifact"]["docstring"] == "Fix one bug in the selected workspace."
+    assert payload["task"]["contract"]["docstring"] == "Fix one bug in the selected workspace."
 
 
 # --- 0.2.0 teaching beat: task show leads with the per-binding grant summary ----------------
 
-# Runtime import: `_signature_schema` resolves these stringized annotations via
-# `get_type_hints`, which needs them in the module globals (not a TYPE_CHECKING block).
-from shepherd_runtime.nucleus import GitRepo  # noqa: TC002
 
-from shepherd_dialect.workspace_control import May, ReadOnly, ReadWrite
-from shepherd_dialect.workspace_control.workspace import _signature_schema
-
-
-def _lane_c_docs_backend_task(docs: May[GitRepo, ReadOnly], backend: May[GitRepo, ReadWrite]) -> None:
+def _lane_c_docs_backend_task(
+    docs: sp.May[sp.GitRepo, sp.ReadOnly],
+    backend: sp.May[sp.GitRepo, sp.ReadWrite],
+) -> None:
     """Multi-binding Lane C source used to pin the teaching-shape grant summary."""
 
 
-def _single_repo_task(repo: May[GitRepo, ReadOnly]) -> None:
+def _single_repo_task(repo: sp.May[sp.GitRepo, sp.ReadOnly]) -> None:
     """Single injected-repo grant source."""
 
 
-def _task_show_human_output(monkeypatch: pytest.MonkeyPatch, version: TaskDefinitionVersion) -> str:
+def _version_with_contract(
+    version: PreparedTaskVersion,
+    task_body: object,
+) -> PreparedTaskVersion:
+    return task_version(
+        version.task_id, version.version, status=version.status, body=task_body, may_default="ReadWrite"
+    )
+
+
+def _task_show_human_output(monkeypatch: pytest.MonkeyPatch, version: PreparedTaskVersion) -> str:
     from click.testing import CliRunner
 
     from shepherd_dialect import cli
 
     mg = fake_mg(tasks=task_payload(version))
-    workspace = _fake_workspace(mg)
-    monkeypatch.setattr(cli, "_open_workspace", lambda **kwargs: workspace)
+    monkeypatch.setattr(cli, "_open_workspace", lambda **kwargs: ShepherdWorkspace(mg))
     result = CliRunner().invoke(cli.main, ["task", "show", version.task_id])
     assert result.exit_code == 0, result.output
     return result.output
 
 
 def test_task_show_leads_with_multi_binding_grant_summary(monkeypatch: pytest.MonkeyPatch) -> None:
-    version = replace(task_version(), signature_schema=_signature_schema(_lane_c_docs_backend_task))
+    version = _version_with_contract(task_version(), _lane_c_docs_backend_task)
 
     output = _task_show_human_output(monkeypatch, version)
 
     # The permission surface leads: the exact teaching shape is the first rendered line.
     assert output.splitlines()[0] == "docs read-only / backend read-write"
-    # Fuller detail (including the raw signature JSON) is retained after the summary.
+    # Fuller detail (including the raw contract JSON) is retained after the summary.
     assert "Task tasks.fix_bug@v1" in output
-    assert "signature:" in output
-    assert "gitrepo_grant" in output
+    assert "contract:" in output
+    assert '"grant"' in output
 
 
 def test_task_show_leads_with_single_repo_grant(monkeypatch: pytest.MonkeyPatch) -> None:
-    version = replace(task_version(), signature_schema=_signature_schema(_single_repo_task))
+    version = _version_with_contract(task_version(), _single_repo_task)
 
     output = _task_show_human_output(monkeypatch, version)
 
@@ -1619,7 +1630,7 @@ def test_task_show_falls_back_to_may_profile_without_per_binding_grants(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Whole-run may only: signature carries no per-binding GitRepo grants.
-    version = replace(task_version(), signature_schema={"type": "object"}, may_default="ReadOnly")
+    version = task_version()
 
     output = _task_show_human_output(monkeypatch, version)
 
@@ -1641,9 +1652,14 @@ def test_workspace_control_cli_trace_reads_run_trace(monkeypatch: pytest.MonkeyP
         ],
     }
     mg = fake_mg(runs=run_payload(run_record()), traces={"trace-head-1": trace_payload})
-    workspace = _fake_workspace(mg)
-    monkeypatch.setattr(cli, "_open_workspace", lambda **kwargs: workspace)
+    monkeypatch.setattr(cli, "_open_workspace", lambda **kwargs: ShepherdWorkspace(mg))
     runner = CliRunner()
+
+    human = runner.invoke(cli.main, ["run", "trace", "--latest", "--events"])
+    assert human.exit_code == 0, human.output
+    assert human.output.splitlines()[0] == "Trace run-1"
+    assert "run_ref:" not in human.output
+    assert "run.lifecycle" in human.output
 
     summary_result = runner.invoke(cli.main, ["run", "trace", "@latest", "--json"])
     assert summary_result.exit_code == 0, summary_result.output
@@ -1668,8 +1684,7 @@ def test_workspace_control_cli_trace_fails_closed_for_unmaterialized_trace(
     from shepherd_dialect import cli
 
     mg = fake_mg(runs=run_payload(run_record(trace_head=None)))
-    workspace = _fake_workspace(mg)
-    monkeypatch.setattr(cli, "_open_workspace", lambda **kwargs: workspace)
+    monkeypatch.setattr(cli, "_open_workspace", lambda **kwargs: ShepherdWorkspace(mg))
 
     result = CliRunner().invoke(cli.main, ["run", "trace", "@latest"])
 
@@ -1780,6 +1795,8 @@ def test_workspace_control_cli_publishes_retained_workspace_output_through_facad
 
 
 def test_workspace_control_cli_registers_task_through_workspace_facade(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
     from click.testing import CliRunner
 
     from shepherd_dialect import cli
@@ -1787,10 +1804,10 @@ def test_workspace_control_cli_registers_task_through_workspace_facade(monkeypat
     calls: dict[str, object] = {}
 
     class FakeTasks:
-        def register(self, source: str, **kwargs: object) -> TaskDefinitionVersion:
+        def register(self, source: str, **kwargs: object) -> SimpleNamespace:
             calls["source"] = source
             calls.update(kwargs)
-            return task_version(task_id=str(kwargs["task_id"]), version="v1")
+            return SimpleNamespace(definition=task_version(task_id=str(kwargs["task_id"]), version="v1"))
 
     class FakeWorkspace:
         tasks = FakeTasks()
@@ -1820,7 +1837,7 @@ def test_workspace_control_cli_registers_task_through_workspace_facade(monkeypat
     )
 
     assert result.exit_code == 0, result.output
-    assert json.loads(result.output)["task_id"] == "tasks.fix_bug"
+    assert json.loads(result.output)["lock"]["node"]["task_id"] == "tasks.fix_bug"
     assert calls["open_workspace_kwargs"] == {"activate": True}
     assert calls["source"] == "pkg.tasks:fix_bug"
     assert calls["task_id"] == "tasks.fix_bug"
@@ -1875,61 +1892,6 @@ def test_workspace_control_cli_starts_run_through_workspace_facade(monkeypatch: 
     assert calls["may"] == "ReadWrite"
     assert calls["launch_surface"] == "cli"
     assert calls["closed"] is True
-
-
-def _fake_workspace(mg: FakeVcsCore) -> object:
-    class FakeTasks:
-        def list(self, *, status: str | None = None, prefix: str | None = None) -> tuple[TaskSummary, ...]:
-            return list_tasks(mg, status=status, prefix=prefix)
-
-        def describe(self, task_ref: str) -> dict[str, object] | None:
-            task = get_task(mg, task_ref)
-            if task is None:
-                return None
-            return {
-                "task": task.to_json(),
-                "artifact": {
-                    "docstring": "Fix one bug in the selected workspace.",
-                    "entrypoint": {"module": "pkg.tasks", "qualname": "fix_bug"},
-                    "files": [],
-                    "source_excerpt": "def fix_bug(repo): ...",
-                },
-                "artifact_error": None,
-            }
-
-    class FakeRuns:
-        def list(
-            self,
-            *,
-            status: str | None = None,
-            task_id: str | None = None,
-            max_count: int | None = None,
-        ) -> tuple[RunSummary, ...]:
-            return list_runs(mg, status=status, task_id=task_id, max_count=max_count)
-
-        def show(self, run_ref: str) -> RunRecord | None:
-            return show_run(mg, run_ref)
-
-        def output_citations(
-            self,
-            *,
-            run_ref: str | None = None,
-            binding: str | None = None,
-        ) -> tuple[RunOutputCitationRef, ...]:
-            return run_output_citations(mg, run_ref=run_ref, binding=binding)
-
-        def vcscore(self, run_ref: str) -> dict[str, object] | None:
-            projection = run_vcscore_projection(mg, run_ref)
-            return None if projection is None else dict(projection)
-
-        def trace(self, run_ref: str, *, events: bool = False) -> object | None:
-            return trace_run(mg, run_ref, events=events)
-
-    class FakeWorkspace:
-        tasks = FakeTasks()
-        runs = FakeRuns()
-
-    return FakeWorkspace()
 
 
 def test_run_query_rejects_ambiguous_short_refs() -> None:
@@ -2818,7 +2780,7 @@ def test_old_failed_publication_shape_is_rejected() -> None:
 def test_queries_reject_unexpected_ledger_schema() -> None:
     mg = fake_mg(tasks={"schema": "other", "tasks": {}})
 
-    with pytest.raises(ValueError, match="unsupported ledger schema"):
+    with pytest.raises(ValueError, match="unsupported prepared ledger epoch"):
         list_tasks(mg)
 
 

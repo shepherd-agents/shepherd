@@ -5,85 +5,71 @@ hide:
 ---
 
 <!--
-Page-metadata block, kept in an HTML comment so the membership gate
-(scripts/check_shepherd_docs.py) still reads the `> Key: value` lines while the
-landing renders without a visible status banner.
 > Page status: release-ready
 > Source state: checked-example
-> Applies to: Shepherd v0.3.0
-> Owner: @docs-system-owner (TBD)
-> Validation: docs_src/quickstart/test_world_hero.py
+> Applies to: Shepherd v0.4.0
+> Owner: Shepherd maintainers
+> Validation: docs/_src/shepherd/quickstart/test_world_hero.py
 -->
 
 <div class="shp-hero" markdown>
 
-# Program meta-agents in Python
+# Review agent work before it changes your files
 
-Agent work arrives as a **reviewable, reversible proposal**: typed tasks,
-permissions in the signature, and retained runs you inspect before you decide.
+Two tasks can start from the same files. Review their edits, keep both and
+reopen the workspace. A third task can read the combined result before you
+change a single file in your checkout.
 
 [Get started](start/index.md){ .md-button .md-button--primary }
+[Try two edits and a restart](start/index.md#combine-two-edits){ .md-button }
 
 </div>
 
-```python title="hero.py — runs on the installed package, offline (after `shepherd init`)"
+!!! warning "Early alpha"
+    Start 0.4.0 in a fresh project. Preserve older stores and ordinary files.
+    APIs and persisted formats may change. See the [release scope](roadmap.md)
+    for supported hosts and current limitations.
+
+Try a proposal with Git and CPython 3.11–3.14 on Apple Silicon or
+glibc Linux (x86-64 or ARM64). The [quickstart](start/index.md) uses your own text.
+It runs offline after installation and needs no worker or model account.
+
+```python title="demo.py"
 --8<-- "quickstart/world_hero.py:hero"
 ```
+
+Review the proposed bytes, then choose whether to keep them. You can also
+[delegate an edit to Claude](concepts/tasks.md#delegate-to-claude) or
+[run Python in a worker](guides/grant-repo-access.md) on supported hosts.
 
 ## Find your path
 
 <div class="grid cards" markdown>
 
--   :material-rocket-launch:{ .lg .middle } **Run the quickstart**
+-   :material-rocket-launch:{ .lg .middle } **Bring your own edit**
 
     ---
 
-    Initialize a workspace, run a task, inspect its retained changeset, and
-    settle it. Offline and deterministic, on the installed package.
+    Read the selected files, propose an edit and inspect the result before
+    making a decision.
 
-    [:octicons-arrow-right-24: Getting Started](start/index.md)
+    [:octicons-arrow-right-24: Getting started](start/index.md)
 
--   :material-shield-key:{ .lg .middle } **Permissions in the signature**
-
-    ---
-
-    Per-repository read-only / read-write grants declared on the task's
-    parameters — enforced at the OS on a jailed placement.
-
-    [:octicons-arrow-right-24: Grant a task repo access](guides/grant-repo-access.md)
-
--   :material-map:{ .lg .middle } **What ships vs. what's on the road**
+-   :material-shield-key:{ .lg .middle } **Set permissions**
 
     ---
 
-    Exactly what ships in 0.3.0 — and what's ahead: returned handles and
-    task-to-task delegation are on the roadmap, not in this release.
+    Give a jailed task read access to documentation and write access to a
+    separate code directory.
 
-    [:octicons-arrow-right-24: Roadmap](roadmap.md)
+    [:octicons-arrow-right-24: Grant repository access](guides/grant-repo-access.md)
+
+-   :material-map:{ .lg .middle } **Continue after review**
+
+    ---
+
+    Compare proposals, merge disjoint edits and preview a checkout update.
+
+    [:octicons-arrow-right-24: Runs and decisions](concepts/runs.md)
 
 </div>
-
-## Why Shepherd
-
-- **Typed.** A task is a Python function: signature, docstring, and — right on
-  the parameters — its permission grants. Reading the signature is reading the
-  permission surface.
-- **Observable.** Every run leaves a durable trace; `shepherd run trace` reads
-  back exactly what happened, so you debug by reading a record, not guessing.
-- **Reviewable.** A run's work lands as a retained output beside your files,
-  inspected per binding and settled explicitly — `select`, `apply`, `release`,
-  or `discard` — exactly once. `apply` three-way-settles a kept output onto a
-  workspace that has moved on, and fails closed on any overlap.
-
-The composable meta-agent surface — tasks passed to tasks, supervised
-retries — is where Shepherd is headed and is **not yet shipped**; the
-[roadmap](roadmap.md) says exactly what is.
-
-<br>
-
-!!! info "Important"
-    Shepherd is an early **development preview** - ready to explore and build
-    with, but not yet to depend on. Expect **breaking changes** between releases and rough edges as the design
-    settles, and please don't build production or business-critical workflows on
-    it yet. Support is best-effort, and nothing is guaranteed to be stable while
-    we're pre-1.0. If something is missing, confusing, or broken, please [let us know](https://github.com/shepherd-agents/shepherd/issues).

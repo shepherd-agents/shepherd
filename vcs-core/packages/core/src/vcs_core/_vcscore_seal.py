@@ -15,7 +15,8 @@ import pygit2
 
 from vcs_core._errors import InvalidRepositoryStateError
 from vcs_core._seal_handoff import LoadedSealHandoff, read_seal_handoff, seal_handoff_ref, write_seal_handoff
-from vcs_core._substrate_tree_read import read_substrate_workspace_file
+from vcs_core._workspace_paths import normalize_workspace_relative_path
+from vcs_core._workspace_snapshot import workspace_tree_metadata
 from vcs_core.git_store import diff_workspace_trees
 from vcs_core.types import (
     RetainedWorkspaceHandle,
@@ -120,6 +121,7 @@ class SealController:
             parent_ref=parent.ref,
             parent_basis_world_oid=parent_basis_world_oid,
             output_world_oid=child_world_oid,
+            producer_world_oid=provenance.producer_world_oid,
             binding=candidate.binding,
             store_id=candidate.store_id,
             resource_id=candidate.resource_id,
@@ -165,13 +167,31 @@ class SealController:
 
     def read_retained_workspace_file(self, scope_or_name: ScopeInfo | str, path: str) -> tuple[bytes, int] | None:
         """Read one file from a retained workspace handle's durable tree-backed basis."""
+        from vcs_core._workspace_files import checked_tree_entry
+
+        if "\0" in path or normalize_workspace_relative_path(path).as_posix() != path:
+            raise ValueError(f"expected a canonical relative file path, got {path!r}")
         retained = self.validated_retained_workspace(scope_or_name)
         manager = self._world_storage()
-        substrate = manager.store(retained.head.store_id)
-        metadata = substrate.read_revision_metadata(retained.head.head)
-        if metadata.byte_authority != "tree-backed":
-            return None
-        return read_substrate_workspace_file(substrate.repo, retained.head.head, path)
+        head = retained.head
+        substrate = manager.store(head.store_id)
+        tree_oid, manifest = workspace_tree_metadata(
+            substrate, store_id=head.store_id, resource_id=head.resource_id, head=head.head
+        )
+        if tree_oid is None:
+            raise InvalidRepositoryStateError("Retained workspace has no tree-backed file evidence.")
+        try:
+            return checked_tree_entry(
+                substrate.repo,
+                tree_oid,
+                path,
+                maximum=None,
+                writable=False,
+                allow_missing_parent=True,
+                payload=manifest,
+            )
+        except (KeyError, TypeError, pygit2.GitError) as exc:
+            raise InvalidRepositoryStateError(f"Cannot verify retained object for {path!r}.") from exc
 
     def validated_retained_workspace(self, scope_or_name: ScopeInfo | str) -> ValidatedRetainedWorkspace:
         """Prove retained custody across registry, handoff, world, and candidate refs.
@@ -281,6 +301,8 @@ def _validate_handoff_selected_head_provenance(
     candidate = candidate_tuple.candidate
     if provenance.producer_operation_id != handoff.producer_operation_id:
         raise InvalidRepositoryStateError("seal handoff producer_operation_id disagrees with selected-head provenance")
+    if provenance.producer_world_oid != handoff.producer_world_oid:
+        raise InvalidRepositoryStateError("seal handoff producer_world_oid disagrees with selected-head provenance")
     if (
         candidate.binding != handoff.binding
         or candidate.store_id != handoff.store_id

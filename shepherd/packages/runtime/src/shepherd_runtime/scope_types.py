@@ -6,12 +6,18 @@ context mixins and device-transfer helpers without exposing `ScopeProxy`.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar, overload
 
 from shepherd_core.scope.context_ref import ContextRef
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Iterator, Sequence
+
+    from shepherd_core.effects import Effect
+    from shepherd_core.scope.stream import EffectLayer, Stream
+
+
+E = TypeVar("E", bound="Effect")
 
 
 class EffectLayerLike(Protocol):
@@ -24,12 +30,43 @@ class EffectLayerLike(Protocol):
 
 
 class EffectStreamLike(Protocol):
-    """Minimal effect-stream surface used by visible-patch collection."""
+    """Effect-stream surface used by runtime task and combinator helpers."""
 
     @property
     def layers(self) -> Sequence[EffectLayerLike]:
         """Ordered effect layers visible to the current scope."""
         ...
+
+    def __len__(self) -> int: ...
+
+    def __iter__(self) -> Iterator[EffectLayer]: ...
+
+    @overload
+    def query(self, effect_type: type[E]) -> Iterator[EffectLayer]: ...
+
+    @overload
+    def query(
+        self,
+        effect_type: type[E],
+        *,
+        task_name: str | None = None,
+        provider_id: str | None = None,
+        context_id: str | None = None,
+        binding_name: str | None = None,
+    ) -> Iterator[EffectLayer]: ...
+
+    @overload
+    def query(
+        self,
+        effect_type: None = None,
+        *,
+        task_name: str | None = None,
+        provider_id: str | None = None,
+        context_id: str | None = None,
+        binding_name: str | None = None,
+    ) -> Iterator[EffectLayer]: ...
+
+    def filter(self, predicate: Callable[[Effect], bool]) -> EffectStreamLike: ...
 
 
 class BindScope(Protocol):
@@ -68,7 +105,7 @@ class BindingViewLike(Protocol):
     def context(self) -> Any: ...
 
 
-def create_stream(layers: tuple[Any, ...] = ()) -> Any:
+def create_stream(layers: tuple[Any, ...] = ()) -> Stream:
     """Construct a ``Stream`` from effect layers.
 
     This factory isolates the concrete ``shepherd_core.scope.stream.Stream``

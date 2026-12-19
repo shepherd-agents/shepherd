@@ -4,13 +4,13 @@
 # below. Generators READ the real repo sources (shepherd/) read-only.
 
 site_name: Shepherd
-site_description: Program meta-agents in Python.
+site_description: Review and combine proposed edits in a Python workspace before updating your checkout.
 docs_dir: ../shepherd
 site_dir: site/shepherd
 use_directory_urls: true
 
 extra:
-  shepherd_docs_version: "0.3.1"
+  shepherd_docs_version: "0.4.0"
 
 # THEME — "Research-Framework Documentation Theme" (locked handoff): warm paper,
 # a single teal accent (legacy Shepherd #178D8C), IBM Plex type, light tracked
@@ -104,7 +104,6 @@ exclude_docs: |
   !/guides/index.md
   !/guides/grant-repo-access.md
   !/reference/cli.md
-  !/guides/check-citations.md
   !stylesheets/**
   !assets/**
 
@@ -123,7 +122,6 @@ nav:
   - Guides:
       - guides/index.md
       - Grant a task repo access: guides/grant-repo-access.md
-      - Check a paper’s citations: guides/check-citations.md
   - Reference:
       - CLI: reference/cli.md
   - Roadmap: roadmap.md

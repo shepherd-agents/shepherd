@@ -5,13 +5,12 @@ from __future__ import annotations
 
 import os
 import subprocess
-import tempfile
 import threading
 import time
 from pathlib import Path
 
 from vcs_core._ipc import is_session_alive, read_session_info, send_request
-from vcs_core.runtime_api import adopt_workspace_baseline
+from vcs_core.runtime_api import initialize_project, repository_path
 from vcs_core.store import Store
 
 
@@ -34,28 +33,20 @@ def _init_repo(workspace: Path) -> None:
     _git(workspace, "commit", "-m", "seed")
 
 
-def _init_vcscore_repo(workspace: Path) -> None:
-    # The session daemon's _run() opens the store (VcsCore.from_config) and then
-    # asserts the workspace is admissible. Create the store and adopt the committed
-    # git-head baseline so README.md isn't an unadopted path that blocks startup.
-    # git (tier="auto-detect") auto-binds because _init_repo created .git.
-    store = Store(str(workspace / ".vcscore"))
-    store.create_root_commit()
-    adopt_workspace_baseline(store, workspace, source="git-head")
-
-
-def test_session_shell_git_status_records_via_path_wrapper(requires_local_bind) -> None:
+def test_session_shell_git_status_records_via_path_wrapper(tmp_path: Path, requires_local_bind) -> None:
     from vcs_core._session import SessionDaemon
 
-    workspace = Path(tempfile.mkdtemp(prefix="mg-hook-"))
+    workspace = tmp_path.resolve()
     _init_repo(workspace)
-    _init_vcscore_repo(workspace)
+    setup = initialize_project(workspace, adoption="git-head")
+    assert setup.workspace_id
+    assert not (workspace / ".vcscore").exists()
+    repo_path = str(repository_path(workspace))
 
     daemon = SessionDaemon(str(workspace))
     thread = threading.Thread(target=daemon._run, daemon=True)
     thread.start()
 
-    repo_path = str(workspace / ".vcscore")
     deadline = time.time() + 5
     while time.time() < deadline:
         if is_session_alive(repo_path):
@@ -106,7 +97,7 @@ def test_session_shell_git_status_records_via_path_wrapper(requires_local_bind) 
         assert persisted >= 1, "expected hook event to persist"
         assert failed == 0
 
-        store = Store(repo_path)
+        store = Store.open_existing(repo_path)
         effects = [
             effect
             for effect in store.filter_effects(effect_type="GitStatusObserved", ref=scope_ref, max_count=20)

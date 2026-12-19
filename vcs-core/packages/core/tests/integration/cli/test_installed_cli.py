@@ -22,6 +22,16 @@ def test_installed_wheel_cli_happy_path(tmp_path: Path) -> None:
     commons_vcs_wheel = build_commons_vcs_wheel(dist_dir)
     wheel = build_wheel(dist_dir)
     assert "vcs_core/_native/fs_capture_shim.c" in wheel_members(wheel)
+    assert {
+        "vcs_core/_preparation_supervisor.py",
+        "vcs_core/_preparation_linux.py",
+        "vcs_core/_preparation_io.py",
+        "vcs_core/_preparation.py",
+        "vcs_core/file_images.py",
+        "vcs_core/_file_image.py",
+        "vcs_core/_image_custody.py",
+        "vcs_core/_stored_file_image.py",
+    } <= wheel_members(wheel)
     env = create_installed_env(tmp_path / "venv")
     install_wheel(env, commons_vcs_wheel, wheel)
     assert_installed_provenance(env)

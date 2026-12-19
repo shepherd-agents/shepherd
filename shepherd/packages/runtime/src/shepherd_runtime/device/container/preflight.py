@@ -219,8 +219,8 @@ def preflight_check_spec(spec: ExecutionSpec) -> PreflightResult:
     warnings: list[str] = []
     errors: list[str] = []
 
-    # Task-spec path: skip LLM prompt/provider validation
     if spec.task_spec is not None:
+        errors.append("Legacy class reconstruction is disabled. Use prepared registration.")
         if not spec.task_spec.task_source:
             errors.append("TaskSpec.task_source is required but empty")
         return PreflightResult(

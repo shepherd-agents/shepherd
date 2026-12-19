@@ -77,17 +77,8 @@ class TestTransformTaskDefinition:
         instance = TransformTask(target=TransformTask, instruction="test")
         assert instance.preserve_behavior is True
 
-    def test_has_transformed_output(self):
-        """TransformTask should have a transformed output of type TaskRef."""
-        meta = extract_task_metadata(TransformTask)
-        import typing
-
-        assert "transformed" in meta.outputs
-        # Output types are T | None, extract the non-None type
-        inner = meta.outputs["transformed"].inner_type
-        args = typing.get_args(inner)
-        non_none = [a for a in args if a is not type(None)]
-        assert TaskRef in non_none
+    def test_transformed_class_is_never_a_provider_output(self):
+        assert "transformed" not in extract_task_metadata(TransformTask).outputs
 
     def test_has_transformed_source_output(self):
         """TransformTask should have a transformed_source output."""
@@ -140,7 +131,7 @@ class TestTransformTaskInstantiation:
             instruction="test",
         )
         # In mock mode, outputs get mock values
-        assert instance.transformed is not None
+        assert instance.transformed is None
         assert instance.transformed_source is not None
         assert instance.explanation is not None
 
@@ -279,8 +270,8 @@ class TestTransformTaskFunctionFormProposal:
         assert proposal.task.metadata.qualname == "proposal_summary"
         assert proposal.task.metadata.name == "proposal-summary"
 
-    def test_transform_task_build_proposal_uses_function_form_source_when_taskref_is_unset(self):
-        """A TransformTask can build a function-form proposal from transformed_source only."""
+    def test_transform_task_build_proposal_needs_an_explicit_task(self):
+        """A provider response is inert until a local task is explicitly supplied."""
         instance = TransformTask(
             target=summarize_topic,
             instruction="Add stricter summary guidance",
@@ -289,13 +280,17 @@ class TestTransformTaskFunctionFormProposal:
         instance.transformed_source = FUNCTION_FORM_PROPOSAL_SOURCE
         instance.explanation = "Kept the proposal in function form."
 
+        with pytest.raises(ValueError, match="supply a declared task"):
+            instance.build_proposal()
+        instance.transformed = summarize_topic
         proposal = instance.build_proposal()
 
         assert proposal.target is summarize_topic
         assert proposal.explanation == "Kept the proposal in function form."
         assert proposal.is_function_form is True
         assert isinstance(proposal.task, CallableTask)
-        assert proposal.task.metadata.qualname == "proposal_summary"
+        assert proposal.task is summarize_topic
+        assert proposal.source == FUNCTION_FORM_PROPOSAL_SOURCE
 
     def test_function_form_transform_proposal_verifies_behavior(self, nucleus_workspace):
         """Function-form proposals can be behaviorally grounded without class adapters."""

@@ -1,7 +1,7 @@
 """Linux Landlock containment backend — the native syscall-deny tier (no container).
 
 The Linux member of the `ContainmentBackend` family (`_containment.py`): unprivileged
-Landlock LSM (kernel 5.13+) restricts filesystem writes to a writable root via raw syscalls
+Landlock LSM (ABI 7+) restricts filesystem writes to a writable root via raw syscalls
 (444/445/446 + ``PR_SET_NO_NEW_PRIVS``). Unlike Seatbelt's external ``sandbox-exec -p <profile>``,
 Landlock is **self-restriction-before-exec**: `launch` runs a confine-then-exec runner (this
 module's ``__main__``) that applies the ruleset to itself and then ``execvp``s the command. The
@@ -16,7 +16,6 @@ from __future__ import annotations
 import ctypes
 import json
 import os
-import subprocess
 import sys
 from contextlib import suppress
 from pathlib import Path
@@ -25,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 from vcs_core._containment import JailNotEstablished
 
 if TYPE_CHECKING:
+    import subprocess
     from collections.abc import Sequence
 
 # Landlock raw syscalls (same numbers on x86_64 and aarch64); glibc lacks wrappers pre-2.36.
@@ -32,11 +32,23 @@ _NR_CREATE_RULESET, _NR_ADD_RULE, _NR_RESTRICT_SELF = 444, 445, 446
 _PR_SET_NO_NEW_PRIVS = 38
 _LL_CREATE_RULESET_VERSION = 1
 _LL_RULE_PATH_BENEATH = 1
-# v1 FS write-access bits (exclude v2 REFER / v3 TRUNCATE so a v1 kernel accepts the mask).
+# Require the same kernel floor as the prepared execution profile.
+_MIN_ABI = 7
+# Restrict changes to existing file lengths as well as creation and writes.
 # Bit i = (1 << i): 1=write_file, 4=remove_dir, 5=remove_file, 6..12 = make_{char,dir,reg,sock,fifo,block,sym}.
 # Reads/exec (bits 0,2,3) are intentionally NOT governed.
 _WRITE_ACCESS = (
-    (1 << 1) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12)
+    (1 << 1)
+    | (1 << 4)
+    | (1 << 5)
+    | (1 << 6)
+    | (1 << 7)
+    | (1 << 8)
+    | (1 << 9)
+    | (1 << 10)
+    | (1 << 11)
+    | (1 << 12)
+    | (1 << 14)
 )
 
 _RUNNER_SENTINEL = "__landlock_confine_exec__"
@@ -61,7 +73,7 @@ def _syscall(*args: Any) -> int:
 
 
 def landlock_abi() -> int:
-    """Landlock ABI version: >=1 supported; -38 (ENOSYS) no kernel support; -1 (EPERM) blocked."""
+    """Landlock ABI version: >=7 supported; -38 (ENOSYS) no kernel support; -1 (EPERM) blocked."""
     rv = _syscall(_NR_CREATE_RULESET, None, ctypes.c_size_t(0), ctypes.c_uint(_LL_CREATE_RULESET_VERSION))
     return int(rv) if rv >= 0 else -ctypes.get_errno()
 
@@ -74,6 +86,8 @@ def landlock_confine(writable_dirs: Sequence[str]) -> None:
     proper subset of the workspace yields per-binding grants. Raises OSError on any
     setup failure so the caller can fail closed.
     """
+    if landlock_abi() < _MIN_ABI:
+        raise OSError("Landlock ABI 7 or newer is required")
     attr = _RulesetAttr(handled_access_fs=_WRITE_ACCESS)
     fd = _syscall(_NR_CREATE_RULESET, ctypes.byref(attr), ctypes.c_size_t(ctypes.sizeof(attr)), ctypes.c_uint(0))
     if fd < 0:
@@ -112,8 +126,10 @@ class LandlockContainmentBackend:
         if sys.platform != "linux":
             return (False, "Landlock is Linux-only")
         abi = landlock_abi()
-        if abi >= 1:
+        if abi >= _MIN_ABI:
             return (True, f"Landlock ABI {abi}")
+        if abi >= 0:
+            return (False, f"Landlock ABI {abi} is unsupported, need ABI {_MIN_ABI} or newer")
         if abi == -38:
             return (False, "Landlock unsupported by this kernel (ENOSYS)")
         return (False, f"Landlock unavailable (errno {-abi}; e.g. blocked by seccomp)")
@@ -130,16 +146,22 @@ class LandlockContainmentBackend:
         return json.dumps([os.path.realpath(str(root)) for root in writable_roots])
 
     def launch(
-        self, profile: str, working_root: Any, command: list[str], *, env: dict[str, str] | None = None
+        self,
+        profile: str,
+        working_root: Any,
+        command: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        input_text: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         """Run command under a Landlock confine-then-exec runner (this module's ``__main__``)."""
-        return subprocess.run(
+        from vcs_core._confined_process import run_confined_process
+
+        return run_confined_process(
             [sys.executable, "-m", "vcs_core._landlock_containment", _RUNNER_SENTINEL, profile, *command],
             cwd=os.path.realpath(str(working_root)),
             env=env if env is not None else dict(os.environ),
-            capture_output=True,
-            text=True,
-            check=False,
+            input_text=input_text,
         )
 
     def _write_result(self, profile: str, working_root: Any, target: Path) -> int:

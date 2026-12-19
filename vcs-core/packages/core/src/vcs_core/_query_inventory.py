@@ -86,7 +86,6 @@ ACTIVE_LEASE_INDEX_CORRUPT = "active_lease_index_corrupt"
 # Open-operation-journal accelerator health: unlike the lease index (superset, GC-protection), this
 # index is EXACT and gates mutation, so a corrupt index is a fail-closed *blocking* admission fact
 # (recoverable -> in _RECOVERABLE_ISSUES, so targeted `vcscore.recover` can rebuild it).
-OPEN_OPERATION_JOURNAL_INDEX_CORRUPT = "open_operation_journal_index_corrupt"
 
 # Canonical recovery-domain item kinds — the inventory vocabulary that the AppBlocker
 # projection and the readiness/exception paths classify on. Single source of truth:

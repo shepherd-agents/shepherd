@@ -139,7 +139,7 @@ def task_input_model(fn: Any) -> type[BaseModel]:
     return create_model(f"{meta.name.title().replace('_', '')}Input", **fields)
 
 
-def dump_task_args(fn: Any, args: tuple, kwargs: dict) -> dict[str, Any]:
+def dump_task_args(fn: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
     """Bind + dump the call's arguments JSON-safe — the typed fourth-row key.
 
     Same values ⇒ same dump regardless of positional/keyword spelling or key

@@ -68,13 +68,13 @@ def test_run_repair_reclaims_orphaned_operation(tmp_path: Path, monkeypatch: pyt
     monkeypatch.chdir(root)
     result = CliRunner().invoke(main, ["run", "repair"])
     assert result.exit_code == 0, result.output
-    assert "Reclaimed 1 interrupted run(s)" in result.output
+    assert "Archived 1 orphaned operation(s)" in result.output
     assert "op-repair-cli" in result.output
 
     # a second repair is a clean no-op — the wedge is gone
     again = CliRunner().invoke(main, ["run", "repair"])
     assert again.exit_code == 0, again.output
-    assert "Nothing to repair" in again.output
+    assert "No orphaned operations to archive" in again.output
 
 
 def test_run_repair_nothing_to_repair(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -84,7 +84,7 @@ def test_run_repair_nothing_to_repair(tmp_path: Path, monkeypatch: pytest.Monkey
     monkeypatch.chdir(root)
     result = CliRunner().invoke(main, ["run", "repair"])
     assert result.exit_code == 0, result.output
-    assert "Nothing to repair" in result.output
+    assert "No orphaned operations to archive" in result.output
 
 
 # --- 3c: auto-reclaim at run-start -----------------------------------------------------------
@@ -131,3 +131,4 @@ def test_query_maps_orphaned_operations_error_to_repair_remedy() -> None:
     assert "shepherd run repair" in message
     assert message == ORPHANED_OPERATIONS_REMEDY
     assert "archive_orphaned_operations" not in message  # the bare function name is gone
+    assert "Run history may still show the interrupted run as running" in message

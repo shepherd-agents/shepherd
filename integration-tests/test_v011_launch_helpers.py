@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from shepherd_dialect.workspace_control import ShepherdWorkspace
+from shepherd_dialect.workspace_control.agent_spec import writer_spec
 
 REPO = Path(__file__).resolve().parents[1]
 VISUAL_ARTIFACT_EXAMPLE = REPO / "examples" / "notebooks" / "visual_artifact"
@@ -80,8 +81,8 @@ def test_static_task_declaration_is_provider_owned(launch_helpers) -> None:
     from shepherd_usecases.visual_artifact import tasks
 
     assert launch_helpers.TASK_REF == tasks.STATIC_ARTIFACT_TASK_REF
-    with pytest.raises(RuntimeError, match="provider-owned"):
-        tasks.static_artifact_task(object(), output_path="index.html")
+    assert not callable(tasks.static_artifact_task)
+    assert tasks.static_artifact_task.contract == writer_spec().contract
 
 
 def test_uc2_selector_helper_cites_every_evaluator_verdict(launch_helpers) -> None:

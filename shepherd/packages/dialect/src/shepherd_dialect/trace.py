@@ -29,12 +29,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from itertools import pairwise
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from shepherd2.kernel.canonical import CANONICAL_VERSION, canonical_digest
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
+
+    from vcs_core.runtime_api import VcsCore
 
 __all__ = [
     "CHILD_LAUNCH_REFUSED",
@@ -56,7 +58,7 @@ CHILD_VALUE_COMPLETED = "child.value.completed"
 CHILD_LAUNCH_REFUSED = "child.launch.refused"
 
 
-def append_run_trace(mg: Any, revision: Mapping[str, Any], *, scope: Any = None) -> str:
+def append_run_trace(mg: VcsCore, revision: Mapping[str, Any], *, scope: Any = None) -> str:
     """Append one hybrid revision through the canonical route (W3 consumer sugar).
 
     Rides ``mg.exec("trace", "append", …)`` — the selectable arm of the
@@ -87,7 +89,8 @@ def _lift_selector(selector: Any) -> Callable[[Mapping[str, Any]], bool]:
     if isinstance(selector, type):
         return lambda event: event.get("kind") == selector.__name__
     if callable(selector):
-        return selector
+        # The callable selector form is a predicate over event mappings by contract.
+        return cast("Callable[[Mapping[str, Any]], bool]", selector)
     raise TypeError(
         f"trace selector must be a kind string, an effect type, or a predicate; got {type(selector).__name__}"
     )
@@ -197,7 +200,7 @@ class RunTrace:
         }
 
 
-def read_run_trace(mg: Any, head: str | None = None) -> RunTrace | None:
+def read_run_trace(mg: VcsCore, head: str | None = None) -> RunTrace | None:
     """Read one durable trace revision as a ``RunTrace`` (W1's public route).
 
     Rides ``VcsCore.read_trace_revision`` — the read-only Group E query —

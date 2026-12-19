@@ -28,6 +28,7 @@ from vcs_core._authority import (
 from vcs_core._authority_inventory import (
     read_valid_authority_settlement_pending_records,
 )
+from vcs_core._authority_scope import _pending_parent_scope, _pending_scope
 from vcs_core._authority_transactions import (
     begin_pending_authority_settlement,
     clear_pending_authority_transaction,
@@ -35,13 +36,14 @@ from vcs_core._authority_transactions import (
     record_authority_settlement_effect,
     update_pending_authority_settlement,
 )
+from vcs_core._deactivation import drain
 from vcs_core._dirty_flag import check_dirty_flag
 from vcs_core._errors import (
     InterruptedLifecycleError,
     InvalidRepositoryStateError,
-    ParentWorkingTreeDivergedError,
     ScopeAdmissionError,
     StaleScopeError,
+    UnsupportedOverlayEntryError,
 )
 from vcs_core._fork_hints import ForkHints
 from vcs_core._identity import read_ground_world_id
@@ -49,8 +51,7 @@ from vcs_core._lifecycle_progress import LifecycleProgress
 from vcs_core._lifecycle_recovery import LifecycleRecovery, LifecycleRecoveryDependencies
 from vcs_core._lifecycle_run import LifecycleRun, LifecycleScopeState
 from vcs_core._lifecycle_state import LifecycleRunState
-from vcs_core._lock import acquire_session_lock, release_session_lock
-from vcs_core._parent_tree_manifest import capture_parent_tree_manifest, diff_parent_tree_manifest
+from vcs_core._lock import claim_execution_session, release_session_lock
 from vcs_core._permission_plan_evidence import PermissionPlanEvidenceError, validate_permission_plan_evidence
 from vcs_core._projection_store import ScopeRegistryEntry, ScopeRegistryStatus
 from vcs_core._readiness_admission import (
@@ -61,6 +62,12 @@ from vcs_core._readiness_admission import (
     require_recovery_targets_allowed,
     workspace_authority_recovery_targets,
 )
+from vcs_core._scope_parent_snapshot import (
+    _assert_parent_tree_manifest_clean,
+    _capture_parent_tree_manifest_for_fork,
+)
+from vcs_core._seal_recovery import seal_metadata
+from vcs_core._selected_workspace_input import selected_workspace_tree
 from vcs_core._sibling_group_blockers import (
     list_sibling_group_blockers as _list_sibling_group_blockers,
 )
@@ -73,7 +80,6 @@ from vcs_core._substrate_tree_read import read_substrate_workspace_file
 from vcs_core._vcscore_admission import mutation_admission
 from vcs_core._workspace_authority import (
     WorkspaceAuthorityPending,
-    clear_pending_workspace_authority_for_scope,
     pending_workspace_authority_records,
 )
 from vcs_core.substrates import FilesystemSubstrate
@@ -161,7 +167,9 @@ def activate(
                 "Cannot combine materialization recovery and lifecycle recovery in one activation. "
                 "Run materialization recovery first, then lifecycle recovery if it is still required."
             )
-        acquire_session_lock(owner._repo_path, owner._session_id)
+        if owner._pending_deactivation is not None:
+            raise InvalidRepositoryStateError("Retry deactivate() before opening another session.")
+        claim_execution_session(owner)
         try:
             if recover is not None:
                 owner.recover_materialization(mode=recover)
@@ -179,6 +187,7 @@ def activate(
             for substrate in owner._lifecycle_substrates:
                 cast("Any", substrate).activate()
             owner._ground = owner._make_ground_scope()
+            owner._reconcile_workspace_authority_pins()
             owner._patch_manager.install_substrates(owner._lifecycle_substrates)
 
             lifecycle_run = _lifecycle_state(owner).current_or_read()
@@ -231,7 +240,7 @@ def activate(
                     names = [ref.rsplit("/", 1)[-1] for ref in owner._orphaned_refs]
                     logger.warning(
                         "Orphaned scope refs detected from a prior session: %s. "
-                        "Call archive_orphaned_scopes() to clean up, or merge/discard them.",
+                        "Inspect vcs-core readiness --command shepherd.run before resolving protected scopes.",
                         ", ".join(names),
                     )
             if owner._scope_registry_mismatches:
@@ -283,20 +292,7 @@ def deactivate(owner: VcsCore, *, warn_on_open_scopes: bool = True) -> None:
                 ", ".join(owner._active_scopes),
             )
 
-        owner._patch_manager.uninstall_all()
-        for substrate in reversed(owner._lifecycle_substrates):
-            try:
-                cast("Any", substrate).deactivate()
-            except Exception:  # noqa: BLE001
-                logger.warning(
-                    "Substrate %s raised during deactivate; continuing cleanup",
-                    getattr(substrate, "name", substrate),
-                    exc_info=True,
-                )
-
-        with owner._patch_manager.guard():
-            release_session_lock(owner._repo_path, owner._session_id)
-        owner._ground = None
+        drain(owner)
         owner._ground_world_id = None
         owner._pipeline.reset()
         owner._active_scopes.clear()
@@ -484,6 +480,7 @@ def _publish_scope_registry_fork_locked(
     published = owner._store.publish_scope_registry_projection(
         entries=tuple(sorted(entries.values(), key=lambda entry: entry.ref)),
         expected_head_oid=expected_head_oid,
+        fork_session=owner._session_id,
     )
     if not published:
         raise InvalidRepositoryStateError(
@@ -844,7 +841,33 @@ def _snapshot_discard_effects_locked(owner: VcsCore, scope: ScopeInfo, parent: S
         substrate_name = _lifecycle_substrate_name(substrate)
         if owner._lifecycle_run is not None and substrate_name in owner._lifecycle_run.prepared_substrates:
             continue
-        effects = tuple(cast("ContainmentSubstrate", substrate).prepare_merge(scope, parent))
+        try:
+            effects = tuple(cast("ContainmentSubstrate", substrate).prepare_merge(scope, parent))
+        except UnsupportedOverlayEntryError as exc:
+            # A rejected type replacement has no representable snapshot.
+            # Only the owning discard may close that isolated child without
+            # recording a misleading subset of the rejected changes.
+            run = owner._lifecycle_run
+            snapshot = owner._store.require_scope_registry_projection()
+            entry = snapshot.entries_by_ref.get(scope.ref)
+            if (
+                exc.kind not in UnsupportedOverlayEntryError._REPLACEMENTS
+                or not isinstance(substrate, FilesystemSubstrate)
+                or not substrate.has_overlay_layer(scope.name)
+                or run is None
+                or run.operation != "discard"
+                or not run.scope.isolated
+                or run.scope != _scope_state(owner, scope)
+                or run.parent != _scope_state(owner, parent)
+                or run.scope_registry_head_oid != snapshot.head_oid
+                or owner._store.scope_registry_projection_mismatches()
+                or not owner._store.ref_exists(scope.ref)
+                or entry is None
+                or entry.isolation_mode != "isolated"
+                or not _scope_registry_status_converged(entry, scope=scope, parent=parent, status="live")
+            ):
+                raise
+            effects = ()
         already_recorded = max(
             _prepared_effect_count(owner, substrate_name),
             _recover_prepared_effect_count_from_scope_tip(
@@ -867,11 +890,20 @@ def _snapshot_discard_effects_locked(owner: VcsCore, scope: ScopeInfo, parent: S
         _mark_prepared_substrate(owner, substrate_name)
 
 
-def _snapshot_seal_effects_locked(owner: VcsCore, scope: ScopeInfo, parent: ScopeInfo) -> None:
+def _snapshot_seal_effects_locked(
+    owner: VcsCore,
+    scope: ScopeInfo,
+    parent: ScopeInfo,
+    seal_origin: tuple[str, str] | None = None,
+) -> None:
     for substrate in owner._lifecycle_substrates:
         if not isinstance(substrate, ContainmentSubstrate):
             continue
-        effects = tuple(substrate.prepare_merge(scope, parent))
+        if isinstance(substrate, FilesystemSubstrate):
+            selected = selected_workspace_tree(owner, ref=scope.ref)
+            effects = tuple(substrate.prepare_merge(scope, parent, selected=selected))
+        else:
+            effects = tuple(substrate.prepare_merge(scope, parent))
         if substrate.name == "filesystem":
             effects = _uncaptured_workspace_effects(owner, scope, effects)
         if effects:
@@ -881,7 +913,11 @@ def _snapshot_seal_effects_locked(owner: VcsCore, scope: ScopeInfo, parent: Scop
                 scope=scope,
                 operation_kind=f"{substrate.name}.seal_snapshot",
                 operation_label=f"{substrate.name}-seal-snapshot",
+                operation_metadata=(
+                    seal_metadata(seal_origin, scope, parent) if substrate.name == "filesystem" else None
+                ),
                 workspace_driver_command="overlay-merge" if substrate.name == "filesystem" else None,
+                workspace_effect_overlay=substrate.name == "filesystem",
             )
 
 
@@ -1120,68 +1156,6 @@ def _assert_can_fork_from_registry(
                 f"Cannot create scope {child_name!r} from {parent.name!r}: parent already has live child "
                 f"scope {entry.name!r}. Merge or discard {entry.name!r} before creating another child."
             )
-
-
-def _capture_parent_tree_manifest_for_fork(
-    owner: VcsCore,
-    *,
-    scope: ScopeInfo,
-    parent: ScopeInfo,
-    isolated: bool,
-) -> tuple[str, str] | None:
-    from vcs_core._vcscore_runtime import _nested_operations_enabled
-
-    if not isolated or not _nested_operations_enabled():
-        return None
-    filesystem = owner._filesystem_overlay_substrate()
-    if filesystem is None:
-        return None
-    parent_layer = owner._overlay_base_scope_name(parent)
-    parent_root = filesystem.overlay_mount_path(parent_layer)
-    if parent_root is None:
-        return None
-    if not parent_root.is_dir():
-        return None
-    manifest = capture_parent_tree_manifest(parent_root, layer_name=parent_layer)
-    if _is_root_only_unverifiable_manifest(manifest):
-        return None
-    key = (scope.ref, scope.instance_id)
-    owner._parent_tree_manifests[key] = manifest
-    return key
-
-
-def _is_root_only_unverifiable_manifest(manifest: Any) -> bool:
-    if len(manifest.entries) != 1:
-        return False
-    entry = next(iter(manifest.entries.values()))
-    return entry.kind == "unverifiable" and entry.path in {"", "."}
-
-
-def _assert_parent_tree_manifest_clean(owner: VcsCore, scope: ScopeInfo) -> None:
-    from vcs_core._vcscore_runtime import _nested_operations_enabled
-
-    if not _nested_operations_enabled():
-        return
-    manifest = owner._parent_tree_manifests.get((scope.ref, scope.instance_id))
-    if manifest is None:
-        return
-    filesystem = owner._filesystem_overlay_substrate()
-    if filesystem is None:
-        return
-    parent_root = filesystem.overlay_mount_path(manifest.layer_name)
-    if parent_root is None:
-        return
-    divergences = diff_parent_tree_manifest(manifest, parent_root)
-    if not divergences:
-        return
-    sample = ", ".join(f"{divergence.path or '.'} ({divergence.reason})" for divergence in divergences[:5])
-    remainder = len(divergences) - min(len(divergences), 5)
-    suffix = f", and {remainder} more" if remainder > 0 else ""
-    raise ParentWorkingTreeDivergedError(
-        f"Parent working tree changed after scope {scope.name!r} was forked: {sample}{suffix}. "
-        f"Record the parent's changes through vcs-core and fork fresh, or discard child scope {scope.name!r}; "
-        "discard archives the child scope, it does not delete recorded parent history."
-    )
 
 
 def fork(
@@ -1666,6 +1640,7 @@ def _select_authority_workspace_state_for_allowed_merge(
         driver_command="overlay-merge",
         message=f"skeleton authority workspace overlay merge: {authority_operation_id}",
         effects=effects,
+        workspace_effect_overlay=True,
     )
 
 
@@ -1850,11 +1825,22 @@ def recover_authority_settlements(owner: VcsCore) -> tuple[str, ...]:
             workspace_pending.operation_id
             for workspace_pending in _owned_workspace_publication_pending_records(owner, pending_records)
         }
+        from vcs_core._retained_output_selection import retained_output_authority_recovery_targets
+
+        retained_output_journal_targets = tuple(
+            target
+            for pending in pending_records
+            if pending.transaction_kind in {"retained_output_selection", "retained_output_application"}
+            for target in retained_output_authority_recovery_targets(
+                owner, pending, parent=_pending_parent_scope(owner, pending)
+            )
+        )
         require_recovery_targets_allowed(
             owner,
             attempted="recover authority settlements",
             targets=(
                 *authority_settlement_recovery_targets(owner),
+                *retained_output_journal_targets,
                 *workspace_authority_recovery_targets(
                     owner,
                     operation_ids=owned_workspace_publication_operation_ids,
@@ -2017,25 +2003,6 @@ def _recover_one_authority_settlement(
     return recovered, ("discard", scope_name)
 
 
-# Per-kind recovery vocabulary for retained-output authority settlements (T1 D7): the future
-# settlement-action registry's recovery column (g10).
-_RETAINED_AUTHORITY_RECOVERY_VOCAB: dict[str, tuple[str, str, str, str]] = {
-    # kind -> (positive settlement, negative settlement, adopted reason code, discarded reason code)
-    "retained_output_selection": (
-        "selected",
-        "not_selected",
-        "selected_after_allowed_decision",
-        "recovered_before_retained_output_selection",
-    ),
-    "retained_output_application": (
-        "applied",
-        "not_applied",
-        "applied_after_allowed_decision",
-        "recovered_before_retained_output_application",
-    ),
-}
-
-
 def _retained_pending_settling_operation_id(pending: PendingAuthoritySettlement) -> str | None:
     if pending.transaction_kind == "retained_output_application":
         return pending.application_operation_id
@@ -2046,76 +2013,13 @@ def _recover_one_retained_output_authority_settlement(
     owner: VcsCore,
     pending: PendingAuthoritySettlement,
 ) -> PendingAuthoritySettlement:
-    positive, negative, adopted_reason, discarded_reason = _RETAINED_AUTHORITY_RECOVERY_VOCAB[pending.transaction_kind]
-    if pending.phase in {"adopted", "discarded"}:
-        return pending
-    if pending.settlement == negative:
-        return update_pending_authority_settlement(owner, pending, phase="discarded")
-    if pending.settlement != positive:
-        raise InvalidRepositoryStateError(
-            f"Cannot recover retained-output authority settlement {pending.settlement_operation_id!r}: "
-            f"unsupported settlement {pending.settlement!r}"
-        )
-    if pending.outcome != "allowed":
-        raise InvalidRepositoryStateError(
-            f"Cannot recover retained-output authority settlement {pending.settlement_operation_id!r}: "
-            f"non-allowed pending record requests {pending.transaction_kind}"
-        )
-    settling_operation_id = _retained_pending_settling_operation_id(pending)
-    if settling_operation_id is not None and owner._store.operation_id_exists(settling_operation_id):
-        recovered = update_pending_authority_settlement(
-            owner,
-            pending,
-            phase="adopted",
-            commit_outcome=positive,
-            reason_code=adopted_reason,
-        )
-    else:
-        recovered = update_pending_authority_settlement(
-            owner,
-            pending,
-            phase="discarded",
-            settlement=negative,
-            commit_outcome="commit_failed_non_authority",
-            reason_code=discarded_reason,
-        )
-    return recovered
+    if pending.transaction_kind == "retained_output_selection":
+        from vcs_core._retained_output_selection import recover_retained_selection_authority
 
+        return recover_retained_selection_authority(owner, pending, parent=_pending_parent_scope(owner, pending))
+    from vcs_core._retained_output_application import recover_retained_application_authority
 
-def _pending_scope(owner: VcsCore, pending: PendingAuthoritySettlement) -> ScopeInfo:
-    return _scope_from_pending(
-        owner,
-        name=pending.scope_name,
-        ref=pending.scope_ref,
-        instance_id=pending.scope_instance_id,
-        world_id=pending.scope_world_id,
-    )
-
-
-def _pending_parent_scope(owner: VcsCore, pending: PendingAuthoritySettlement) -> ScopeInfo:
-    return _scope_from_pending(
-        owner,
-        name=pending.parent_scope_name,
-        ref=pending.parent_scope_ref,
-        instance_id=pending.parent_scope_instance_id,
-        world_id=pending.parent_scope_world_id,
-    )
-
-
-def _scope_from_pending(
-    owner: VcsCore,
-    *,
-    name: str,
-    ref: str,
-    instance_id: str,
-    world_id: str | None,
-) -> ScopeInfo:
-    if owner._ground is not None and name == owner._ground.name and ref == owner._ground.ref:
-        return owner._ground
-    active = owner._active_scopes.get(name)
-    if active is not None and active.ref == ref and active.instance_id == instance_id:
-        return active
-    return ScopeInfo(name=name, ref=ref, instance_id=instance_id, creation_oid="", world_id=world_id)
+    return recover_retained_application_authority(owner, pending, parent=_pending_parent_scope(owner, pending))
 
 
 def _authority_safe_discard_locked(owner: VcsCore, scope: ScopeInfo, parent: ScopeInfo) -> str:
@@ -2181,7 +2085,13 @@ def discard(owner: VcsCore, scope: ScopeInfo) -> str:
     return scope_name
 
 
-def seal(owner: VcsCore, scope: ScopeInfo, *, output_binding: str | None = None) -> SealResult:
+def seal(
+    owner: VcsCore,
+    scope: ScopeInfo,
+    *,
+    output_binding: str | None = None,
+    seal_origin: tuple[str, str] | None = None,
+) -> SealResult:
     with owner._lock:
         _admission(owner).require_lifecycle_mutation_allowed("seal")
         owner._validate_scope(scope)
@@ -2189,7 +2099,7 @@ def seal(owner: VcsCore, scope: ScopeInfo, *, output_binding: str | None = None)
         parent = owner._scope_parents[scope.name]
         if owner._scope_registry_mismatches:
             raise InvalidRepositoryStateError("Cannot seal scope while scope-registry mismatches are present.")
-        _snapshot_seal_effects_locked(owner, scope, parent)
+        _snapshot_seal_effects_locked(owner, scope, parent, seal_origin)
         prepared = owner._seal.prepare_seal_handoff(scope=scope, parent=parent, output_binding=output_binding)
         _begin_lifecycle_run(owner, operation="seal", phase="seal_handoff", scope=scope, parent=parent)
         return _complete_seal_locked(owner, scope, parent, prepared=prepared, output_binding=output_binding)
@@ -2231,6 +2141,7 @@ def archive_orphaned_scopes(owner: VcsCore, *, exclude_refs: Collection[str] = (
         remaining_refs: list[str] = []
         for ref in owner._orphaned_refs:
             if ref in excluded:
+                remaining_refs.append(ref)
                 continue
             scope_operations = [operation for operation in owner._orphaned_operations if operation.scope_ref == ref]
             if scope_operations:
@@ -2249,7 +2160,7 @@ def archive_orphaned_scopes(owner: VcsCore, *, exclude_refs: Collection[str] = (
                     owner._store.discard(scope)
                 _publish_scope_registry_status_locked(owner, scope=scope, status="discarded")
                 owner._discard_v2_scope_world(scope)
-                clear_pending_workspace_authority_for_scope(owner._repo_path, ref)
+                owner._retire_discarded_workspace_authority(scope)
                 archived.append(scope.name)
             except Exception:  # noqa: BLE001
                 remaining_refs.append(ref)

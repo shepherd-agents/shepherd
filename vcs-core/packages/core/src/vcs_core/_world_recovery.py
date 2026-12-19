@@ -8,11 +8,14 @@ from typing import TYPE_CHECKING
 import pygit2
 
 from vcs_core._errors import InvalidRepositoryStateError
+from vcs_core._publication_ownership import publication_owned
 from vcs_core._world_operation_builder import PreparedWorldOperation
 from vcs_core._world_publication_plan import PublicationPlan
+from vcs_core._world_refs import operation_journal_ref
 from vcs_core._world_storage_records import DEFAULT_GROUND_REF
 
 if TYPE_CHECKING:
+    from vcs_core._world_operation_journal import OperationJournalHistory
     from vcs_core._world_storage_manager import WorldStorageManager
 
 
@@ -37,6 +40,7 @@ class WorldRecoveryReport:
         return not any(action.code.endswith("_blocked") for action in self.actions)
 
 
+@publication_owned
 def cleanup_orphan_pins(
     manager: WorldStorageManager,
     world_oid: str,
@@ -48,6 +52,7 @@ def cleanup_orphan_pins(
     return WorldRecoveryReport(tuple(_orphan_cleanup_action(world_oid, ref) for ref in deleted))
 
 
+@publication_owned
 def cleanup_stale_publication_leases(
     manager: WorldStorageManager,
     *,
@@ -65,33 +70,36 @@ def cleanup_stale_publication_leases(
     return WorldRecoveryReport(tuple(_publication_lease_cleanup_action(ref) for ref in deleted))
 
 
-def reconcile_open_operation_journal_index(manager: WorldStorageManager) -> WorldRecoveryReport:
-    """Rebuild the open-journal accelerator from the authoritative open refs (out-of-model drift heal).
-
-    The store-global backstop for the open-journal index, mirroring the lease rebuild above. Per-op
-    stale-open cleanup already co-writes its tombstone atomically, so this is only needed to
-    reconcile drift left by an out-of-model writer (manual/private-ref edit) that bypassed the
-    co-write — the *stale* case ``verify_open_operation_journal_index`` surfaces on deep journal
-    fsck. Off the hot path; the authority is unaffected.
-    """
-    manager.rebuild_open_operation_journal_index()
-    return WorldRecoveryReport(
-        (
-            WorldRecoveryAction(
-                code="open_operation_journal_index_reconciled",
-                message="rebuilt the open-operation-journal accelerator from the authoritative open refs",
-            ),
-        )
-    )
+def _terminal_history(manager: WorldStorageManager, operation_id: str) -> OperationJournalHistory | None:
+    """Validate all present terminal authority before an owned recovery mutation."""
+    terminal = None
+    repo = manager.world_store.repo
+    for family in ("closed", "archived"):
+        if operation_journal_ref(family, operation_id) not in repo.references:
+            continue
+        try:
+            history = manager.read_operation_journal(operation_id, family=family)
+        except (InvalidRepositoryStateError, KeyError, TypeError, ValueError) as exc:
+            raise InvalidRepositoryStateError(f"invalid {family} terminal journal for {operation_id!r}: {exc}") from exc
+        if terminal is not None:
+            raise InvalidRepositoryStateError(f"conflicting terminal journals for {operation_id!r}")
+        terminal = history
+    return terminal
 
 
+@publication_owned
 def archive_failed_operation(manager: WorldStorageManager, operation_id: str) -> WorldRecoveryReport:
     """Archive an open failed operation journal, or no-op if already archived."""
-    try:
-        manager.read_operation_journal(operation_id, family="archived")
-    except InvalidRepositoryStateError:
-        pass
-    else:
+    terminal = _terminal_history(manager, operation_id)
+    if terminal is not None and terminal.family == "closed":
+        return WorldRecoveryReport(
+            (
+                WorldRecoveryAction(
+                    code="operation_archive_blocked", message="operation journal is closed", operation_id=operation_id
+                ),
+            )
+        )
+    if terminal is not None:
         cleanup_actions = _cleanup_stale_open_actions(manager, operation_id, terminal_family="archived")
         return WorldRecoveryReport(
             (
@@ -127,15 +135,13 @@ def archive_failed_operation(manager: WorldStorageManager, operation_id: str) ->
     )
 
 
+@publication_owned
 def complete_committed_operation(manager: WorldStorageManager, operation_id: str) -> WorldRecoveryReport:
     """Complete publication for an open finalized or committed journal when the authority ref still matches input."""
-    try:
-        closed = manager.read_operation_journal(operation_id, family="closed")
-    except InvalidRepositoryStateError:
-        pass
-    else:
+    terminal = _terminal_history(manager, operation_id)
+    if terminal is not None and terminal.family == "closed":
         cleanup_actions = _cleanup_stale_open_actions(manager, operation_id, terminal_family="closed")
-        world_oid = closed.tip.payload.get("world_oid")
+        world_oid = terminal.tip.payload.get("world_oid")
         return WorldRecoveryReport(
             (
                 *cleanup_actions,
@@ -147,13 +153,9 @@ def complete_committed_operation(manager: WorldStorageManager, operation_id: str
                 ),
             )
         )
-    try:
-        archived = manager.read_operation_journal(operation_id, family="archived")
-    except InvalidRepositoryStateError:
-        pass
-    else:
+    if terminal is not None:
         cleanup_actions = _cleanup_stale_open_actions(manager, operation_id, terminal_family="archived")
-        world_oid = archived.tip.payload.get("world_oid")
+        world_oid = terminal.tip.payload.get("world_oid")
         return WorldRecoveryReport(
             (
                 *cleanup_actions,

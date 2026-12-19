@@ -1,114 +1,71 @@
-# Roadmap — what ships, and what's ahead
+# Release scope and roadmap
 
 > Page status: release-ready
 > Source state: shipped-source
-> Applies to: Shepherd v0.3.0
-> Owner: @docs-system-owner (TBD)
-> Validation: scripts/check_shepherd_docs.py
+> Applies to: Shepherd v0.4.0
+> Owner: Shepherd maintainers
+> Validation: docs/_system/scripts/check_shepherd_docs.py
 
-This page says exactly what ships in the current release and what is still
-ahead, so you always know which you are reading about:
+## What you can try in 0.4.0
 
-- **Shipped (0.3.0)** — everything in this half runs on the installed
-  `shepherd-ai` package, today, and is what the rest of the published docs
-  teach.
-- **Ahead** — the surfaces that make agent results flow like ordinary values —
-  returned handles, typed value projection, task-to-task delegation — are
-  designed and sequenced, but **not shipped**. Nothing in this half runs on
-  0.3.0.
+Start with the [offline quickstart](start/index.md). Bring your own text,
+inspect an edit, then let a second editor continue from the accepted result.
+[Merge disjoint edits](start/index.md#combine-two-edits) and read the combined
+files before updating your checkout.
 
-If a page you saw referenced is missing from this site, it taught a
-not-yet-shipped surface and was pulled until the surface it teaches actually
-ships. This page is its forwarding address.
+You can also [declare instructions](concepts/tasks.md) for an agent, or
+[run a Python task](guides/grant-repo-access.md) with read-only access to
+documentation and write access to code. Every proposal goes through the
+same [review and decision](concepts/runs.md).
 
-## Shipped in 0.3.0 — the settlement loop
+## Host requirements
 
-The shipped product is a **settlement machine**: agent work is captured to one
-side, reviewed as data, and settled — kept or rejected — explicitly, exactly
-once. Concretely:
+Use Git and a CPython 3.11–3.14 client in a virtual environment. These are
+the supported combinations for this release.
 
-- **Retained runs** *(shipped)*. `workspace.run(...)` executes a task and holds
-  its world output as a **retained output** — a proposal to one side of your
-  files. Nothing touches your working tree until you settle it.
-  See [Runs](concepts/runs.md).
-- **Signature grants over named bindings** *(shipped)*. Permissions are part of
-  the task's signature: a bare `repo: GitRepo` parameter is the writable
-  workspace handle, and `May[GitRepo, ReadOnly]` / `May[GitRepo, ReadWrite]`
-  are the explicit forms — per bound repository, over disjoint named
-  bindings. Under jailed placement the grant is enforced at the native syscall
-  jail. See [Permissions](concepts/permissions.md) and
-  [Placements](concepts/placements.md).
-- **Per-binding changesets** *(shipped)*. Each binding's world output is
-  inspectable on its own: `run.changeset(name="backend")` is a read-only view
-  of exactly what the run wrote where.
-  See [Grant a task repo access](guides/grant-repo-access.md).
-- **Explicit settlement** *(shipped)*. Every retained output is settled
-  **once**, explicitly, with `select`, `apply`, `release`, or `discard` —
-  consume-once, recorded, and refused on re-settlement. Where `select` is
-  fast-forward-only (it fails closed if the workspace moved on since the run's
-  fork basis), **`apply`** three-way-settles a kept output onto the advanced
-  workspace when the two change sets are path-disjoint — whole-output,
-  path-disjoint or refused, never content synthesis. You read retained content
-  through the changeset surface (`shepherd run changeset --latest --read
-  <path>`) before deciding. *Known limitation:* if you settle, re-acquire the
-  handle, and run again in the same session, the next run's changeset can
-  include files from the earlier settlement and `apply` can refuse when it
-  shouldn't. Fork all candidates before your first settlement, or use one
-  settlement round per workspace session (fix in progress).
-- **The recorded trace** *(shipped)*. Every run leaves a durable record;
-  `shepherd run trace <run-ref>` reads it back. Debugging is reading the
-  record, not guessing.
+| Host | Text proposals, declarations and review | Managed Python | Managed Claude CLI |
+| --- | --- | --- | --- |
+| Linux x86-64, glibc | Yes | Outside this release | Outside this release |
+| Linux ARM64, glibc | Yes | Landlock ABI 7 or later | Outside this release |
+| Apple Silicon macOS | Yes | Seatbelt | Seatbelt, CPython 3.12 client and a signed-in CLI |
 
-The [Getting Started](start/index.md) quickstart exercises this whole loop —
-initialize, run, inspect the changeset, settle — against the installed
-package, offline and deterministically.
+The portable workflow runs without a model account, privileged container,
+special mounts or an installed worker. Windows and Intel Macs are outside
+the release matrix. To use your own editor or model on any supported host,
+[pass the revised text](start/index.md#bring-your-own-editor) to Shepherd.
 
-## Ahead — not in 0.3.0
+- Run `shepherd doctor` for the portable workflow.
+- For Python tasks, install the verified CPython 3.12.13 worker interpreter
+  with `shepherd runtime install`. An offline install accepts a matching
+  archive via `--archive PATH`. Run `shepherd doctor python` before
+  registration. On Linux, use an unprivileged account with no active
+  capabilities. Landlock ABI 7 is available in upstream Linux 6.15.
+- For Claude, use `shepherd doctor claude`. The optional `--probe` contacts
+  the network and may call the model. Python worker installation is unnecessary.
 
-These are the surfaces that make Shepherd programs compose like ordinary
-Python. They are named here so that hitting one reads as "not yet", never as
-"broken":
+## Try the live demo
 
-- **Ambient model service for direct task calls** *(roadmap — not in 0.3.0)*.
-  The elegant shape `with sp.workspace(model=...): my_task(...)` — a bodyless
-  task answered directly by a model — is not served yet. In 0.3.0 a pure
-  task's ambient call fails loudly at delivery (`DeliveryFailed`:
-  no handler installed), and a bodyless task that **declares repository
-  access** refuses before launch (`AmbientWorldAccessRefused`), naming the
-  working path: run it through retained execution, `workspace.run(...)`.
-- **Returned handles** *(roadmap)*. Handles flow **in** today — `repo: GitRepo`
-  in a signature is a shipped grant — but tasks whose *return types* carry
-  world resources (for example `-> GitRepo`, or `-> tuple[GitRepo, Report]`)
-  are still ahead, and 0.3.0 **refuses** such return slots rather than
-  letting a model fabricate a handle value. A task's world output arrives as a
-  retained changeset, not as a returned handle value.
-- **Typed value projection from captured work** *(roadmap)*. Deriving a typed
-  return value — partly derived from what the run verifiably changed, partly
-  reported by the model, clearly labeled which is which — from a retained
-  run's changeset is designed but not shipped.
-- **Threading and durable children** *(roadmap)*. Passing retained results
-  between tasks and supervising long-lived child runs as first-class values.
-- **Task-as-value delegation** *(roadmap — explicitly deferred)*. The
-  meta-agent shape where one task takes another task as an argument and
-  supervises it — `oversee(implement, ...)`, retry-until-acceptable — is the
-  product's north star and is **deferred**: no shipped 0.3.0 surface runs it.
-  Today you write it as plain Python around retained runs: run, inspect the
-  changeset, keep or discard, retry.
+In a fresh directory on a supported Mac, generate and inspect the script.
+Check the project for anything you would not want to share with the provider.
 
-When in doubt, a surface is listed here — not shipped — until a test against
-the installed package proves otherwise.
+```bash
+shepherd demo write agent-task > agent_task.py
+shepherd init
+shepherd doctor claude
+```
 
-## Platforms (0.3.0)
+Running `python agent_task.py` makes a **live request** that can incur costs.
+Review the proposed program and the [access granted](concepts/placements.md)
+before accepting or executing any generated code.
 
-Shepherd requires **Python 3.11+**. OS-level grant enforcement is executed on
-**both macOS** (Seatbelt) and **Linux** (Landlock, exercised in a privileged
-container in CI). **Windows is unsupported** — grants would be advisory-only at
-best; use **WSL**.
+## Current boundaries
 
-## What these docs promise
+Shepherd is in early alpha. Use a fresh project, keep previous stores intact
+and preserve ordinary files. APIs and persisted formats may change between
+releases. There is no migration path for older stores. Legacy class
+reconstruction is disabled for direct loading, transformation helpers,
+caches and provider output.
 
-Every published page carries an "Applies to" version and teaches only what
-runs on that release, or labels the exception explicitly (simulated or
-illustrative output is marked as such). If you find a published sentence that
-does not run on the installed package, that is a bug in the docs — please
-[report it](https://github.com/shepherd-agents/shepherd/issues).
+Linked workspace execution, producer attribution, task delegation and
+path-specific grants are outside this release. The managed Claude route
+accepts one repository. No future release dates are promised.

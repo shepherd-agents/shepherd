@@ -145,11 +145,27 @@ class MaterializationPhase:
 
 
 @dataclass(frozen=True)
+class CheckoutPath:
+    """One logical file change and the physical operation still required."""
+
+    path: str
+    change: str
+    action: str
+
+
+@dataclass(frozen=True)
 class MaterializationPlan:
     """Returned by push(). Groups pending work by reversibility phase."""
 
     phases: list[MaterializationPhase]
     commits_ahead: int
+    checkout: tuple[CheckoutPath, ...] = ()
+    git: dict[str, object] = field(default_factory=dict)
+    recovery: dict[str, object] = field(default_factory=dict)
+
+    @property
+    def physical_writes(self) -> int:
+        return sum(item.action in {"create", "replace", "delete"} for item in self.checkout)
 
     @property
     def total_operations(self) -> int:
@@ -193,6 +209,7 @@ class SealCandidateHandoff:
     parent_ref: str
     parent_basis_world_oid: str
     output_world_oid: str
+    producer_world_oid: str
     binding: str
     store_id: str
     resource_id: str

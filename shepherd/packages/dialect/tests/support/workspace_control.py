@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from shepherd2.schemas.run_outputs import (
     RunOutputDescriptor,
@@ -14,6 +14,9 @@ from shepherd2.schemas.run_outputs import (
 )
 
 from shepherd_dialect.workspace_control.run_outputs import RunOutput
+
+if TYPE_CHECKING:
+    from shepherd_dialect.workspace_control.identities import RunRef
 
 
 @dataclass(frozen=True)
@@ -51,7 +54,7 @@ class FakeRuns:
     def outputs(
         self,
         *,
-        run_ref: str | None = None,
+        run_ref: str | RunRef | None = None,
         binding: str | None = None,
         **_: object,
     ) -> tuple[RunOutput, ...]:
@@ -59,11 +62,12 @@ class FakeRuns:
         return tuple(
             RunOutput(self.workspace, ref)
             for ref in self.output_refs
-            if (run_ref is None or ref.owner.run_id == run_ref) and (binding is None or ref.identity.binding == binding)
+            if (run_ref is None or ref.owner.run_id == str(run_ref))
+            and (binding is None or ref.identity.binding == binding)
         )
 
-    def show(self, run_ref: str) -> RunRecordStub | None:
-        return self.shown.get(run_ref)
+    def show(self, run_ref: str | RunRef) -> RunRecordStub | None:
+        return self.shown.get(str(run_ref))
 
 
 @dataclass
@@ -94,17 +98,18 @@ def run_output_ref(
     *,
     state: str = "unconsumed",
     run_id: str = "run-1",
+    output_name: str = "workspace",
     owner: RunOutputOwner | None = None,
     materialization_kind: str = "tree",
     settlement_ref: str | None = None,
     changed_paths: tuple[str, ...] = ("candidate.txt",),
 ) -> RunOutputRef:
-    identity = run_output_identity()
+    identity = run_output_identity(output_name)
     owner = owner or RunOutputOwner(kind="run", run_id=run_id, execution_id="exec-1", frontier_id="frontier-1")
     descriptor_locator = (
         RunOutputDescriptorLocator(
             execution_id="exec-1",
-            output_name="workspace",
+            output_name=output_name,
             frontier_id="frontier-1",
             descriptor_fact_id="fact-1",
         )
@@ -115,7 +120,7 @@ def run_output_ref(
         identity=identity,
         owner=owner,
         descriptor=RunOutputDescriptor(
-            output_name="workspace",
+            output_name=output_name,
             world_binding="workspace",
             store_id="store-workspace",
             resource_id="workspace",
@@ -132,9 +137,9 @@ def run_output_ref(
     )
 
 
-def run_output_identity() -> RunOutputIdentity:
+def run_output_identity(name: str = "workspace") -> RunOutputIdentity:
     values: dict[str, Any] = {
-        "output_name": "workspace",
+        "output_name": name,
         "binding": "workspace",
         "parent_ref": "refs/vcscore/ground",
         "scope_ref": "refs/vcscore/scopes/child",

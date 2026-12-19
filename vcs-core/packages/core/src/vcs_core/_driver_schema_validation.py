@@ -127,6 +127,7 @@ def _validate_storage_profile(driver_id: str, profile: object) -> None:
         if (profile.read_safety, profile.crash_lag) not in {
             ("superset", "index-leads"),
             ("exact", "atomic"),
+            ("exact", "co-write"),
             ("exact", "authority-leads"),
         }:
             raise DriverSchemaValidationError(

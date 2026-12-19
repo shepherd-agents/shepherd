@@ -85,9 +85,18 @@ class Violation:
 # Each entry is a deliberate, reviewed grant of parent-side executor use on the
 # run path. A key pins (filename, api, symbol); if the pinned symbol or api
 # changes, the entry goes stale and the guard FAILS — re-review, don't rename.
-# Target size is ZERO: every entry is a debt the credential/egress broker seam
-# (W3.2 / g07) is meant to retire.
+# Credential entries are debt for the credential/egress broker seam (W3.2 / g07).
+# Trusted runtime capture is a separate host-owned boundary in the first profile.
 RATIFIED_PARENT_EFFECTS: dict[tuple[str, str, str], str] = {
+    ("_linux_runtime.py", "subprocess.run", "resolve_linux_system_files"): (
+        "Linux runtime assembly, docs/engineering/execplans/2026-09-24-relocatable-runtime-layers.md: "
+        "the host runs /usr/bin/ldd on ELF files already selected into the image from the pinned "
+        "interpreter layer and the installed runtime distributions, to select the host glibc "
+        "closure byte for byte. Inputs are host-selected before preparation, never task "
+        "declarations or worker output. The subprocess uses an explicit environment, no shell and "
+        "a ten-second timeout. This is runtime-image construction, not task execution. Revisit "
+        "this pin if the layer sources or the selection policy change."
+    ),
     ("providers.py", "subprocess.run", "_read_host_claude_login"): (
         "D1 2026-07-04: subscription-auth credential seeding (public PR#7). Reads the macOS "
         "keychain (`security find-generic-password`) in the PARENT and copies raw credential "
@@ -287,13 +296,14 @@ def test_violation_captures_enclosing_symbol() -> None:
 
 
 def test_ratified_entry_is_accepted_and_matches_the_live_pin() -> None:
-    """The two reviewed parent-side executor calls: the PR#7 keychain read and the doctor probe."""
+    """The credential probes and trusted runtime capture match their exact boundary pins."""
     violations = scan_paths([RUN_PATH], impl_files=IMPL_FILES)
     unratified, stale = partition_ratified(violations)
     assert unratified == []
     assert stale == []
-    # exactly these reviewed entries: the PR#7 keychain read and the `doctor claude` auth probe
+    # Exact existing credential probes and the first-profile runtime-capture entry.
     assert set(RATIFIED_PARENT_EFFECTS) == {
+        ("_linux_runtime.py", "subprocess.run", "resolve_linux_system_files"),
         ("providers.py", "subprocess.run", "_read_host_claude_login"),
         ("providers.py", "subprocess.run", "probe_claude_auth"),
     }

@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass, field
-from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
+
+from shepherd_runtime.identities import RunRef
 
 from shepherd_dialect.workspace_control.errors import WorkspaceControlError
 
 if TYPE_CHECKING:
-    from shepherd2.schemas.run_outputs import RunOutputRef
+    from collections.abc import Callable
+
+    from shepherd2.schemas.run_outputs import RunOutputIdentity, RunOutputRef
     from shepherd_runtime.nucleus import GitRepo
+    from vcs_core.runtime_api import VcsCore
     from vcs_core.types import RetainedOutputSelectionResult, RetainedOutputSettlementResult
 
     from shepherd_dialect.workspace_control.authority_read_model import (
@@ -24,6 +28,12 @@ if TYPE_CHECKING:
     from shepherd_dialect.workspace_control.workspace import ShepherdWorkspace
 
 JsonObject = dict[str, object]
+
+
+def _retained_file_reader(mg: VcsCore) -> Callable[[str, str], tuple[bytes, int] | None] | None:
+    # The public VcsCore reader is typed; doubles may omit it to exercise refusal.
+    reader: Callable[[str, str], tuple[bytes, int] | None] | None = getattr(mg, "read_retained_workspace_file", None)
+    return reader if callable(reader) else None
 
 
 @dataclass(frozen=True, eq=False)
@@ -44,7 +54,7 @@ class RunOutput:
         return self._ref
 
     @property
-    def identity(self) -> Any:
+    def identity(self) -> RunOutputIdentity:
         return self._ref.identity
 
     @property
@@ -112,9 +122,20 @@ class RunOutput:
         owner = self.owner
         if owner.kind != "run" or owner.run_id is None:
             raise WorkspaceControlError("only run-owned outputs can be refreshed through workspace runs")
-        for output in self._workspace.runs.outputs(run_ref=owner.run_id, binding=self.binding):
-            if output.output_id == self.output_id:
-                return output
+        matches = [
+            output
+            for output in self._workspace.runs.outputs(run_ref=RunRef(id=owner.run_id), binding=self.binding)
+            if output.output_id == self.output_id
+        ]
+        if len(matches) > 1:
+            raise WorkspaceControlError(f"multiple matches for run output {self.output_id!r}")
+        if matches:
+            current = matches[0]
+            if current.owner != owner:
+                raise WorkspaceControlError(f"owner mismatch for run output {self.output_id!r}")
+            if current.identity != self.identity or current.descriptor != self.descriptor:
+                raise WorkspaceControlError(f"descriptor mismatch for run output {self.output_id!r}")
+            return current
         raise WorkspaceControlError(f"run output {self.output_id!r} is no longer visible")
 
     def inspect(self) -> JsonObject:
@@ -135,15 +156,11 @@ class RunOutput:
             raise WorkspaceControlError("run-output file reads currently require workspace binding")
         if self.state == "invalid":
             raise WorkspaceControlError("run-output file reads require valid retained custody")
-        from shepherd_dialect.workspace_control.retained_outputs import (
-            _validate_retained_run_output_read_handle,
-        )
-
-        _validate_retained_run_output_read_handle(self._workspace, self._ref)
-        reader = getattr(self._workspace.mg, "read_retained_workspace_file", None)
+        current = self._validated_current_output("file read")
+        reader = _retained_file_reader(self._workspace.mg)
         if not callable(reader):
             raise WorkspaceControlError("VcsCore.read_retained_workspace_file is required for run-output file reads")
-        return reader(self.identity.scope_name, path)
+        return reader(current.identity.scope_name, path)
 
     def read_text(self, path: str, *, encoding: str = "utf-8") -> str:
         """Read a retained output file as text, failing closed if it is missing."""
@@ -210,12 +227,8 @@ class RunOutput:
         if self.state == "invalid":
             raise WorkspaceControlError("GitRepo hydration requires valid retained custody")
         from shepherd_dialect.workspace_control.gitrepo_handles import readonly_git_repo_for_retained_output
-        from shepherd_dialect.workspace_control.retained_outputs import (
-            _validate_retained_run_output_read_handle,
-        )
 
-        _validate_retained_run_output_read_handle(self._workspace, self._ref)
-        return readonly_git_repo_for_retained_output(self)
+        return readonly_git_repo_for_retained_output(self._validated_current_output("GitRepo hydration"))
 
     def select(self) -> RetainedOutputSelectionResult:
         """Select this output through the owning workspace."""
@@ -258,7 +271,7 @@ class RunOutput:
     def _owning_run_record(self) -> RunRecord:
         if self.owner.kind != "run" or self.owner.run_id is None:
             raise WorkspaceControlError("run-output authority inspection requires a run-owned output")
-        record = self._workspace.runs.show(self.owner.run_id)
+        record = self._workspace.runs.show(RunRef(id=self.owner.run_id))
         if record is None:
             raise WorkspaceControlError(f"run-output authority cannot resolve run {self.owner.run_id!r}")
         return record
@@ -299,7 +312,10 @@ class RunOutput:
         )
 
         _validate_retained_run_output_read_handle(self._workspace, self._ref)
-        return self.refresh()
+        current = self.refresh()
+        if current.state == "invalid":
+            raise WorkspaceControlError(f"run-output {operation} requires valid retained custody")
+        return current
 
 
 def _authority_settlement_metadata(mg: Any, settlement: Any) -> JsonObject | None:
@@ -310,11 +326,14 @@ def _authority_settlement_metadata(mg: Any, settlement: Any) -> JsonObject | Non
         return None
     if not isinstance(settlement_operation_id, str) or not settlement_operation_id:
         raise WorkspaceControlError("run-output settlement receipt has malformed authority settlement id")
-    resolver = getattr(mg, "resolve_operation_history", None)
-    if not callable(resolver):
-        raise WorkspaceControlError("VcsCore.resolve_operation_history is required for settlement evidence inspection")
+    # A later child inherits its parent's settlement commits. Global lookup
+    # then sees multiple carriers for the very same operation. The receipt
+    # names the exact parent whose visible history owns this decision.
+    parent_ref = getattr(settlement, "parent_ref", None)
+    if not isinstance(parent_ref, str) or not parent_ref:
+        raise WorkspaceControlError("run-output settlement receipt lacks a parent reference")
     try:
-        history = resolver(settlement_operation_id)
+        history = mg.store.read_visible_operation_history(parent_ref, operation_id=settlement_operation_id)
     except Exception as exc:
         raise WorkspaceControlError(
             f"run-output settlement authority history {settlement_operation_id!r} is not resolvable"
@@ -340,6 +359,5 @@ def _authority_settlement_metadata(mg: Any, settlement: Any) -> JsonObject | Non
 def _validate_output_relative_path(path: str, *, field_name: str) -> None:
     if not isinstance(path, str):
         raise WorkspaceControlError(f"{field_name} must be a relative POSIX path")
-    parsed = PurePosixPath(path)
-    if path in {"", ".", ".."} or parsed.is_absolute() or any(part in {"", ".", ".."} for part in parsed.parts):
+    if "\0" in path or any(part in {"", ".", ".."} for part in path.split("/")):
         raise WorkspaceControlError(f"{field_name} must be a relative POSIX path")

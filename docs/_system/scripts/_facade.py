@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import tomllib
 from pathlib import Path
 
 PROTO_ROOT = Path(__file__).resolve().parents[3] # repo root: docs_system/scripts/ ->.. ->.. -> repo root
 REPO_ROOT = PROTO_ROOT # trees (docs/shepherd, docs/_src/shepherd, _generated) + shepherd/ all live at the repo root
 
+PRODUCT_VERSION = tomllib.loads((REPO_ROOT / "shepherd/packages/meta/pyproject.toml").read_text())["project"]["version"]
 FACADE_IMPORT = "shepherd"
 FACADE_INIT = REPO_ROOT / "shepherd/packages/meta/src/shepherd/__init__.py"
 SEARCH_PATHS = [

@@ -1458,10 +1458,11 @@ def test_sqlite_verify_recovery_succeeds_without_runtime_db_files(
         mg.exec("sqlite", "execute", scope=task, sql="INSERT INTO items (name) VALUES ('verified')")
         mg.merge(task, mg.ground)
 
-        def _crash_after_apply() -> None:
+        def _crash_after_apply(_target_oid: str, *, expected_baseline_oid: str) -> None:
+            del expected_baseline_oid
             raise RuntimeError("simulated crash after materialization")
 
-        monkeypatch.setattr(mg.store, "advance_materialized", _crash_after_apply)
+        monkeypatch.setattr(mg.store, "_advance_materialized_to", _crash_after_apply)
 
         with pytest.raises(RuntimeError, match="simulated crash after materialization"):
             mg.push()
@@ -1500,10 +1501,11 @@ def test_sqlite_verify_recovery_fails_closed_on_divergence(workspace: Path, monk
         mg.exec("sqlite", "execute", scope=task, sql="INSERT INTO items (name) VALUES ('expected')")
         mg.merge(task, mg.ground)
 
-        def _crash_after_apply() -> None:
+        def _crash_after_apply(_target_oid: str, *, expected_baseline_oid: str) -> None:
+            del expected_baseline_oid
             raise RuntimeError("simulated crash after materialization")
 
-        monkeypatch.setattr(mg.store, "advance_materialized", _crash_after_apply)
+        monkeypatch.setattr(mg.store, "_advance_materialized_to", _crash_after_apply)
 
         with pytest.raises(RuntimeError, match="simulated crash after materialization"):
             mg.push()
@@ -1530,3 +1532,39 @@ def test_sqlite_verify_recovery_fails_closed_on_divergence(workspace: Path, monk
     assert read_dirty_flag(str(workspace / ".vcscore")) is not None
     assert read_materialization_run(str(workspace / ".vcscore")) is not None
     assert _fetch_all(db_path, "SELECT name FROM items ORDER BY name") == [("diverged",), ("expected",)]
+
+
+@pytest.mark.parametrize("markers", [0, 503])
+def test_detached_restore_cannot_skip_non_file_obligation(workspace: Path, markers: int) -> None:
+    from vcs_core.runtime_api import initialize_project, restore_installation, workspace_info
+
+    project = workspace / "git"
+    project.mkdir()
+    setup = initialize_project(project, adoption="worktree", require_git=True, init_git=True)
+    assert setup.workspace_id
+    store = Store.open_existing(str(setup.repository))
+    context = build_builtin_substrate_context(store, workspace=project)
+    sqlite = SQLiteSubstrate(context, db_path=workspace / "outside.db")
+    with VcsCore(str(project), substrates=[MarkerSubstrate(context), sqlite], store=store) as core:
+        task = core.fork(core.ground, "sqlite-pending")
+        core.exec("sqlite", "execute", scope=task, sql="CREATE TABLE items (id INTEGER)")
+        core.merge(task, core.ground)
+        for index in range(markers):
+            store._emit_effect(core.ground, "Marker", {"index": index}, substrate="marker")
+        assert not store.diff().files
+        assert not core.recovery_inventory().items
+        pending = [item.oid for item in store.walk_pending()]
+        assert len(pending) > markers
+    shutil.rmtree(project)
+    target = workspace / "restore"
+    before = (setup.repository.parent / "installation.json").read_bytes()
+    report = workspace_info(setup.workspace_id)
+    assert report["state"] == "detached"
+    assert report["unpushed_files"] == []
+    assert "file-only" in str(report["restore_blocker"])
+    with pytest.raises(RuntimeError, match=r"non-file|file-only"):
+        restore_installation(setup.workspace_id, target, retire_attempt=None, validate=lambda _: None)
+    assert (setup.repository.parent / "installation.json").read_bytes() == before
+    assert [item.oid for item in store.walk_pending()] == pending
+    assert not target.exists()
+    assert not (workspace / "outside.db").exists()

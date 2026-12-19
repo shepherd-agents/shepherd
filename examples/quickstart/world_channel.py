@@ -1,65 +1,46 @@
-"""Deterministic workspace-control quickstart.
+"""Propose a note and inspect it before deciding whether to keep it.
 
-Run from an initialized Shepherd workspace:
-    sp init
-    python world_channel.py
-    sp run show --latest
-    sp run trace --latest --events
+Save this file as demo.py in a fresh project, then run
+
+    shepherd init
+    shepherd doctor
+    python demo.py
+
+Edit TEXT to try a second proposal. Each edit replaces one non-executable
+regular file in an existing directory with up to 1 MiB of UTF-8 text.
+Deletion and changes to file permissions are outside this editor.
+
+Review the printed run snapshot before choosing keep or discard. After
+selection the run status remains retained and the output state is selected.
+Use vcs-core push --dry-run to preview a separate local checkout update.
 """
-
-from __future__ import annotations
 
 import json
 import sys
 
 import shepherd as sp
 
-
-# A task is a signature + docstring: the contract a sandboxed agent fulfils. The
-# grant on `repo` is the whole permission surface — nothing else authorizes the write.
-@sp.task
-def write_note(repo: sp.GitRepo, topic: str, output_path: str, output_text: str) -> None:
-    """Write one quickstart note into a retained workspace output."""
+TEXT = "Hello from a Shepherd retained output.\n"
+PATH = "SHEPHERD_QUICKSTART.txt"
 
 
 def main() -> None:
-    """Run a deterministic retained-output workspace demo."""
-    with sp.open(".") as workspace:
-        workspace.tasks.register(write_note)
-        run = workspace.run(
-            write_note,
-            repo=workspace.git_repo(),
-            topic="quickstart",
-            output_path="SHEPHERD_QUICKSTART.txt",
-            output_text="Hello from a Shepherd retained output.\n",
-            placement="advisory",
-            runtime={"provider": "static"},
-        )
-        output = run.output()
-        changeset = output.changeset()
-        # This smoke lane proves retained custody without advancing the selected workspace.
-        settlement = output.release()
-        sys.stdout.write(
-            json.dumps(
-                {
-                    "run_ref": run.run_ref,
-                    "status": run.status,
-                    "output_state": output.refresh().state,
-                    "changed_paths": list(changeset.changed_paths),
-                    "preview": output.read_text("SHEPHERD_QUICKSTART.txt"),
-                    "settlement": settlement.settlement.action,
-                    "inspect": [
-                        "sp run list",
-                        "sp run show --latest",
-                        "sp run trace --latest --events",
-                        "sp run changeset --latest",
-                    ],
-                },
-                indent=2,
-                sort_keys=True,
-            )
-            + "\n"
-        )
+    """Leave a reviewable proposal in the workspace."""
+    with sp.open(".") as ws:
+        run = ws.edit(PATH, TEXT)
+        summary = {
+            "workspace_id": ws.ref.id,
+            "workspace_path": str(ws.workspace_path),
+            "run_ref": run.run_ref,
+            "status": run.status,
+            "output_state": run.output_state,
+            "changed_paths": list(run.changed_paths),
+            "preview": run.read_text(PATH),
+            "inspect": f"shepherd run changeset {run.run_ref} --read {PATH}",
+            "keep": f"shepherd run select {run.run_ref}",
+            "discard": f"shepherd run discard {run.run_ref}",
+        }
+        sys.stdout.write(json.dumps(summary, indent=2) + "\n")
 
 
 if __name__ == "__main__":

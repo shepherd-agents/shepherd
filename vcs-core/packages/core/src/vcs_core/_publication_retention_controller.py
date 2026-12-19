@@ -1,11 +1,6 @@
-"""Publication + retention state machine for the world-storage layer.
+"""World publication and retention, coordinated through installation ownership.
 
-Extracted from ``WorldStorageManager`` (260704-1410-plan.md V2.2c / D-F: a single
-controller — publication and retention are symmetrically coupled, no clean layer).
-Dependencies are injected (4 state attrs + 4 outbound callables); the controller holds
-no back-reference to WSM except the shared journal controller wired post-construction
-(the genuine mutual reference). Method bodies moved byte-for-byte; WSM keeps delegation
-shims for externally-referenced methods.
+WorldStorageManager injects stores, validation callbacks and the shared journal controller.
 """
 
 from __future__ import annotations
@@ -20,6 +15,7 @@ import pygit2
 
 from vcs_core._errors import InvalidRepositoryStateError
 from vcs_core._incremental import ActiveLeaseIndex, Health
+from vcs_core._publication_ownership import PublicationOwnership, publication_owned, publication_writer_fds
 from vcs_core._pygit2_helpers import require_commit
 from vcs_core._transition_kernel_records import (
     RetainedRef,
@@ -30,7 +26,6 @@ from vcs_core._world_publication_plan import PublicationPlan
 from vcs_core._world_refs import (
     world_fork_origin_receipt_ref,
     world_pin_ref,
-    world_publication_lease_index_ref,
     world_publication_lease_prefix,
     world_publication_lease_ref,
     world_retention_receipt_ref,
@@ -493,6 +488,7 @@ def _delete_ref_if_targets(repo: pygit2.Repository, ref: str, oid: str) -> bool:
         return False
     result = subprocess.run(
         ["git", "update-ref", "-d", ref, oid],
+        pass_fds=publication_writer_fds(),
         cwd=repo.path,
         capture_output=True,
         check=False,
@@ -523,6 +519,7 @@ class PublicationRetentionController:
     def __init__(
         self,
         *,
+        publication_ownership: PublicationOwnership,
         stores: Mapping[str, SubstrateStore],
         transition_coordinator: WorldTransitionCoordinator,
         world_store: WorldStore,
@@ -531,6 +528,7 @@ class PublicationRetentionController:
         fsck_world: Callable[..., WorldFsckReport],
         read_operation_journal: Callable[..., OperationJournalHistory],
     ) -> None:
+        self._publication_ownership = publication_ownership
         self._stores = stores
         self._transition_coordinator = transition_coordinator
         self._world_store = world_store
@@ -549,6 +547,7 @@ class PublicationRetentionController:
             rebuild_source=self._scan_active_leases,
         )
 
+    @publication_owned
     def _active_lease_targets_via_index(self) -> frozenset[str]:
         """Leased world oids via the durable accelerator.
 
@@ -559,11 +558,8 @@ class PublicationRetentionController:
         index = self._active_lease_index()
         members = index.read_world_oids()
         if members is not None:
-            # We trust a *present* index without re-verifying against the authority. This is sound
-            # ONLY because the consumer is a GC protection set and ActiveLeaseIndex.CONTRACT declares
-            # read_safety="superset" / crash_lag="index-leads": staleness can only over-protect. A
-            # future *exact*-read consumer MUST NOT copy this pattern — it must verify against the
-            # authority or declare a different DerivedViewContract (see _incremental/_contract.py).
+            # Leads-on-add/trails-on-remove is conservative only with coordinated rebuild.
+            # Exact admission consumers instead observe authority under ownership.
             return members
         targets = self._active_publication_lease_targets()
         with contextlib.suppress(InvalidRepositoryStateError):
@@ -574,14 +570,23 @@ class PublicationRetentionController:
         prefix = world_publication_lease_prefix() + "/"
         return tuple(sorted(ref for ref in self._world_store.repo.references if ref.startswith(prefix)))
 
-    def _active_publication_lease_targets(self) -> frozenset[str]:
-        targets: set[str] = set()
+    def _read_active_publication_leases(self) -> tuple[tuple[str, _PublicationLease], ...]:
+        """Read complete authority; malformed or misbound records cannot authorize deletion."""
+        records: list[tuple[str, _PublicationLease]] = []
         for ref in self._active_publication_lease_refs():
-            try:
-                targets.add(_read_publication_lease(self._world_store.repo, ref).world_oid)
-            except (InvalidRepositoryStateError, KeyError, TypeError, ValueError):
-                continue
-        return frozenset(targets)
+            lease = _read_publication_lease(self._world_store.repo, ref)
+            if lease.world_store_id != self._world_store.world_store_id or ref != world_publication_lease_ref(
+                lease.authority_ref, lease.world_oid, lease.operation_id
+            ):
+                raise InvalidRepositoryStateError("publication lease identity disagrees with its installation or ref")
+            world = self._world_store.read_world_commit(lease.world_oid)
+            if _world_operation_id(world) != lease.operation_id:
+                raise InvalidRepositoryStateError("publication lease operation disagrees with its world")
+            records.append((ref, lease))
+        return tuple(records)
+
+    def _active_publication_lease_targets(self) -> frozenset[str]:
+        return frozenset(lease.world_oid for _, lease in self._read_active_publication_leases())
 
     def _publication_lease_is_stale(self, lease: _PublicationLease, *, abandon_journalless: bool = False) -> bool:
         if lease.world_store_id != self._world_store.world_store_id:
@@ -596,18 +601,24 @@ class PublicationRetentionController:
             return False
         if operation_id != lease.operation_id:
             return False
-        try:
-            self.read_operation_journal(operation_id, family="archived")
-        except (InvalidRepositoryStateError, KeyError, TypeError, ValueError):
-            pass
-        else:
-            return True
-        try:
-            history = self.read_operation_journal(operation_id)
-        except (InvalidRepositoryStateError, KeyError, TypeError, ValueError):
-            return abandon_journalless
-        return history.tip.payload.get("status") == "failed"
+        from vcs_core._world_refs import operation_journal_ref
 
+        repo = self._world_store.repo
+        try:
+            if operation_journal_ref("archived", operation_id) in repo.references:
+                self.read_operation_journal(operation_id, family="archived")
+                return True
+            if operation_journal_ref("open", operation_id) in repo.references:
+                history = self.read_operation_journal(operation_id)
+                return history.tip.payload.get("status") == "failed"
+            if operation_journal_ref("closed", operation_id) in repo.references:
+                self.read_operation_journal(operation_id, family="closed")
+                return False
+        except (KeyError, TypeError, ValueError) as exc:
+            raise InvalidRepositoryStateError("publication lease journal is unreadable") from exc
+        return abandon_journalless
+
+    @publication_owned
     def _publish_world(
         self,
         *,
@@ -630,64 +641,37 @@ class PublicationRetentionController:
         self.complete_publication(prepared)
         return published
 
+    @publication_owned
     def _record_lease_index(self, *, add: tuple[str, str, str] | None = None, remove: str | None = None) -> None:
-        """Update the active-lease accelerator around an authoritative lease ref change.
-
-        On add this runs BEFORE the lease ref is created, and on release/cleanup AFTER the
-        ref is deleted, so the index is always a superset of the live lease set. The lease
-        refs are the authority, so a corrupt or contended accelerator must never block a
-        publish: on failure we best-effort reset the index to *missing*, and the read path
-        then falls back to the authoritative scan and self-heals — we never leave or trust a
-        stale subset.
-        """
+        """Preserve protection ordering; failed maintenance is an incomplete operation."""
         index = self._active_lease_index()
-        try:
-            if add is not None:
-                lease_ref, world_oid, operation_id = add
-                index.add(lease_ref, world_oid=world_oid, operation_id=operation_id)
-            if remove is not None:
-                index.remove(remove)
-        except InvalidRepositoryStateError:
-            self._reset_lease_index()
+        if add is not None:
+            lease_ref, world_oid, operation_id = add
+            index.add(lease_ref, world_oid=world_oid, operation_id=operation_id)
+        if remove is not None:
+            index.remove(remove)
 
+    @publication_owned
     def _release_publication_leases(self, lease_refs: tuple[str, ...], *, world_oid: str) -> None:
+        releases: list[tuple[str, str]] = []
         for lease_ref in lease_refs:
-            try:
-                lease_target = _current_ref_target(self._world_store.repo, lease_ref)
-                if lease_target is None:
-                    continue
-                lease = _read_publication_lease(self._world_store.repo, lease_ref)
-                if lease.world_oid != world_oid:
-                    continue
-                _delete_ref_if_targets(self._world_store.repo, lease_ref, lease_target)
-                self._record_lease_index(remove=lease_ref)
-            except InvalidRepositoryStateError:
+            lease_target = _current_ref_target(self._world_store.repo, lease_ref)
+            if lease_target is None:
                 continue
-
-    def _reset_lease_index(self) -> None:
-        """Best-effort drop of the accelerator so the next read falls back to the authority.
-
-        Called only to recover from an accelerator write that already failed, so it must
-        never raise — otherwise a derived-view hiccup becomes a blocked publish, and the
-        accelerator is never authority. An already-absent ref (``KeyError``) or a lower-level
-        pygit2 / OS deletion failure is swallowed: worst case the index stays corrupt and the
-        read path fails closed on it (surfaced by fsck, repaired by ``rebuild_active_lease_index``),
-        but the publish on the authoritative lease refs proceeds.
-        """
-        ref = world_publication_lease_index_ref(self._world_store.world_store_id)
-        with contextlib.suppress(KeyError, pygit2.GitError, OSError):
-            self._world_store.repo.references.delete(ref)
+            lease = _read_publication_lease(self._world_store.repo, lease_ref)
+            if lease.world_oid != world_oid:
+                raise InvalidRepositoryStateError("publication lease targets a different world")
+            releases.append((lease_ref, lease_target))
+        for lease_ref, lease_target in releases:
+            _delete_ref_if_targets(self._world_store.repo, lease_ref, lease_target)
+            self._record_lease_index(remove=lease_ref)
 
     def _scan_active_leases(self) -> dict[str, dict[str, str]]:
         """Authoritative active-lease entries (the full ref-namespace scan; rebuild oracle)."""
-        entries: dict[str, dict[str, str]] = {}
-        for lease_ref in self._active_publication_lease_refs():
-            try:
-                lease = _read_publication_lease(self._world_store.repo, lease_ref)
-            except (InvalidRepositoryStateError, KeyError, TypeError, ValueError):
-                continue
-            entries[lease_ref] = {"world_oid": lease.world_oid, "operation_id": lease.operation_id}
-        return entries
+        return {
+            ref: {"world_oid": lease.world_oid, "operation_id": lease.operation_id}
+            for ref, lease in self._read_active_publication_leases()
+        }
 
     def _validate_publication_plan(
         self,
@@ -724,16 +708,12 @@ class PublicationRetentionController:
 
     def _world_is_protected_by_publication_lease(self, oid: str) -> bool:
         for leased_world_oid in self._active_publication_lease_targets():
-            try:
-                closure = self.compute_publish_retention_closure(leased_world_oid)
-            except (InvalidRepositoryStateError, KeyError, TypeError, ValueError):
-                if leased_world_oid == oid:
-                    return True
-                continue
+            closure = self.compute_publish_retention_closure(leased_world_oid)
             if any(world.oid == oid for world in closure.worlds):
                 return True
         return False
 
+    @publication_owned
     def _write_publication_leases(self, authority_refs: tuple[str, ...], world: WorldCommit) -> tuple[str, ...]:
         operation_id = _world_operation_id(world)
         lease_refs: list[str] = []
@@ -744,11 +724,8 @@ class PublicationRetentionController:
                 lease = _read_publication_lease(self._world_store.repo, lease_ref)
                 if lease.world_oid != world.oid or lease.authority_ref != authority_ref:
                     raise InvalidRepositoryStateError("publication lease ref targets a different publication")
-            # The accelerator must LEAD the authoritative lease ref on creation: a crash
-            # between this index update and the ref create then leaves the index a
-            # SUPERSET of the live lease set (over-protect — conservative/safe), never a
-            # subset (under-protect — the corrupting direction). Releases tombstone AFTER
-            # the ref delete, for the same superset reason.
+            # Reserve before authority creation; ownership excludes concurrent rebuild.
+            # Release removes authority before retracting index protection.
             self._record_lease_index(add=(lease_ref, world.oid, operation_id))
             if current is None:
                 lease_oid = _write_publication_lease(
@@ -780,6 +757,7 @@ class PublicationRetentionController:
             return str(exc)
         return None
 
+    @publication_owned
     def advance_publication(self, prepared: PreparedPublication) -> bool:
         return self._world_store._publish_ref_unchecked(
             prepared.plan.authority_ref,
@@ -853,6 +831,7 @@ class PublicationRetentionController:
             authority_refs=authority_refs,
         )
 
+    @publication_owned
     def cleanup_stale_publication_leases(
         self,
         *,
@@ -860,22 +839,22 @@ class PublicationRetentionController:
         abandon_journalless: bool = False,
     ) -> tuple[str, ...]:
         del authority_refs
-        deleted: list[str] = []
-        for lease_ref in self._active_publication_lease_refs():
+        stale: list[tuple[str, str]] = []
+        for lease_ref, lease in self._read_active_publication_leases():
             lease_target = _current_ref_target(self._world_store.repo, lease_ref)
             if lease_target is None:
-                continue
-            try:
-                lease = _read_publication_lease(self._world_store.repo, lease_ref)
-            except (InvalidRepositoryStateError, KeyError, TypeError, ValueError):
-                continue
+                raise InvalidRepositoryStateError("publication lease disappeared during owned cleanup")
             if not self._publication_lease_is_stale(lease, abandon_journalless=abandon_journalless):
                 continue
+            stale.append((lease_ref, lease_target))
+        deleted: list[str] = []
+        for lease_ref, lease_target in stale:
             if _delete_ref_if_targets(self._world_store.repo, lease_ref, lease_target):
                 deleted.append(lease_ref)
                 self._record_lease_index(remove=lease_ref)
         return tuple(deleted)
 
+    @publication_owned
     def complete_publication(self, prepared: PreparedPublication) -> None:
         self._release_publication_leases(prepared.lease_refs, world_oid=prepared.plan.world_oid)
 
@@ -887,13 +866,10 @@ class PublicationRetentionController:
             closure_mode="publish",
         )
 
+    @publication_owned
     def prepare_publication(self, plan: PublicationPlan) -> PreparedPublication:
         self._validate_publication_plan(plan)
-        # Trust-by-default (260623-0640-plan.md, Part A): the prior-lineage retention
-        # re-validation (_validate_authority_retention_preflight) is OFF the publish hot path.
-        # It re-walked every prior world's publish closure on each publish (2N-1 closure
-        # computations, Sigma = N^2) and was redundant with the durable pins/receipts written
-        # below. The detector survives and now runs on demand in fsck_world(mode="deep") (Part B).
+        # Validate the new closure here; full prior-lineage validation belongs to deep fsck.
         closure = self.validate_publish_closure(
             plan.world_oid,
             authority_refs=plan.authority_refs,
@@ -910,6 +886,7 @@ class PublicationRetentionController:
         )
         return PreparedPublication(plan=plan, lease_refs=lease_refs)
 
+    @publication_owned
     def publish_root_world(
         self,
         *,
@@ -929,6 +906,7 @@ class PublicationRetentionController:
         self.complete_publication(prepared)
         return published
 
+    @publication_owned
     def rebuild_active_lease_index(self) -> None:
         """Rebuild the active-lease accelerator from the authoritative lease refs (recovery self-heal)."""
         self._active_lease_index().rebuild_from_durable_history()
@@ -983,6 +961,7 @@ class PublicationRetentionController:
             )
         return closure
 
+    @publication_owned
     def verify_active_lease_index(self) -> Health:
         """Deep health (fsck only): is the accelerator consistent with the authoritative lease refs?
 
@@ -1228,6 +1207,7 @@ class PublicationRetentionController:
                 f"authority retention preflight failed for {authority_ref!r}: {exc}",
             ) from exc
 
+    @publication_owned
     def classify_world_closure_retention(
         self,
         closure: WorldClosure,
@@ -1258,6 +1238,7 @@ class PublicationRetentionController:
             )
         return {key: tuple(values) for key, values in result.items()}
 
+    @publication_owned
     def cleanup_orphan_pins(
         self,
         oid: str,
@@ -1271,6 +1252,13 @@ class PublicationRetentionController:
             stores=self._stores,
             world_store_id=self._world_store.world_store_id,
         )
+        # Resolve required protection before deleting any pin. Ownership covers
+        # both phases; late write failures still do not promise rollback.
+        remove_receipts = not _world_is_protected_by_authorities(
+            self._world_store.repo,
+            oid,
+            authority_refs,
+        ) and not self._world_is_protected_by_publication_lease(oid)
         deleted: list[str] = []
         for ref in classification["orphaned"]:
             owner = refs_by_ref.get(ref)
@@ -1280,11 +1268,7 @@ class PublicationRetentionController:
             repo = self._world_store.repo if owner_id == "__world_store__" else self._stores[owner_id].repo
             if _delete_ref_if_targets(repo, ref, expected_oid):
                 deleted.append(ref)
-        if not _world_is_protected_by_authorities(
-            self._world_store.repo,
-            oid,
-            authority_refs,
-        ) and not self._world_is_protected_by_publication_lease(oid):
+        if remove_receipts:
             for authority_ref in authority_refs:
                 receipt_ref = world_retention_receipt_ref(authority_ref, oid)
                 target = _current_ref_target(self._world_store.repo, receipt_ref)
@@ -1320,6 +1304,7 @@ class PublicationRetentionController:
     def compute_world_closure(self, oid: str) -> WorldClosure:
         return compute_world_closure(self._world_store, oid, self._stores)
 
+    @publication_owned
     def pin_resume_retention_closure(self, closure: WorldClosure) -> tuple[str, ...]:
         retained = list(self.pin_world_closure(closure))
         seen_refs: set[str] = set(retained)
@@ -1338,6 +1323,7 @@ class PublicationRetentionController:
                 seen_refs.add(semantic_world.retention_ref)
         return tuple(retained)
 
+    @publication_owned
     def pin_world_closure(self, closure: WorldClosure) -> tuple[str, ...]:
         retained: list[str] = []
         for head in closure.heads:
@@ -1362,6 +1348,7 @@ class PublicationRetentionController:
             retained.append(world.retention_ref)
         return tuple(retained)
 
+    @publication_owned
     def repin_world_retention(self, oid: str) -> tuple[str, ...]:
         """Repair a published world's retention by re-pinning its authority closure.
 
@@ -1404,6 +1391,7 @@ class PublicationRetentionController:
             )
         return closure
 
+    @publication_owned
     def write_world_fork_origin_receipt(
         self,
         *,
@@ -1451,6 +1439,7 @@ class PublicationRetentionController:
         create_or_update_reference(self._world_store.repo, ref, receipt_oid, force=True)
         return ref
 
+    @publication_owned
     def write_world_retention_receipt(
         self,
         *,

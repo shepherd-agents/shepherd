@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 
     from shepherd_contexts.simple_workspace.context import SimpleWorkspace
     from shepherd_contexts.simple_workspace.delta import FileDelta
+    from shepherd_contexts.simple_workspace.encoding import ContentEncoder
 
 
 class CopySandbox:
@@ -101,7 +102,7 @@ class CopySandbox:
         self,
         delta: FileDelta,
         content_cache: dict[str, bytes],
-        encoder: any,
+        encoder: ContentEncoder,
     ) -> None:
         """Apply a delta to sandbox, maintaining content cache for chains.
 

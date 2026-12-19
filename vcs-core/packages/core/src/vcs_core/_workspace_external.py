@@ -2,21 +2,25 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
-import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import pygit2
 
+from vcs_core._physical_files import ExactPhysicalState, observe, parent_directory, validate_names
 from vcs_core._pygit2_helpers import require_blob, require_object, require_tree
+from vcs_core._regular_file import alias_key
 from vcs_core._workspace_paths import normalize_workspace_relative_path
-from vcs_core.types import posix_to_git_mode
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 ExternalSource = Literal["git-head", "worktree"]
-ExactPhysicalKind = Literal["absent", "file", "symlink", "directory", "unsupported"]
 
 _CONTROL_DIRS = {".git", ".vcscore"}
 _SUPPORTED_FILE_MODES = {
@@ -31,6 +35,7 @@ class ExternalWorkspaceFile:
 
     content: bytes
     mode: int = pygit2.GIT_FILEMODE_BLOB
+    permissions: int | None = None
 
 
 @dataclass(frozen=True)
@@ -49,34 +54,11 @@ class GitWorkspace:
     prefix: str
 
 
-@dataclass(frozen=True)
-class ExactPhysicalState:
-    """Exact physical state for one workspace-relative path.
-
-    Unlike adoption and admission enumeration, exact reads intentionally ignore
-    Git ignore rules. Push preflight uses this for write-target safety.
-    """
-
-    path: str
-    kind: ExactPhysicalKind
-    content: bytes | None = None
-    mode: int | None = None
-    detail: str | None = None
-
-    @property
-    def file_tuple(self) -> tuple[bytes, int] | None:
-        if self.kind != "file" or self.content is None or self.mode is None:
-            return None
-        return (self.content, self.mode)
-
-    @property
-    def is_unsupported(self) -> bool:
-        return self.kind not in {"absent", "file"}
-
-
 def validate_relative_path(path: str) -> str:
     pure = normalize_workspace_relative_path(path)
-    if any(part in _CONTROL_DIRS for part in pure.parts):
+    if pure.as_posix() != path or any(
+        alias_key(part) in _CONTROL_DIRS or alias_key(part).startswith(".vcs-core-restore-") for part in pure.parts
+    ):
         raise ValueError(f"Refusing to adopt control-plane path: {path!r}")
     return pure.as_posix()
 
@@ -84,13 +66,6 @@ def validate_relative_path(path: str) -> str:
 def is_control_path(path: str | Path) -> bool:
     parts = PurePosixPath(os.fspath(path)).parts
     return any(part in _CONTROL_DIRS for part in parts)
-
-
-def _mode_for_physical_file(path: Path) -> int:
-    file_stat = path.stat()
-    if not stat.S_ISREG(file_stat.st_mode):
-        raise ValueError(f"Cannot adopt unsupported filesystem entry: {path}")
-    return posix_to_git_mode(file_stat.st_mode)
 
 
 class ExternalWorkspace:
@@ -123,59 +98,90 @@ class ExternalWorkspace:
         return _git_index_blockers(self.workspace, self.git_workspace, reason=reason)
 
     def read_exact_physical(self, path: str) -> ExactPhysicalState:
-        normalized = validate_relative_path(path)
-        candidate = self.workspace.joinpath(*PurePosixPath(normalized).parts)
-        try:
-            file_stat = candidate.lstat()
-        except FileNotFoundError:
-            return ExactPhysicalState(path=normalized, kind="absent")
-        except OSError as exc:
-            return ExactPhysicalState(path=normalized, kind="unsupported", detail=str(exc))
+        return observe(self.workspace, validate_relative_path(path))
 
-        if stat.S_ISLNK(file_stat.st_mode):
-            return ExactPhysicalState(path=normalized, kind="symlink")
-        if stat.S_ISDIR(file_stat.st_mode):
-            return ExactPhysicalState(path=normalized, kind="directory")
-        if not stat.S_ISREG(file_stat.st_mode):
-            return ExactPhysicalState(path=normalized, kind="unsupported")
-        try:
-            return ExactPhysicalState(
-                path=normalized,
-                kind="file",
-                content=candidate.read_bytes(),
-                mode=posix_to_git_mode(file_stat.st_mode),
+    def preflight_adoption(self, source: ExternalSource) -> dict[str, ExternalWorkspaceFile]:
+        """Verify all physical inputs before acquiring a persistent installation."""
+        if blockers := self.git_index_blockers():
+            first = blockers[0]
+            raise ValueError(
+                f"Cannot adopt {first.path!r} ({first.reason}). "
+                "Resolve the Git index entry before retrying. Your staged changes are preserved."
             )
-        except OSError as exc:
-            return ExactPhysicalState(path=normalized, kind="unsupported", detail=str(exc))
+        if source == "git-head" and (dirty := self.git_status_blockers()):
+            raise ValueError(
+                f"Cannot adopt Git HEAD with dirty or untracked non-ignored path {dirty[0].path!r}. "
+                "Clean the worktree or use `vcs-core init --adopt worktree --all` to adopt physical state."
+            )
+        if source not in ("git-head", "worktree"):
+            raise ValueError(f"Unknown external workspace source: {source!r}")
+        files = self.read_worktree_source()
+        if source == "git-head":
+            head = self.read_git_head_source()
+            for path in sorted(files.keys() | head.keys()):
+                if (
+                    path not in files
+                    or path not in head
+                    or files[path].content != head[path].content
+                    or files[path].mode != head[path].mode
+                ):
+                    raise ValueError(
+                        f"Cannot adopt Git HEAD because {path!r} differs from the worktree. "
+                        "Use `vcs-core init --adopt worktree --all` to preserve exact checkout bytes and modes."
+                    )
+        return files
+
+    def tracked_files(self) -> dict[str, str]:
+        """HEAD entries bound to their Git blob and logical mode, including missing files."""
+        if self.git_workspace is None:
+            return {}
+        repo = pygit2.Repository(str(self.git_workspace.root))
+        if repo.head_is_unborn:
+            return {}
+        result = _git(self.workspace, "ls-tree", "-rz", "--full-name", "HEAD", "--", ".")
+        files = {}
+        for record in result.split(b"\0"):
+            if not record:
+                continue
+            meta, name = record.split(b"\t", 1)
+            rel = _workspace_relative_git_path(_decode_git_path(name), self.git_workspace)
+            if rel is not None:
+                files[rel] = meta.decode("ascii")
+        return files
+
+
+def adoption_digest(workspace: Path, source: ExternalSource) -> str:
+    """Stable setup identity, independent of Git's split-index timestamp maintenance."""
+    view = ExternalWorkspace(workspace)
+    files = view.preflight_adoption(source)
+    inventory = {
+        path: [item.mode, item.permissions, hashlib.sha256(item.content).hexdigest()] for path, item in files.items()
+    }
+    payload = [source, view.tracked_files(), inventory]
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _git(workspace: Path, *args: str, stdin: bytes | None = None) -> bytes:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(workspace), *args],
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+            input=stdin,
+            check=True,
+            capture_output=True,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError) as exc:
+        if args[0] == "check-ignore" and isinstance(exc, subprocess.CalledProcessError) and exc.returncode == 1:
+            return b""
+        raise ValueError(f"Cannot verify Git {args[0]} for {workspace}") from exc
 
 
 def discover_git_workspace(workspace: Path) -> GitWorkspace | None:
     """Return enclosing Git worktree information, or None outside Git."""
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(workspace), "rev-parse", "--show-toplevel"],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    except (FileNotFoundError, subprocess.CalledProcessError):
-        return None
+    from vcs_core._workspace_association import discover_workspace
 
-    root = Path(result.stdout.strip()).resolve()
-    resolved_workspace = workspace.resolve()
-    try:
-        relative = resolved_workspace.relative_to(root)
-    except ValueError:
-        prefix_result = subprocess.run(
-            ["git", "-C", str(workspace), "rev-parse", "--show-prefix"],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        prefix = prefix_result.stdout.strip().rstrip("/")
-    else:
-        prefix = relative.as_posix() if relative.parts else ""
-    return GitWorkspace(root=root, prefix=prefix)
+    location = discover_workspace(workspace)
+    return GitWorkspace(root=location.worktree, prefix=location.git_prefix) if location is not None else None
 
 
 def _workspace_relative_git_path(git_path: str, git_workspace: GitWorkspace) -> str | None:
@@ -278,13 +284,9 @@ def _git_status_blockers(
     """Return dirty/staged/untracked non-ignored paths under workspace."""
     if git_workspace is None:
         return ()
-    result = subprocess.run(
-        ["git", "-C", str(workspace), "status", "--porcelain=v1", "-z", "--untracked-files=normal", "--", "."],
-        check=True,
-        capture_output=True,
-    )
+    result = _git(workspace, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--", ".")
     blockers: list[ExternalWorkspaceBlocker] = []
-    for _status, raw_paths in _iter_porcelain_z_entries(result.stdout):
+    for _status, raw_paths in _iter_porcelain_z_entries(result):
         for raw_path in raw_paths:
             path = _status_workspace_path(raw_path, git_workspace)
             if path is None:
@@ -310,22 +312,40 @@ def _git_index_blockers(
     """Return staged/index dirty paths under workspace, excluding untracked paths."""
     if git_workspace is None:
         return ()
-    result = subprocess.run(
-        ["git", "-C", str(workspace), "status", "--porcelain=v1", "-z", "--untracked-files=normal", "--", "."],
-        check=True,
-        capture_output=True,
-    )
+
+    # Compare the two documented projections to keep the intent bit observable
+    # even when an absent intent path and an ordinary deletion both report " D".
+    def cached(*, visible: bool) -> dict[bytes, bytes]:
+        option = "--ita-visible-in-index" if visible else "--ita-invisible-in-index"
+        output = _git(
+            workspace,
+            "diff",
+            "--cached",
+            option,
+            "--name-status",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-relative",
+            "--",
+            ".",
+        )
+        fields = iter(output.split(b"\0")[:-1])
+        return {name: status for status, name in zip(fields, fields, strict=True)}
+
+    changed = cached(visible=True)
+    ordinary = cached(visible=False)
     blockers: list[ExternalWorkspaceBlocker] = []
-    for status, raw_paths in _iter_porcelain_z_entries(result.stdout):
-        index_status = status[0]
-        if index_status in {" ", "?"}:
-            continue
-        for raw_path in raw_paths:
-            path = _status_workspace_path(raw_path, git_workspace)
-            if path is None:
-                continue
-            blockers.append(ExternalWorkspaceBlocker(path=path, reason=reason))
-    return tuple(sorted(blockers, key=lambda blocker: (blocker.path, blocker.reason)))
+    for raw in sorted(changed | ordinary):
+        path = _workspace_relative_git_path(_decode_git_path(raw), git_workspace)
+        if path is not None:
+            blockers.append(
+                ExternalWorkspaceBlocker(
+                    path=path, reason=reason if changed.get(raw) == ordinary.get(raw) else "git-intent-to-add"
+                )
+            )
+    return tuple(blockers)
 
 
 def git_index_blockers(
@@ -336,16 +356,51 @@ def git_index_blockers(
     return ExternalWorkspace(workspace).git_index_blockers(reason=reason)
 
 
+def git_visibility(workspace: Path, paths: Iterable[str]) -> dict[str, object]:
+    """Describe Git's view of a verified inventory, separately from physical evidence."""
+    location = discover_git_workspace(workspace)
+    if location is None:
+        raise ValueError("Git visibility requires an attached Git workspace.")
+    selected = {validate_relative_path(path) for path in paths}
+
+    def names(*options: str) -> set[str]:
+        raw = _git(workspace, "ls-files", "-z", "--full-name", *options, "--", ".")
+        return {
+            path
+            for name in raw.split(b"\0")
+            if name and (path := _workspace_relative_git_path(_decode_git_path(name), location)) is not None
+        }
+
+    tracked = names("--cached")
+    visible = names("--others", "--exclude-standard")
+    # Ask only about selected files. Walking the whole ignored tree could
+    # disclose unrelated names or scan a large dependency installation.
+    candidates = bytearray()
+    for name in sorted(selected - tracked - visible):
+        try:
+            with parent_directory(workspace, name) as (fd, leaf):
+                os.stat(leaf, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        candidates.extend(b"./" + os.fsencode(name) + b"\0")
+    ignored = set()
+    if candidates:
+        raw = _git(workspace, "check-ignore", "-z", "--stdin", stdin=bytes(candidates))
+        ignored = {_decode_git_path(name).removeprefix("./") for name in raw.split(b"\0") if name}
+    return {
+        "index_empty": not tracked,
+        "tracked": sorted(selected & tracked),
+        "untracked": sorted(selected & visible),
+        "ignored": sorted(selected & ignored),
+    }
+
+
 def _git_nonignored_worktree_paths(workspace: Path, git_workspace: GitWorkspace | None) -> set[str] | None:
     if git_workspace is None:
         return None
-    result = subprocess.run(
-        ["git", "-C", str(workspace), "ls-files", "-z", "-c", "-o", "--exclude-standard", "--full-name", "--", "."],
-        check=True,
-        capture_output=True,
-    )
+    result = _git(workspace, "ls-files", "-z", "-c", "-o", "--exclude-standard", "--full-name", "--", ".")
     paths: set[str] = set()
-    for raw in result.stdout.split(b"\0"):
+    for raw in result.split(b"\0"):
         if not raw:
             continue
         raw_path = _decode_git_path(raw)
@@ -366,7 +421,7 @@ def _read_worktree_workspace(
         selected_paths = [
             candidate.relative_to(workspace).as_posix()
             for candidate in sorted(workspace.rglob("*"))
-            if not candidate.is_dir()
+            if candidate.is_symlink() or not candidate.is_dir()
         ]
     else:
         selected_paths = sorted(allowed_git_paths)
@@ -375,14 +430,15 @@ def _read_worktree_workspace(
         if is_control_path(rel):
             continue
         path = validate_relative_path(rel)
-        candidate = workspace.joinpath(*PurePosixPath(path).parts)
-        if allowed_git_paths is not None and not candidate.exists():
+        exact = observe(workspace, path)
+        if allowed_git_paths is not None and exact.kind == "absent":
             continue
-        if candidate.is_symlink():
+        if exact.kind == "symlink":
             raise ValueError(f"Cannot adopt symbolic link: {rel}")
-        if not candidate.is_file():
-            raise ValueError(f"Cannot adopt unsupported filesystem entry: {rel}")
-        files[path] = ExternalWorkspaceFile(content=candidate.read_bytes(), mode=_mode_for_physical_file(candidate))
+        if exact.kind != "file" or exact.content is None or exact.mode is None:
+            raise ValueError(f"Cannot adopt unsupported filesystem entry: {rel} ({exact.detail or exact.kind})")
+        files[path] = ExternalWorkspaceFile(content=exact.content, mode=exact.mode, permissions=exact.permissions)
+    validate_names(workspace, files)
     return files
 
 

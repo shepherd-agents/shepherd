@@ -18,7 +18,7 @@ must not interfere with field collection or hashability.
 
 from __future__ import annotations
 
-from typing import ClassVar, Generic, Literal, TypeVar
+from typing import Any, ClassVar, Generic, Literal, TypeVar
 
 from shepherd_runtime.effects.effect_kind import ConflictingKind, register_effect_class
 
@@ -38,10 +38,10 @@ class _EffectMeta(type):
         mcs,
         name: str,
         bases: tuple[type, ...],
-        namespace: dict,
+        namespace: dict[str, Any],
         on_unhandled: str | None = None,
         kind: str | None = None,
-        **kwargs,
+        **kwargs: Any,
     ) -> _EffectMeta:
         attr_kind = namespace.get("kind")
         if kind is not None and isinstance(attr_kind, str) and attr_kind != kind:

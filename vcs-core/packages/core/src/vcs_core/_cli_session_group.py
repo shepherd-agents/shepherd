@@ -114,6 +114,13 @@ def session_shell(scope_name: str | None, create: bool, parent: str | None, capt
         click.echo("Error: `vcs-core session shell --capture` is Linux-only; use `vcs-core session exec --capture`.")
         sys.exit(1)
 
+    shell = shutil.which("bash") if capture else os.environ.get("SHELL", "/bin/bash")
+    if capture and shell is None:
+        click.echo("Error: `vcs-core session shell --capture` requires Bash on PATH.", err=True)
+        sys.exit(1)
+    if shell is None:
+        shell = "/bin/bash"
+
     try:
         context = prepare_session_context(
             scope_name=scope_name,
@@ -125,13 +132,6 @@ def session_shell(scope_name: str | None, create: bool, parent: str | None, capt
         )
     except SessionCliError as exc:
         _exit_session_command_error(exc)
-
-    shell = shutil.which("bash") if capture else os.environ.get("SHELL", "/bin/bash")
-    if capture and shell is None:
-        click.echo("Error: `vcs-core session shell --capture` requires Bash on PATH.", err=True)
-        sys.exit(1)
-    if shell is None:
-        shell = "/bin/bash"
 
     click.echo(f"Entering session shell for scope '{context.active_scope}' at {context.mount_path}")
     if capture:

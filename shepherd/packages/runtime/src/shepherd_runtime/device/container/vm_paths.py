@@ -251,10 +251,8 @@ class VMPathTranslator:
         mounts: dict[Path, Path] = {}
 
         for line in mount_output.splitlines():
-            # VirtioFS mount lines look like:
-            # "virtiofs on /Users type virtiofs (rw,relatime)"
-            # or on some systems:
-            # "host on /mnt/host/Users type virtiofs (rw,relatime)"
+            # Example mount output is "virtiofs on /Users type virtiofs (rw,relatime)";
+            # some systems report "host on /mnt/host/Users type virtiofs (rw,relatime)".
             if "virtiofs" not in line.lower():
                 continue
 

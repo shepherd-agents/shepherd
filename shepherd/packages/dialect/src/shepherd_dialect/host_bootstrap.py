@@ -21,7 +21,7 @@ def native_jail_available() -> bool:
     """Whether a native syscall-jail backend is usable on this host."""
     from vcs_core.runtime_api import native_jail_available as _impl
 
-    return _impl()
+    return _impl(verify_read_guard=True)
 
 
 @dataclass(frozen=True)
@@ -31,10 +31,70 @@ class WorkspaceInitResult:
     status: str  # "created" | "already initialized"
     adopted_count: int
     already_initialized: bool
+    workspace_id: str | None = None
+    git_created: bool = False
+    adoption: str | None = None
+    location: Path | None = None
 
 
 class WorkspaceInitError(RuntimeError):
     """Raised when workspace bootstrap cannot proceed (fail-closed)."""
+
+
+def workspace_repository(workspace: Path) -> Path:
+    """Resolve the private store through core, preserving predictable CLI errors."""
+    from vcs_core.runtime_api import repository_path
+
+    try:
+        return repository_path(workspace)
+    except (RuntimeError, ValueError, OSError) as exc:
+        raise WorkspaceInitError(str(exc)) from exc
+
+
+def workspace_facts(identifier: str) -> dict[str, object]:
+    """Return the same installation and checkout assessment used by workspace info."""
+    from vcs_core.runtime_api import workspace_info
+
+    return workspace_info(identifier)
+
+
+def retire_incomplete_setup(identifier: str) -> None:
+    """Release a proven incomplete claim and preserve its store for inspection."""
+    from vcs_core.runtime_api import retire_setup
+
+    try:
+        retire_setup(identifier)
+    except (RuntimeError, OSError, ValueError) as exc:
+        raise WorkspaceInitError(str(exc)) from exc
+
+
+def check_workspace_schema(workspace: Path) -> None:
+    """Reject unsupported persisted state before initializing Git, stores or a session."""
+    from vcs_core.runtime_api import read_installed_ground_binding
+
+    from shepherd_dialect.workspace_control.ledger_contracts import TASK_LEDGER_BINDING
+    from shepherd_dialect.workspace_control.prepared_retention import validate_retained_ledger
+    from shepherd_dialect.workspace_control.prepared_task_records import LEDGER_SCHEMA
+
+    repository = workspace_repository(workspace)
+    try:
+        repository.lstat()
+    except FileNotFoundError as exc:
+        raise WorkspaceInitError(f"{workspace} is not a Shepherd workspace. Run `shepherd init` first.") from exc
+    try:
+        selected = read_installed_ground_binding(str(repository), TASK_LEDGER_BINDING)
+    except (RuntimeError, ValueError, OSError) as exc:
+        raise WorkspaceInitError(str(exc)) from exc
+    if selected is not None and selected.get("schema") != LEDGER_SCHEMA:
+        raise WorkspaceInitError(
+            f"unsupported task ledger schema: {selected.get('schema')!r}. "
+            "Preserve this store and initialize a fresh directory with only your project files."
+        )
+    if selected is not None:
+        try:
+            validate_retained_ledger(selected)
+        except (TypeError, ValueError) as exc:
+            raise WorkspaceInitError(f"invalid task ledger: {exc}") from exc
 
 
 def initialize_workspace(
@@ -42,47 +102,33 @@ def initialize_workspace(
     *,
     adopt: WorkspaceAdoptMode = "none",
     explicit_adopt: bool = False,
+    init_git: bool = False,
+    require_git: bool = False,
+    resume: str | None = None,
+    fresh_after: str | None = None,
 ) -> WorkspaceInitResult:
-    """Create/validate the ``.vcscore`` store, optionally adopting a baseline.
+    """Use the core setup owner for discovery, preflight, adoption and retry."""
+    from vcs_core.runtime_api import initialize_project
 
-    Encapsulates the store lifecycle so callers never touch vcs-core internals.
-    Raises ``WorkspaceInitError`` on invalid adoption state.
-    """
-    from vcs_core.runtime_api import (
-        Store,
-        adopt_workspace_baseline,
-        initialize_ground_world_id,
-    )
-
-    repo_path = workspace / ".vcscore"
-    repo_path.mkdir(exist_ok=True)
-    store = Store(str(repo_path))
-    created_store = store.is_empty
-    if created_store:
-        store.create_root_commit()
-    else:
-        initialize_ground_world_id(str(repo_path))
-
-    config_path = repo_path / "config.toml"
-    if not config_path.exists():
-        config_path.write_text("# vcs-core local configuration\n# See vcscore.toml for project-level config\n")
-
-    adopted_count = 0
-    if adopt != "none":
-        if not created_store:
-            if explicit_adopt:
-                raise WorkspaceInitError(
-                    "baseline adoption is only supported while creating a fresh .vcscore repository"
-                )
-            return WorkspaceInitResult("already initialized", 0, already_initialized=True)
-        try:
-            result = adopt_workspace_baseline(store, workspace, source=adopt, acknowledge_materialized=True)
-        except (RuntimeError, ValueError) as exc:
-            raise WorkspaceInitError(str(exc)) from exc
-        adopted_count = result.effect_count
-
+    try:
+        setup = initialize_project(
+            workspace,
+            adoption=None if adopt == "none" else adopt,
+            explicit=explicit_adopt,
+            require_git=require_git,
+            init_git=init_git,
+            resume=resume,
+            fresh_after=fresh_after,
+        )
+        check_workspace_schema(workspace)
+    except (RuntimeError, OSError, ValueError) as exc:
+        raise WorkspaceInitError(str(exc)) from exc
     return WorkspaceInitResult(
-        "created" if created_store else "already initialized",
-        adopted_count,
-        already_initialized=not created_store,
+        "created" if setup.created else "already initialized",
+        setup.result.effect_count if setup.result else 0,
+        not setup.created,
+        setup.workspace_id,
+        setup.git_created,
+        setup.adoption,
+        setup.repository,
     )

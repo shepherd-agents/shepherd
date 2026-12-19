@@ -11,14 +11,10 @@ This package provides common testing infrastructure used across all Shepherd pac
 - **VCR utilities** for recording and replaying API interactions
 - **Mock utilities** for testing without external dependencies
 
-## Installation
+## Source checkout
 
-```bash
-pip install shepherd-tests
-
-# With VCR support for recording API calls
-pip install shepherd-tests[vcr]
-```
+These testing helpers are available in the [contributor workspace](../../../CONTRIBUTING.md)
+and are outside the `shepherd-ai` 0.4.0 distribution.
 
 ## Usage
 

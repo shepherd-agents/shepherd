@@ -18,7 +18,6 @@ from vcs_core._operation_journal_inventory import probe_operation_journals
 from vcs_core._query_inventory import (
     AUTHORITY_REF_TARGET_MISSING_WORLD,
     AUTHORITY_REF_UNREADABLE,
-    OPEN_OPERATION_JOURNAL_INDEX_CORRUPT,
     OPERATION_JOURNAL_CHAIN_INVALID,
     OPERATION_JOURNAL_IDENTITY_MISMATCH,
     OPERATION_JOURNAL_PAYLOAD_CORRUPT,
@@ -286,7 +285,6 @@ _RECOVERABLE_ISSUES = frozenset(
     {
         AUTHORITY_REF_TARGET_MISSING_WORLD,
         AUTHORITY_REF_UNREADABLE,
-        OPEN_OPERATION_JOURNAL_INDEX_CORRUPT,
         OPERATION_JOURNAL_CHAIN_INVALID,
         OPERATION_JOURNAL_IDENTITY_MISMATCH,
         OPERATION_JOURNAL_PAYLOAD_CORRUPT,
@@ -1533,7 +1531,7 @@ def _inventory_items_for_policy(
     if "authority_settlement" in domains:
         items.extend(probe_authority_settlement_pending(repo_path))
     if "operation_journal" in domains:
-        # Admission (mutating policies) reads the bounded index-backed source; status/read-only
+        # Admission (mutating policies) scans open authority under publication ownership; status/read-only
         # policies keep the scanning source. This is THE structural boundary: a mutating policy
         # never observes an operation-journal-namespace enumeration (the count-contract).
         if policy.mutates:
@@ -1569,7 +1567,7 @@ def _inventory_items_for_policy(
 # terminal (`closed`/`archived`) journal can never block readiness: `_derive_blockers` fires the
 # operation-journal blocker only on `lifecycle=="active"` or tip `status in {failed,recovery_required}`,
 # and a terminal-family ref structurally cannot carry those statuses (`_world_operation_journal.py`
-#:395-399 rejects a closed/archived ref whose tip is not closed/archived). The only way a terminal
+# :395-399 rejects a closed/archived ref whose tip is not closed/archived). The only way a terminal
 # blocks today is corruption (the generic `validity=="invalid"` fallback) — over-blocking whose
 # integrity belongs to the explicit, off-hot-path `WorldStorageManager.fsck_operation_journals()`,
 # not to admission. Scoping to `open` sheds the dominant per-journal blob-read term of the scan
@@ -1579,11 +1577,10 @@ _ADMISSION_JOURNAL_FAMILY = "open"
 
 
 def _admission_operation_journal_items(repo_path: str | Path) -> tuple[InventoryItem, ...]:
-    """Bounded admission source: read the open-journal index, probe ONLY those refs (no namespace scan).
+    """Read-only open-authority observation under publication ownership.
 
-    The only ``operation_journal`` source a *mutating* policy observes. Index present → bounded;
-    missing → one fallback scan + opportunistic self-heal; corrupt → a single fail-closed blocking
-    fact. See:func:`admission_operation_journal_items`.
+    Complete authority discovery remains necessary after partial writes.
+    Invalid records produce a blocking fact; admission never repairs durable state.
     """
     from vcs_core._operation_journal_inventory import admission_operation_journal_items
     from vcs_core._world_storage_installation import default_world_storage_exists, open_existing_default_world_storage
@@ -1601,7 +1598,7 @@ def _status_operation_journal_items(repo_path: str | Path) -> tuple[InventoryIte
     """Status source (may scan): enumerate the open family off the mutation gate (step-2 behavior).
 
     Read-only/status policies keep the O(total-refs) open scan; it never gates mutation. Splitting
-    admission (bounded) from status (scanning) is what lets the two diverge without a side effect.
+    admission (open authority) from status (all families) is what lets the two diverge without a side effect.
     """
     from vcs_core._world_storage_installation import default_world_storage_exists, open_existing_default_world_storage
 
@@ -1696,9 +1693,7 @@ def _derive_blockers(
         if item.disposition is not None:
             # Part C: a fact that DECLARES its Tier-2 disposition is classified here, before the
             # generic validity fallback. Un-migrated facts (disposition is None) fall through to the
-            # legacy rules — no wholesale rewrite. Today only the open-journal-index facts declare one
-            # (the corrupt-index admission fact reaches here; the open journal / recovery items are
-            # already handled by their specific branches above, so this only sees the new facts).
+            # legacy rules. Open journals and recovery items have specific branches above.
             if item.disposition == "blocking":
                 blocking_issue = item.issues[0] if item.issues else None
                 if _target_recovery_allows(request, item, blocking_issue, target_match):

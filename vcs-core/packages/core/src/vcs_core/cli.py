@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+from importlib import metadata
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -16,7 +17,6 @@ import click
 
 from vcs_core import (
     _cli_command_effects,
-    _cli_delegation,
     _cli_ipc,
     _cli_operations,
     _cli_scope_lifecycle,
@@ -25,6 +25,7 @@ from vcs_core import (
 
 if TYPE_CHECKING:
     from vcs_core.store import Store
+    from vcs_core.types import MaterializationPlan
 from vcs_core._cli_config import config_group
 from vcs_core._cli_errors import exit_app_error
 from vcs_core._cli_session_group import session_group, switch_cmd
@@ -40,7 +41,13 @@ from vcs_core._signals import terminate_as_interrupt
 
 def _reject_if_session_running(command_name: str, *, guidance: str) -> None:
     """Fail closed for commands intentionally unsupported during a live session."""
-    if _cli_ipc.live_session_info() is None:
+    from vcs_core._errors import VcsCoreError
+
+    try:
+        info = _cli_ipc.live_session_info()
+    except VcsCoreError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if info is None:
         return
     click.echo(f"Error: `{command_name}` is not supported while a persistent session is active.")
     click.echo(f"  {guidance}")
@@ -51,8 +58,16 @@ def _exit_app_error(exc: Exception) -> None:
     exit_app_error(exc)
 
 
+def _distribution_version() -> str:
+    # The consolidated wheel supplies both CLIs under one distribution.
+    try:
+        return metadata.version("shepherd-ai")
+    except metadata.PackageNotFoundError:
+        return metadata.version("vcs-core")
+
+
 @click.group()
-@click.version_option(package_name="vcs-core")
+@click.version_option(version=_distribution_version())
 def main() -> None:
     """vcs-core: provenance-native version control for executable worlds."""
 
@@ -80,75 +95,70 @@ main.add_command(switch_cmd)
 )
 @click.option("--all", "adopt_all", is_flag=True, help="Adopt all supported files from the selected baseline.")
 @click.argument("path", default=".", type=click.Path(exists=True))
-def init(path: str, adopt_source: str | None, adopt_all: bool) -> None:
+@click.option("--resume", help="Resume this exact incomplete setup ID.")
+@click.option("--fresh-after", metavar="OLD_ID", help="Start independent history in a verified replacement checkout.")
+@click.option("--retire-setup", metavar="ID", help="Release a verified incomplete claim and preserve its evidence.")
+def init(
+    path: str,
+    adopt_source: str | None,
+    adopt_all: bool,
+    resume: str | None = None,
+    fresh_after: str | None = None,
+    retire_setup: str | None = None,
+) -> None:
     """Initialize a vcs-core repository."""
-    import os
     from pathlib import Path
 
-    from vcs_core._identity import initialize_ground_world_id
-    from vcs_core._workspace_adoption import adopt_workspace_baseline
+    from vcs_core._project_storage import initialize_project
     from vcs_core.config import load_config
     from vcs_core.discovery import discover_manifests
-    from vcs_core.store import Store
 
+    if retire_setup is not None:
+        if resume or fresh_after or adopt_all or adopt_source or path != ".":
+            raise click.UsageError("Use init --retire-setup ID without a path or setup options.")
+        from vcs_core._installation import retire_setup as retire
+
+        try:
+            retire(retire_setup)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        click.echo(f"Retired incomplete setup {retire_setup}. Preserved the partial history.")
+        return
     if adopt_all and adopt_source is None:
         click.echo("Error: `--all` requires `--adopt <git-head|worktree>`.")
         sys.exit(2)
     if adopt_source is not None and not adopt_all:
         click.echo("Error: baseline adoption currently requires `--all`.")
         sys.exit(2)
-    if adopt_source is not None:
-        _reject_if_session_running(
-            "vcs-core init --adopt",
-            guidance="Stop the session with `vcs-core session stop` before adopting workspace state.",
+    workspace = str(Path(path).resolve())
+    try:
+        setup = initialize_project(
+            Path(workspace),
+            adoption=adopt_source,  # type: ignore[arg-type]
+            explicit=adopt_source is not None,
+            fresh_after=fresh_after,
+            resume=resume,
         )
-
-    workspace = os.path.abspath(path)
-    repo_path = os.path.join(workspace, ".vcscore")  # noqa: PTH118
-
-    os.makedirs(repo_path, exist_ok=True)  # noqa: PTH103
-
-    # Initialize bare repo
-    store = Store(repo_path)
-    created_store = store.is_empty
-    if store.is_empty:
-        store.create_root_commit()
+    except (RuntimeError, ValueError, OSError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    adoption_result = setup.result
+    verb = "Initialized" if setup.created else "Already initialized"
+    if setup.workspace_id is not None:
+        click.echo(f"{verb} workspace {setup.workspace_id} in {workspace}")
+        click.echo(f"History survives checkout deletion in {setup.repository}. Adoption: {setup.adoption or 'none'}.")
     else:
-        initialize_ground_world_id(repo_path)
-
-    adoption_result = None
-    if adopt_source is not None:
-        if not created_store and _store_has_adopted_workspace_baseline(store):
-            click.echo(
-                "Error: this workspace already has an adopted filesystem baseline. "
-                "Baseline replacement requires an explicit rebaseline command, which is not implemented yet."
-            )
-            sys.exit(1)
-        try:
-            adoption_result = adopt_workspace_baseline(
-                store,
-                Path(workspace),
-                source=adopt_source,  # type: ignore[arg-type]
-                acknowledge_materialized=True,
-            )
-        except (RuntimeError, ValueError) as exc:
-            click.echo(f"Error: {exc}")
-            sys.exit(1)
-
-    # Write initial config if it doesn't exist
-    config_path = Path(repo_path) / "config.toml"
-    if not config_path.exists():
-        config_path.write_text("# vcs-core local configuration\n# See vcscore.toml for project-level config\n")
-
-    # Auto-detect substrates
-    if created_store:
-        click.echo(f"Initialized .vcscore/ repository in {workspace}")
-    else:
-        click.echo(f"Already initialized .vcscore/ repository in {workspace}")
+        click.echo(f"{verb} .vcscore/ repository in {workspace}")
     click.echo(managed_workspace_line(workspace))
     click.echo(INIT_ENVIRONMENT_BOUNDARY_LINE)
     click.echo()
 
+    if setup.workspace_id:
+        if setup.adoption is None:
+            click.echo("No files adopted. Use a fresh project to save an existing baseline.")
+        elif adoption_result is not None:
+            click.echo(f"Adopted {adoption_result.effect_count} filesystem change(s) from {setup.adoption}.")
+        click.echo(f"Inspect with shepherd workspace info {setup.workspace_id}")
+        return
     detected: list[str] = []
     manifests = discover_manifests(strict=False)
     for name, manifest in manifests.items():
@@ -220,7 +230,7 @@ def activate(path: str, recover: str | None, recover_lifecycle: str | None) -> N
     type=click.Choice(["repair", "verify", "force"]),
     default="repair",
     show_default=True,
-    help="Materialization recovery mode.",
+    help="Filesystem runs: repair resumes the original target; verify checks without file writes; force refuses incomplete work.",
 )
 @click.argument("path", default=".", type=click.Path(exists=True))
 def recover_materialization(path: str, mode: str) -> None:
@@ -229,11 +239,25 @@ def recover_materialization(path: str, mode: str) -> None:
         "recover-materialization",
         guidance="Run recovery from the active session, or stop the session before using direct CLI recovery.",
     )
-    from vcs_core.vcscore import VcsCore
+    from vcs_core._app import configured_core
+    from vcs_core._errors import InvalidRepositoryStateError
 
     try:
-        mg = VcsCore.from_config(os.path.abspath(path))
+        from vcs_core._materialization_run import read_materialization_run
+        from vcs_core._project_storage import file_control_core, repository_path
+
+        ledger = read_materialization_run(str(repository_path(path)))
+        if (
+            ledger is None
+            or not ledger.planned_unit_ids
+            or any(key.startswith("filesystem:workspace:") for key in ledger.planned_unit_ids)
+        ):
+            mg = file_control_core(os.path.abspath(path))
+        else:
+            mg = configured_core(os.path.abspath(path))
         report = mg.recover_materialization(mode=mode)
+    except (InvalidRepositoryStateError, ValueError, OSError, RuntimeError) as exc:
+        raise click.ClickException(str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
         _exit_app_error(exc)
     else:
@@ -254,16 +278,20 @@ def recover_materialization(path: str, mode: str) -> None:
 @main.command()
 def status() -> None:
     """Show pending changes and materialization state."""
-    from vcs_core._app import AppOpenMode, VcsCoreApp
-
-    if _cli_ipc.live_session_info() is not None:
-        _cli_session_group.render_live_session_status()
-        return
+    from vcs_core._app import AppError, VcsCoreApp
+    from vcs_core._errors import VcsCoreError
 
     try:
-        with VcsCoreApp.open_existing(".", mode=AppOpenMode.CONTROL) as app:
+        if _cli_ipc.live_session_info() is not None:
+            _cli_session_group.render_live_session_status()
+            return
+        with VcsCoreApp.inspect_existing(".") as app:
             summary = app.repo_status()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
+        if isinstance(exc, AppError):
+            _exit_app_error(exc)
+        if isinstance(exc, VcsCoreError):
+            raise click.ClickException(str(exc)) from exc
         _exit_app_error(exc)
     else:
         click.echo(managed_workspace_line(Path(summary.workspace)))
@@ -350,6 +378,8 @@ def status() -> None:
                 for blocker in workspace_authority:
                     click.echo(f"    {blocker.subject}")
             click.echo("  Run `vcs-core recovery` for details.")
+        if summary.pending_plan is not None:
+            _show_checkout(summary.pending_plan)
         if summary.retained_scopes:
             click.echo("Retained scopes:")
             for entry in summary.retained_scopes:
@@ -491,6 +521,7 @@ def recovery_cmd(max_count: int) -> None:
 def recover_workspace_authority_cmd() -> None:
     """Resume pending required v2 workspace authority publication."""
     from vcs_core._app import AppOpenMode, VcsCoreApp
+    from vcs_core._errors import InvalidRepositoryStateError
 
     _reject_if_session_running(
         "vcs-core recover-workspace-authority",
@@ -499,6 +530,8 @@ def recover_workspace_authority_cmd() -> None:
     try:
         with VcsCoreApp.open_existing(".", mode=AppOpenMode.RECOVERY) as app:
             recovered = app.mg.recover_workspace_authority()
+    except InvalidRepositoryStateError as exc:
+        raise click.ClickException(str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
         _exit_app_error(exc)
     else:
@@ -695,57 +728,105 @@ def _resolve_checkout_ref(store: Store, user_ref: str) -> str | None:
     return None
 
 
+def _show_checkout(plan: MaterializationPlan) -> None:
+    if plan.recovery:
+        click.echo(f"Interrupted push {plan.recovery['run_id']}: {plan.recovery['verdict']}")
+        for field in ("diagnostic", "next_action"):
+            if detail := plan.recovery.get(field):
+                click.echo(f"  {detail}")
+        click.echo(f"Verified remaining writes: {plan.physical_writes}")
+    else:
+        click.echo(f"Physical writes: {plan.physical_writes}")
+    for item in plan.checkout:
+        click.echo(f"  {item.path!r}: {item.action} ({item.change})")
+    if plan.git:
+        if plan.git["index_empty"]:
+            click.echo("Git index is empty.")
+        for group in ("ignored", "untracked"):
+            names = plan.git[group]
+            if isinstance(names, list):
+                for path in names:
+                    click.echo(f"  Git {group}: {path!r}")
+
+
 @main.command()
 @click.option("--dry-run", is_flag=True, help="Preview without executing")
+@click.option("--json", "machine", is_flag=True, help="Show a machine-readable preview with --dry-run.")
 @click.option("--up-to", default=None, help="Stop before phase (auto, compensable, none)")
-def push(dry_run: bool, up_to: str | None) -> None:
-    """Materialize pending operations to substrate remotes.
+def push(dry_run: bool, up_to: str | None, machine: bool = False) -> None:
+    """Materialize accepted workspace state and pending substrate operations.
 
-    In Store-only mode (R1a), push advances the materialized ref.
-    In overlay mode (R1b+), push syncs workspace changes to filesystem
-    materialization targets.
+    Stop the active session before push or preview. The preview distinguishes
+    matching files from physical writes. Every push rechecks the checkout.
     """
-    _reject_if_session_running(
-        "vcs-core push",
-        guidance="Stop the session with `vcs-core session stop` before materializing to the physical workspace.",
-    )
+    import json
+    from dataclasses import asdict
 
-    def _render_push_result(result: dict[str, Any]) -> None:
-        total = result.get("total_operations", 0)
-        if dry_run:
-            phases = result.get("phase_count", 0)
-            click.echo(f"Would materialize {total} operations in {phases} phases.")
-            if result.get("has_irreversible"):
-                click.echo("  WARNING: includes irreversible operations")
-        else:
-            click.echo(f"Materialized {total} operations.")
+    from vcs_core._app import AppCommandBlocked, AppError, VcsCoreApp, render_app_error
+    from vcs_core._errors import VcsCoreError
 
-    def _fallback() -> None:
-        from vcs_core._app import AppOpenMode, VcsCoreApp
-
-        try:
-            with VcsCoreApp.open_existing(".", mode=AppOpenMode.CONTROL) as app:
-                result = app.push(dry_run=dry_run, up_to=up_to)
-        except Exception as exc:  # noqa: BLE001
+    if machine and not dry_run:
+        raise click.UsageError("--json requires --dry-run")
+    try:
+        if _cli_ipc.live_session_info() is not None:
+            raise RuntimeError(
+                "The command is not supported while a persistent session is active. "
+                "Stop the session with `vcs-core session stop` before materializing to the physical workspace."
+            )
+        with VcsCoreApp.inspect_existing(".") if dry_run else VcsCoreApp.checkout(".") as app:
+            plan = app.push(dry_run=dry_run, up_to=up_to).plan
+    except (AppError, VcsCoreError, RuntimeError, OSError, ValueError) as exc:
+        if machine:
+            lines = list(render_app_error(exc)[1]) if isinstance(exc, AppError) else [str(exc)]
+            details: dict[str, object] = {"blocked": True, "blockers": lines, "physical_writes": None}
+            if isinstance(exc, AppCommandBlocked) and exc.pending_plan is not None:
+                details.update(
+                    recovery=exc.pending_plan.recovery,
+                    files=[asdict(item) for item in exc.pending_plan.checkout],
+                    physical_writes=exc.pending_plan.physical_writes if exc.pending_plan.checkout else None,
+                )
+            click.echo(json.dumps(details, sort_keys=True))
+            raise click.exceptions.Exit(1) from exc
+        if isinstance(exc, AppCommandBlocked) and exc.pending_plan is not None:
+            _show_checkout(exc.pending_plan)
+        if isinstance(exc, AppError):
             _exit_app_error(exc)
-        else:
-            plan = result.plan
-            if dry_run:
-                click.echo(f"Would materialize {plan.total_operations} operations in {len(plan.phases)} phases:")
-                for phase in plan.phases:
-                    label = phase.reversibility.upper()
-                    click.echo(f"  Phase ({label}): {phase.operation_count} ops")
-                if plan.has_irreversible:
-                    click.echo("  WARNING: includes irreversible operations")
-            else:
-                click.echo(f"Materialized {plan.total_operations} operations.")
+        raise click.ClickException(str(exc)) from exc
 
-    _cli_delegation.with_session_result(
-        "push",
-        {"dry_run": dry_run, "up_to": up_to},
-        on_result=_render_push_result,
-        on_fallback=_fallback,
-    )
+    if machine:
+        click.echo(
+            json.dumps(
+                {
+                    "blocked": False,
+                    "blockers": [],
+                    "commits_ahead": plan.commits_ahead,
+                    "total_operations": plan.total_operations,
+                    "physical_writes": plan.physical_writes,
+                    "files": [asdict(item) for item in plan.checkout],
+                    "git": plan.git,
+                    "phases": [
+                        {
+                            "reversibility": phase.reversibility,
+                            "operations": phase.operation_count,
+                            "non_file_operations": len(phase.intents),
+                        }
+                        for phase in plan.phases
+                    ],
+                    "has_irreversible": plan.has_irreversible,
+                },
+                sort_keys=True,
+            )
+        )
+    elif dry_run:
+        click.echo(f"Would materialize {plan.total_operations} operations in {len(plan.phases)} phases:")
+        for phase in plan.phases:
+            click.echo(f"  Phase ({phase.reversibility.upper()}): {phase.operation_count} ops")
+        _show_checkout(plan)
+        if plan.has_irreversible:
+            click.echo("  WARNING: includes irreversible operations")
+    else:
+        click.echo(f"Materialized {plan.total_operations} operations.")
+        click.echo(f"Physical writes: {plan.physical_writes}")
 
 
 @main.command()
@@ -754,7 +835,9 @@ def coverage() -> None:
     import platform
 
     workspace = os.path.abspath(".")
-    repo_path = os.path.join(workspace, ".vcscore")  # noqa: PTH118
+    from vcs_core._project_storage import repository_path
+
+    repo_path = str(repository_path(workspace))
     if not os.path.exists(repo_path):  # noqa: PTH110
         click.echo("Error: not a vcs-core repository. Run `vcs-core init` first.")
         sys.exit(1)
@@ -964,26 +1047,14 @@ def exec_cmd(
 # ---------------------------------------------------------------------------
 
 
-def _store_has_adopted_workspace_baseline(store: Store) -> bool:
-    """Return true when init adoption would replace an existing baseline."""
-    if store.filter_effects(effect_type="WorkspaceBaselineAdopt", substrate="filesystem", max_count=1):
-        return True
-    return bool(store.list_workspace_files(store.GROUND_REF))
-
-
 def _open_store_readonly(workspace: str) -> Store:
     """Open the Store for read-only queries. No session lock, no activation."""
-    import os
-
     from vcs_core._errors import InvalidRepositoryStateError
+    from vcs_core._project_storage import repository_path
     from vcs_core.store import Store
 
-    repo_path = os.path.join(os.path.abspath(workspace), ".vcscore")  # noqa: PTH118
-    if not os.path.exists(repo_path):  # noqa: PTH110
-        click.echo("Error: not a vcs-core repository. Run `vcs-core init` first.")
-        sys.exit(1)
     try:
-        store = Store.open_existing(repo_path)
+        store = Store.open_existing(str(repository_path(workspace)))
     except (FileNotFoundError, InvalidRepositoryStateError) as exc:
         click.echo(f"Error: {exc}")
         sys.exit(1)

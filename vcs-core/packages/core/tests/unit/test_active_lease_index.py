@@ -198,27 +198,6 @@ def test_release_crash_after_ref_delete_leaves_superset(tmp_path, monkeypatch):
     assert world_oid in manager._active_lease_targets_via_index()
 
 
-def test_reset_lease_index_swallows_ref_deletion_failure(tmp_path, monkeypatch):
-    """_reset_lease_index is recovery after an accelerator write already failed; a
-    lower-level (non-KeyError) ref-deletion failure must be swallowed, never propagate to
-    block a publish — the lease refs are the authority, the index is only a derived view."""
-    manager = _manager(tmp_path)
-
-    class _BoomRefs:
-        def delete(self, _ref: str) -> None:
-            raise pygit2.GitError("simulated locked-ref deletion failure")
-
-    class _Repo:
-        references = _BoomRefs()
-
-    class _Store:
-        world_store_id = "store"
-        repo = _Repo()
-
-    monkeypatch.setattr(manager, "_world_store", _Store())
-    manager._reset_lease_index()  # must not raise despite the GitError from delete
-
-
 def test_lease_entry_missing_world_oid_fails_closed(tmp_path):
     """A digest-valid record whose entry lacks world_oid is corrupt, not a wrong answer."""
     from vcs_core._incremental._git_record import with_self_digest, write_record

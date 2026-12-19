@@ -34,7 +34,7 @@ from __future__ import annotations
 
 from typing import Any
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 # Lazy-loaded provider classes
 _PROVIDER_MAP = {
@@ -67,7 +67,7 @@ def __dir__() -> list[str]:
 
 
 __all__ = [
-    # Providers (lazy-loaded)
+    # Provider classes resolve on demand.
     "ClaudeProvider",
     "OpenAIProvider",
     "OpenCodeProvider",

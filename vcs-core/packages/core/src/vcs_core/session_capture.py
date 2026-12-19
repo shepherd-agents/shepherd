@@ -122,7 +122,7 @@ class CaptureSession:
         from vcs_core import _ipc
 
         try:
-            response = _ipc.send_request(self.__info.socket_path, method, {"name": scope})
+            response = _ipc.send_request(self.__info.socket_path, method, self.__info.parameters({"name": scope}))
         except (ConnectionError, OSError) as exc:
             raise SessionCaptureError(str(exc)) from exc
         if not response["ok"]:
@@ -168,10 +168,11 @@ def start_capture_session(
             workspace=ws,
             startup_timeout=startup_timeout,
             startup_errors=startup_errors,
+            instance_id=getattr(daemon, "_daemon_instance_id", None),
         )
     except Exception:
         maybe_info = _ipc.read_session_info(repo_path)
-        if maybe_info is not None:
+        if maybe_info is not None and maybe_info.daemon_instance_id == getattr(daemon, "_daemon_instance_id", None):
             _stop_session(maybe_info)
         thread.join(timeout=shutdown_timeout)
         raise
@@ -189,6 +190,7 @@ def _wait_for_ready_session(
     workspace: str,
     startup_timeout: float,
     startup_errors: list[BaseException],
+    instance_id: str | None,
 ) -> SessionInfo:
     from vcs_core import _ipc
 
@@ -202,9 +204,13 @@ def _wait_for_ready_session(
             ) from startup_exc
 
         info = _ipc.read_session_info(repo_path)
-        if info is not None and _ipc.is_session_alive(repo_path):
+        if (
+            info is not None
+            and (instance_id is None or info.daemon_instance_id == instance_id)
+            and _ipc.is_session_alive(repo_path)
+        ):
             try:
-                response = _ipc.send_request(info.socket_path, "get_state", {"hook_capabilities": []})
+                response = _ipc.send_request(info.socket_path, "get_state", info.parameters({"hook_capabilities": []}))
             except (ConnectionError, OSError) as exc:
                 last_error = exc
             else:
@@ -225,7 +231,7 @@ def _stop_session(info: SessionInfo) -> None:
     from vcs_core import _ipc
 
     with suppress(Exception):
-        _ipc.send_request(info.socket_path, "stop")
+        _ipc.send_request(info.socket_path, "stop", info.parameters() or None)
 
 
 __all__ = [

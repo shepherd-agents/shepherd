@@ -1,7 +1,6 @@
-# Local editable install path for the v0.1.2 getting-started surface.
-#
-# This intentionally avoids the published PyPI names until the internal
-# dependency closure is safely namespaced/published.
+# Local editable projects for development from a source checkout.
+# Public users install the bundled shepherd-ai distribution. Some component
+# names on PyPI refer to unrelated projects. See CONTRIBUTING.md for setup.
 -e ./commons-vcs
 -e ./vcs-core/packages/core
 -e ./shepherd2
@@ -12,4 +11,3 @@
 -e ./shepherd/packages/dialect
 -e ./shepherd/packages/providers
 -e ./shepherd/packages/meta
--e ./shepherd/extras/citation-checker

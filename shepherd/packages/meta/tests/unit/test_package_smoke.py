@@ -11,11 +11,13 @@ class TestPackageImports:
     """Test that all public API imports work."""
 
     def test_import_main_package(self):
-        """Main package should be importable."""
+        """The facade and its distribution metadata must agree."""
+        from importlib.metadata import version
+
         import shepherd
 
         assert hasattr(shepherd, "__version__")
-        assert shepherd.__version__ == "0.3.0"
+        assert shepherd.__version__ == version("shepherd")
 
     def test_top_level_exposes_public_surface(self):
         """The main package exposes the full public `sp.*` surface (WS-A)."""

@@ -20,7 +20,6 @@ from shepherd_runtime.task.prompt import (
     generate_task_prompt,
 )
 from shepherd_tests import MockProvider
-from shepherd_transform.meta import CritiqueTask
 from shepherd_transform.meta import TransformTask as BuiltinTransformTask
 from shepherd_transform.source import extract_task_source
 
@@ -298,83 +297,21 @@ class TestPromptGenerationWithTaskRef:
 class TestOutputSchemaWithTaskRef:
     """Tests for structured output schema generation with TaskRef outputs."""
 
-    def test_taskref_output_schema_is_string(self):
-        """TaskRef outputs are exposed to providers as strings."""
-        meta = extract_task_metadata(TransformTask)
+    def test_refuse_class_output_before_requesting_source(self):
+        import pytest
+        from shepherd_core.errors import TaskRefOutputError
 
-        schema = generate_output_schema(meta)
-        assert schema is not None
-
-        transformed_schema = schema["schema"]["properties"]["transformed"]
-        assert transformed_schema["type"] == "string"
-        assert "Raw Python source" in transformed_schema["description"]
+        with pytest.raises(TaskRefOutputError, match="class reconstruction is disabled"):
+            generate_output_schema(extract_task_metadata(TransformTask))
 
 
-class TestTaskRefRoundTripExecution:
-    """End-to-end tests for TaskRef output then later TaskRef input."""
-
-    def test_default_mock_provider_generates_valid_taskref_output(self):
-        """Default schema-based mocks should produce reconstructable TaskRef outputs."""
-        provider = MockProvider()
-
+class TestTaskRefSourceProposal:
+    def test_transform_produces_only_source(self):
         with Scope(root=True) as scope:
-            scope.register_provider("default", provider, default=True)
-
-            transformed = BuiltinTransformTask(target=TargetTask, instruction="Add a confidence output")
-
-        assert transformed.transformed is not None
-        assert transformed.transformed_source is not None
-        assert "@task" in transformed.transformed_source
-        assert extract_task_source(transformed.transformed) == transformed.transformed_source
-
-    def test_transformed_task_can_be_serialized_by_later_meta_task(self):
-        """A reconstructed TaskRef output can be re-serialized in a later prompt."""
-        transformed_source = """
-@task
-class TargetTaskWithConfidence(BaseModel):
-    \"\"\"A transformed task with an added confidence score.\"\"\"
-    query: Input(str)
-    answer: Output(str)
-    confidence: Output(float)
-"""
-        provider = MockProvider(
-            mock_responses=[
-                {
-                    "structured": {
-                        "transformed": transformed_source,
-                        "transformed_source": transformed_source,
-                        "explanation": "Added a confidence output.",
-                    }
-                },
-                {
-                    "structured": {
-                        "critique": "Looks clear.",
-                        "suggestions": ["Keep confidence naming consistent."],
-                        "severity": "minor",
-                    }
-                },
-            ]
-        )
-
-        with Scope(root=True) as scope:
-            scope.register_provider("default", provider, default=True)
-
-            transformed = BuiltinTransformTask(target=TargetTask, instruction="Add a confidence output")
-            assert transformed.transformed is not None
-            assert extract_task_source(transformed.transformed) == transformed_source
-
-            critique = CritiqueTask(target=transformed.transformed, criteria=["clarity"])
-            assert critique.critique == "Looks clear."
-
-        assert len(provider.calls) == 2
-        second_prompt = provider.calls[1]["prompt"]
-        assert "class TargetTaskWithConfidence" in second_prompt
-        assert "confidence: Output(float)" in second_prompt
-
-
-# =============================================================================
-# Edge Cases
-# =============================================================================
+            scope.register_provider("default", MockProvider(), default=True)
+            proposal = BuiltinTransformTask(target=TargetTask, instruction="Add a confidence output")
+        assert proposal.transformed is None
+        assert isinstance(proposal.transformed_source, str)
 
 
 class TestEdgeCases:

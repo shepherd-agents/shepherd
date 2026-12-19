@@ -176,7 +176,7 @@ def workspace_authority_operation_journal_recovery_targets(owner: VcsCore) -> tu
         operation_id
         for item in probe_workspace_authority_pending(owner._repo_path)
         if item.health.presence == "present"
-        and isinstance((operation_id := item.fields.get("operation_id")), str)
+        and isinstance((operation_id := item.fields.get("publication_operation_id")), str)
         and operation_id
     }
     if not operation_ids or not default_world_storage_exists(owner._repo_path):
@@ -187,10 +187,7 @@ def workspace_authority_operation_journal_recovery_targets(owner: VcsCore) -> tu
         return ()
     return tuple(
         _operation_journal_target_for_item(item)
-        # Consumer audit: recovery commands mutate AND need the open set for targeting, so they must
-        # read the BOUNDED index-backed source — not keep a probe_operation_journals(family="open")
-        # scan that would defeat the admission count-contract (260622-admission-tier-open-ops-index.md,
-        # Part B). The corrupt-index fact this source can emit is filtered by _operation_journal_needs_recovery.
+        # Recovery targeting uses the same complete, read-only open-authority observation as admission.
         for item in admission_operation_journal_items(manager)
         if _operation_journal_needs_recovery(item)
         and (
@@ -383,7 +380,7 @@ def _exception_from_readiness(result: ReadinessResult, *, attempted: str) -> Exc
         msg = (
             f"{attempted} blocked by {len(orphaned_scopes)} orphaned scope ref(s) "
             f"from a prior session: {', '.join(names)}. "
-            "Call archive_orphaned_scopes() to clean up."
+            "Inspect vcs-core readiness --command shepherd.run before resolving protected scopes."
         )
         return OpenScopeError(msg)
     nested_quiescence = tuple(

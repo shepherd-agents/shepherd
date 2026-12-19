@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
 import tempfile
 from pathlib import Path
 
 import pytest
+from vcs_core.testing import HOST_CACHE_HOME_ENV
 from vcs_core.types import FileState, normalize_git_filemode
 
 # The shared `support` doubles resolve via `pythonpath` declared in both the root
@@ -66,6 +69,52 @@ class InMemoryOverlayBackend:
         pass
 
 
+# Markers of selections that launch the real captured runtime. Their generations stay in
+# the per-user cache, so repeated lane runs start warm. Every other dialect test uses a
+# session cache: its runtimes are synthetic and must not occupy or evict per-user entries.
+_REAL_RUNTIME_MARKERS = ("prepared_native", "workspace_native_jail", "workspace_scenario", "workspace_smoke")
+
+
+@pytest.fixture(scope="session")
+def shared_runtime_cache(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """One shared-runtime cache per test session, shared by its xdist workers."""
+    base = tmp_path_factory.getbasetemp()
+    root = (base.parent if os.environ.get("PYTEST_XDIST_WORKER") else base) / "shared-runtime-cache"
+    with contextlib.suppress(FileExistsError):
+        root.mkdir(mode=0o700)
+    return root.resolve(strict=True)
+
+
+@pytest.fixture(scope="session")
+def interpreter_layers() -> str:
+    """The real per-user interpreter-layer directory, resolved before any cache-home redirection."""
+    from shepherd_dialect.workspace_control.runtime_release import default_layer_root
+
+    return str(default_layer_root())
+
+
+@pytest.fixture(autouse=True)
+def _isolate_synthetic_runtime_cache(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    if any(request.node.get_closest_marker(name) is not None for name in _REAL_RUNTIME_MARKERS):
+        return
+    from shepherd_dialect.workspace_control.runtime_release import LAYERS_ENV
+
+    monkeypatch.setenv(LAYERS_ENV, request.getfixturevalue("interpreter_layers"))
+    cache = request.getfixturevalue("shared_runtime_cache")
+    monkeypatch.setenv(HOST_CACHE_HOME_ENV, str(cache))
+
+
+def pytest_sessionfinish(session: pytest.Session) -> None:
+    """Let pytest remove read-only shared-runtime trees once every worker has finished."""
+    if hasattr(session.config, "workerinput"):
+        return  # an xdist worker: other workers may still hold these trees
+    from vcs_core.testing import restore_owner_write
+
+    factory = getattr(session.config, "_tmp_path_factory", None)
+    if factory is not None:
+        restore_owner_write(factory.getbasetemp())
+
+
 @pytest.fixture
 def overlay_backend() -> InMemoryOverlayBackend:
     return InMemoryOverlayBackend()
@@ -112,3 +161,10 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     marker = pytest.mark.skip(reason=skip_reason)
     for item in native_items:
         item.add_marker(marker)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_workspace_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Share one private installation namespace only with this test's children."""
+    home = tmp_path_factory.mktemp("installation") / "home"
+    monkeypatch.setenv("VCS_CORE_HOME", str(home))

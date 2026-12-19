@@ -37,6 +37,7 @@ from vcs_core.vcscore import VcsCore
 
 from ...support.builders import make_marker_filesystem_vcscore
 from ...support.cli import init_repo as _init
+from ...support.cli import stub_session_launch
 from ...support.overlays import MockOverlayBackend
 
 
@@ -335,7 +336,7 @@ def test_session_exec_uses_get_state_without_switching(tmp_path: Path, monkeypat
         return subprocess.CompletedProcess(argv, 0)
 
     monkeypatch.setattr("vcs_core._ipc.send_request", fake_send_request)
-    monkeypatch.setattr("subprocess.run", fake_run)
+    stub_session_launch(monkeypatch, fake_run)
 
     result = runner.invoke(main, ["session", "exec", "--", "true"])
 
@@ -457,8 +458,8 @@ def test_session_exec_switches_scope_and_propagates_child_exit_code(
         }
 
     monkeypatch.setattr("vcs_core._ipc.send_request", fake_send_request)
-    monkeypatch.setattr(
-        "subprocess.run",
+    stub_session_launch(
+        monkeypatch,
         lambda argv, cwd, env, check: subprocess.CompletedProcess(argv, 7),
     )
 
@@ -625,7 +626,7 @@ def test_session_exec_warns_when_capture_debug_used_without_capture(
         seen_env.update(env)
         return subprocess.CompletedProcess(["true"], 0)
 
-    monkeypatch.setattr("subprocess.run", fake_run)
+    stub_session_launch(monkeypatch, fake_run)
 
     result = runner.invoke(main, ["session", "exec", "--capture-debug", str(debug_log), "--", "true"])
 
@@ -688,8 +689,8 @@ def test_session_exec_reports_command_not_found(tmp_path: Path, monkeypatch: pyt
         }
 
     monkeypatch.setattr("vcs_core._ipc.send_request", fake_send_request)
-    monkeypatch.setattr(
-        "subprocess.run",
+    stub_session_launch(
+        monkeypatch,
         lambda argv, cwd, env, check: (_ for _ in ()).throw(FileNotFoundError(argv[0])),
     )
 
@@ -738,8 +739,8 @@ def test_session_exec_records_generic_launch_oserror(tmp_path: Path, monkeypatch
         }
 
     monkeypatch.setattr("vcs_core._ipc.send_request", fake_send_request)
-    monkeypatch.setattr(
-        "subprocess.run",
+    stub_session_launch(
+        monkeypatch,
         lambda argv, cwd, env, check: (_ for _ in ()).throw(OSError(8, "Exec format error")),
     )
 
@@ -1582,8 +1583,11 @@ def test_session_exec_managed_disconnect_after_child_exit_records_child_outcome(
             mount_path=tmp_path,
         )
 
+        drained: list[bool] = []
+
         def fake_drain_remaining_streams(*args: object, **kwargs: object) -> object:
             del args, kwargs
+            drained.append(True)
             if False:
                 yield None
             return False
@@ -1600,7 +1604,17 @@ def test_session_exec_managed_disconnect_after_child_exit_records_child_outcome(
                 daemon._handle_managed_exec_connection(
                     server,
                     {
-                        "argv": [sys.executable, "-c", "import time; time.sleep(0.05); raise SystemExit(7)"],
+                        # A grandchild in the same process group holds stdout and stderr open, so
+                        # the streams outlive the child until the daemon terminates the group. Without
+                        # it, Linux can deliver both EOFs before waitpid reports the exit, and the
+                        # daemon then sees fully drained streams and never reaches the disconnect.
+                        "argv": [
+                            sys.executable,
+                            "-c",
+                            "import subprocess, sys, time; "
+                            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+                            "time.sleep(0.05); raise SystemExit(7)",
+                        ],
                         "scope": task.name,
                         "cwd_subpath": None,
                         "capture_requested": False,
@@ -1617,6 +1631,7 @@ def test_session_exec_managed_disconnect_after_child_exit_records_child_outcome(
         thread.join(timeout=5.0)
 
         assert frames[0]["type"] == "started"
+        assert drained == [True]
         assert all(frame.get("type") != "exit" for frame in frames)
         operation_id = str(frames[0]["operation_id"])
         history = mg.resolve_operation_history(operation_id, scope=task)

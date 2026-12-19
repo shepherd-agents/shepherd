@@ -18,6 +18,12 @@ from vcs_core.vcscore import VcsCore
 from ..support.builders import make_store, make_vcscore
 
 
+@pytest.fixture
+def outside_workspace(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Allocate outside controls independently of recyclable per-test directory names."""
+    return tmp_path_factory.mktemp("patch-outside")
+
+
 def _operation_id(entry) -> object:  # type: ignore[no-untyped-def]
     return entry.metadata["mg"]["operation"]["id"]
 
@@ -168,14 +174,14 @@ def test_os_unlink_dir_fd_inside_workspace_without_scope_raises(
     assert target.exists()
 
 
-def test_os_unlink_dir_fd_inside_workspace_is_recorded(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_os_unlink_dir_fd_inside_workspace_is_recorded(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, outside_workspace: Path
+) -> None:
     _skip_without_dir_fd(os.unlink)
     nested = workspace / "nested"
     nested.mkdir()
     target = nested / "victim.txt"
-    outside_cwd = workspace.parent / f"{workspace.name}-outside-cwd"
-    outside_cwd.mkdir()
-    monkeypatch.chdir(outside_cwd)
+    monkeypatch.chdir(outside_workspace)
 
     with _active_mg(workspace) as mg:
         task = mg.fork(mg.ground, "task-unlink-dir-fd")
@@ -280,12 +286,10 @@ def test_shutil_copyfile_to_outside_workspace_does_not_require_scope(workspace: 
         assert destination.read_text() == "payload"
 
 
-def test_shutil_copyfile_to_outside_workspace_records_no_effects(workspace: Path) -> None:
+def test_shutil_copyfile_to_outside_workspace_records_no_effects(workspace: Path, outside_workspace: Path) -> None:
     source = workspace / "source.txt"
     source.write_text("payload")
-    outside = workspace.parent / f"{workspace.name}-outside"
-    outside.mkdir()
-    destination = outside / "copied.txt"
+    destination = outside_workspace / "copied.txt"
 
     with _active_mg(workspace) as mg:
         task = mg.fork(mg.ground, "task-copy-outside")
@@ -496,3 +500,118 @@ def test_python_patches_remain_active_for_other_workspace_sessions(workspace: Pa
         assert len(_file_effects(mg2, task2)) == 2
 
     assert builtins.open is original_open
+
+
+@pytest.mark.parametrize(
+    "kind", ["outside-cycle", "inside-outside", "outside-inside", "inside-dangling", "parent-link"]
+)
+@pytest.mark.parametrize("use_fd", [False, True])
+def test_unlink_routes_by_directory_entry(workspace, outside_workspace, kind, use_fd):
+    if use_fd:
+        _skip_without_dir_fd(os.unlink)
+    inside = workspace / "target"
+    outside = outside_workspace / "target"
+    inside.write_bytes(b"inside")
+    outside.write_bytes(b"outside")
+    managed = kind in {"inside-outside", "inside-dangling", "parent-link"}
+    link = (workspace if managed else outside_workspace) / "link"
+    target = {
+        "outside-cycle": "link",
+        "inside-outside": outside,
+        "outside-inside": inside,
+        "inside-dangling": "missing",
+        "parent-link": outside,
+    }[kind]
+    link.symlink_to(target)
+    spelling = link
+    if kind == "parent-link":
+        alias = outside_workspace / "parent"
+        alias.symlink_to(workspace, target_is_directory=True)
+        spelling = alias / "link"
+    with _active_mg(workspace):
+        fd = os.open(spelling.parent, os.O_RDONLY) if use_fd else None
+        try:
+            if managed:
+                with pytest.raises(UnscopedMutationError):
+                    os.unlink(spelling.name if use_fd else spelling, dir_fd=fd)
+                assert link.is_symlink()
+            else:
+                os.unlink(spelling.name if use_fd else spelling, dir_fd=fd)
+                assert not os.path.lexists(link)
+        finally:
+            if fd is not None:
+                os.close(fd)
+    assert inside.read_bytes() == b"inside"
+    assert outside.read_bytes() == b"outside"
+
+
+def test_scoped_unlink_records_the_link_name(workspace, outside_workspace):
+    target = outside_workspace / "target"
+    target.write_bytes(b"untouched")
+    link = workspace / "link"
+    link.symlink_to(target)
+    with _active_mg(workspace) as mg:
+        task = mg.fork(mg.ground, "unlink-link")
+        os.unlink(link)  # noqa: PTH108 - exercise this exact interception point.
+        assert any(
+            effect.get("path") == "link" and effect.get("type") == "FileDelete" for effect in _file_effects(mg, task)
+        )
+    assert target.read_bytes() == b"untouched"
+
+
+@pytest.mark.parametrize("operation", ["rename", "replace"])
+@pytest.mark.parametrize("source_inside", [False, True])
+def test_rename_routes_entries_and_refuses_unrepresentable_links(
+    workspace, outside_workspace, operation, source_inside
+):
+    target = (outside_workspace if source_inside else workspace) / "target"
+    target.write_bytes(b"untouched")
+    source = (workspace if source_inside else outside_workspace) / "link"
+    destination = source.with_name("renamed")
+    source.symlink_to(target)
+    with _active_mg(workspace) as mg:
+        if source_inside:
+            with pytest.raises(UnscopedMutationError):
+                getattr(os, operation)(source, destination)
+            mg.fork(mg.ground, "rename-link")
+            with pytest.raises(ValueError, match="cannot record symbolic links"):
+                getattr(os, operation)(source, destination)
+            assert source.is_symlink()
+            assert not os.path.lexists(destination)
+        else:
+            getattr(os, operation)(source, destination)
+            assert destination.is_symlink()
+            assert not os.path.lexists(source)
+    assert target.read_bytes() == b"untouched"
+
+
+@pytest.mark.parametrize("use_fd", [False, True])
+def test_rename_replaces_managed_link_without_following_its_target(workspace, outside_workspace, use_fd):
+    if use_fd:
+        _skip_without_dir_fd(os.rename)
+    target = outside_workspace / "target"
+    target.write_bytes(b"untouched")
+    source = outside_workspace / "source"
+    source.write_bytes(b"replacement")
+    destination = workspace / "link"
+    destination.symlink_to(target)
+    with _active_mg(workspace) as mg:
+        src_fd = os.open(source.parent, os.O_RDONLY) if use_fd else None
+        dst_fd = os.open(destination.parent, os.O_RDONLY) if use_fd else None
+        try:
+            src, dst = (source.name, destination.name) if use_fd else (source, destination)
+            with pytest.raises(UnscopedMutationError):
+                os.rename(src, dst, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+            task = mg.fork(mg.ground, "replace-link")
+            os.rename(src, dst, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+            assert destination.read_bytes() == b"replacement"
+            assert not destination.is_symlink()
+            assert any(
+                effect.get("path") == "link" and effect.get("type") == "FileCreate"
+                for effect in _file_effects(mg, task)
+            )
+        finally:
+            if src_fd is not None:
+                os.close(src_fd)
+                os.close(dst_fd)
+    assert target.read_bytes() == b"untouched"

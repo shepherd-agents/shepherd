@@ -22,6 +22,7 @@ from .types import Task, _set_combinator_name, ensure_task_fn
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from types import TracebackType
 
     from shepherd_runtime.scope import Scope
     from shepherd_runtime.scope_types import EffectStreamLike
@@ -154,7 +155,12 @@ class SpeculativeResult(Generic[OutputT]):
         """Enter context manager."""
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb) -> None:  # type: ignore[no-untyped-def]
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
         """Exit context manager, auto-abandoning if not decided."""
         if not self._decided:
             self.abandon()

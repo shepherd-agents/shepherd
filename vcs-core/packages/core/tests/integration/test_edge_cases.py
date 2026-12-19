@@ -347,20 +347,21 @@ class TestDeactivateWithOpenScopes:
     def test_push_after_deactivate_reactivate_with_merged_scopes(self, workspace: Path) -> None:
         """Reactivate after deactivate where all scopes were merged.
         No orphaned refs remain, so push() succeeds."""
-        m1 = VcsCore(str(workspace))
-        m1.activate()
+        m1 = make_marker_filesystem_vcscore(workspace, activate=True)
         task = m1.fork(m1.ground, "task-orphan-push")
-        # Make a file change so ground moves ahead
-        m1.store._emit_effect(task, "Test", {}, substrate="agent")
+        m1.exec("filesystem", "write", scope=task, path="merged", content=b"saved")
         m1.merge(task, m1.ground)
         m1.deactivate()
 
         # New session -- no orphaned refs since task was merged
-        m2 = VcsCore(str(workspace))
-        m2.activate()
-        plan = m2.push()
-        assert plan.commits_ahead >= 0
-        m2.deactivate()
+        m2 = make_marker_filesystem_vcscore(workspace, activate=True)
+        try:
+            plan = m2.push()
+            assert plan.commits_ahead > 0
+            assert (workspace / "merged").read_bytes() == b"saved"
+            assert m2.push().total_operations == 0
+        finally:
+            m2.deactivate()
 
 
 # ---------------------------------------------------------------------------

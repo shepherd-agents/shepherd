@@ -41,6 +41,8 @@ from typing import (
 )
 
 from vcs_core._errors import InvalidRepositoryStateError
+from vcs_core._raw_file_content import validate_raw_files
+from vcs_core._revision_content import KeyedJsonPut, KeyedJsonTreeDraft, RevisionContentDraft
 from vcs_core._transition_kernel_records import (
     VALIDATED_PAYLOAD_DESCRIPTOR_SCHEMA,
     EvidenceRef,
@@ -184,11 +186,8 @@ class MergeRequest:
         return "merge"
 
 
-# Reserved for v0.2 (kernel-v3 designs the field shape):
-# @dataclass(frozen=True)
-# class ReplayRequest:
-#     prior_transition_digest: str
-#     ...
+# Kernel-v3 owns the deferred ReplayRequest shape, including a prior-transition
+# digest. It is not part of the current ingress request union.
 
 
 IngressRequest = CommandRequest | ScanRequest | CaptureRequest | ReduceRequest | MergeRequest
@@ -354,34 +353,6 @@ class DriverContext:
 # ===========================================================================
 # Draft DTOs (unchanged shape from prior contract)
 # ===========================================================================
-
-
-@dataclass(frozen=True)
-class KeyedJsonPut:
-    """One JSON object written at an addressable path inside a keyed tree."""
-
-    key: str
-    path: str
-    payload: dict[str, object]
-
-
-@dataclass(frozen=True)
-class KeyedJsonTreeDraft:
-    """Addressable JSON-tree content for one logical substrate revision.
-
-    ``payload`` on :class:`TransitionDraft` remains the small revision manifest
-    written to ``revision.json``. This draft carries the changed keyed records
-    under ``content_root``.
-    """
-
-    manifest: dict[str, object]
-    base_head: str | None
-    puts: tuple[KeyedJsonPut, ...]
-    deletes: tuple[str, ...] = ()
-    content_root: str = "data"
-
-
-RevisionContentDraft = KeyedJsonTreeDraft
 
 
 @dataclass(frozen=True)
@@ -1621,6 +1592,10 @@ def _validate_revision_content_draft(content: RevisionContentDraft, *, path: str
             if deleted in seen_deletes:
                 raise InvalidRepositoryStateError(f"driver {path}.deletes contains duplicate path {deleted!r}")
             seen_deletes.add(deleted)
+        try:
+            validate_raw_files(content.raw_puts, tuple(item.path for item in content.puts), content.deletes)
+        except ValueError as exc:
+            raise InvalidRepositoryStateError(str(exc)) from exc
         return
     raise InvalidRepositoryStateError(f"driver {path} has unsupported revision content draft")
 

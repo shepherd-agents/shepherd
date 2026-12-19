@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any, cast
 from vcs_core._command_admission import admit_command_invocation
 from vcs_core._command_contract import CommandContract, CommandContractError, normalize_command_params
 from vcs_core._command_envelope import CommandEnvelopeError, CommandExecutionOptions, validate_command_execution_options
-from vcs_core._errors import InvalidRepositoryStateError
+from vcs_core._errors import InvalidRepositoryStateError, UnsupportedOverlayEntryError
 from vcs_core._execution_capability import (
     ExecutionBoundDriver,
     ExecutionCapability,
@@ -35,7 +35,7 @@ from vcs_core._fork_hints import ForkHints
 from vcs_core._python_runtime_capture_adapter import (
     PYTHON_RUNTIME_EFFECT_TYPE,
 )
-from vcs_core._runtime_types import ExecutionContext
+from vcs_core._runtime_types import ExecutionContext, SealEvidence, SealRequest
 from vcs_core._schema_errors import SchemaValidationError
 from vcs_core._substrate_driver import CapabilitySet, CommandRequest, DriverContext, SubstrateDriver
 from vcs_core._world_transition_coordinator import dispatch_driver
@@ -231,6 +231,9 @@ def build_operation_metadata(
     durable_operation_id = operation_id or new_operation_id()
     op_kind = operation_kind or default_kind
     op_metadata = dict(operation_metadata or {})
+    for reserved in ("seal_request", "seal_evidence"):
+        if reserved in op_metadata:
+            raise ValueError(f"Reserved {reserved} must come from execution options.")
     return handle_id, op_kind, durable_operation_id, owner._session_id, op_metadata
 
 
@@ -433,6 +436,7 @@ def opened_runtime_operation(
     operation_kind: str | None = None,
     operation_label: str | None = None,
     operation_metadata: dict[str, object] | None = None,
+    seal_request: SealRequest | None = None,
     nested_parent: NestedParentAuthorization | None = None,
 ) -> Iterator[OperationRefInfo]:
     nested_parent = nested_parent or _nested_parent_authorization(owner, scope)
@@ -455,13 +459,17 @@ def opened_runtime_operation(
         operation_id=durable_operation_id,
         operation_label=operation_label or default_label,
         session_id=session_id,
-        metadata=op_metadata,
+        metadata=op_metadata if seal_request is None else {**op_metadata, "seal_request": seal_request},
         scope=scope,
         nested_parent=nested_parent,
         world_disposition=world_disposition,
     )
+    completion: dict[str, object] = {}
     try:
         yield operation
+        # Inside the abort boundary. Invalid evidence cannot leave a successful operation or seal.
+        if seal_request is not None and seal_request.evidence is not None:
+            completion["seal_evidence"] = SealEvidence.capture(seal_request.evidence())
     except BaseException as exc:
         try:
             if failure_policy == "abort_archive":
@@ -486,7 +494,7 @@ def opened_runtime_operation(
                 owner._pipeline.set_context(previous_context)
         raise
     else:
-        owner._pipeline.end_operation(handle_id=operation.handle_id, scope=scope, metadata={})
+        owner._pipeline.end_operation(handle_id=operation.handle_id, scope=scope, metadata=completion)
         if previous_context is not None:
             owner._pipeline.set_context(previous_context)
         owner._flush_workspace_state_for_runtime_operation(operation.durable_id)
@@ -505,6 +513,7 @@ def runtime_operation_boundary(
     operation_kind: str | None = None,
     operation_label: str | None = None,
     operation_metadata: dict[str, object] | None = None,
+    seal_request: SealRequest | None = None,
     nested_parent: NestedParentAuthorization | None = None,
 ) -> Iterator[OperationRefInfo | None]:
     current_operation = owner._pipeline.current_operation()
@@ -544,6 +553,7 @@ def runtime_operation_boundary(
         operation_kind=operation_kind,
         operation_label=operation_label,
         operation_metadata=operation_metadata,
+        seal_request=seal_request,
         nested_parent=nested_parent,
     ) as operation:
         yield operation
@@ -1046,12 +1056,23 @@ def _execute_execution_bound_driver(
         run_scope = owner.fork(scope, f"run-{uuid.uuid4().hex[:12]}", hints=ForkHints(isolated=True))
         isolation = "isolated"
     operation_metadata = {**(operation_metadata or {}), "reversible_run": not non_reversible}
+    seal_owner = execution_options.seal_owner
 
+    from vcs_core._seatbelt_containment import SeatbeltContainmentBackend
+
+    containment = detect_containment_backend()
+    installation = owner.store._installation
+    denied = (
+        (str(installation.data_home),)
+        if installation is not None and isinstance(containment, SeatbeltContainmentBackend)
+        else ()
+    )
     capability = ExecutionCapability(
         identity=ExecutionContext.from_scope(run_scope, session_id=owner._session_id),
         working_path=Path(owner.overlay_mount_path_for_scope(run_scope)),
         isolation=isolation,
-        _containment=detect_containment_backend(),
+        _containment=containment,
+        denied_read_roots=denied,
     )
     runtime_operation_id: str | None = None
     try:
@@ -1066,6 +1087,11 @@ def _execute_execution_bound_driver(
                 operation_id=operation_id,
                 operation_kind=operation_kind,
                 operation_label=operation_label,
+                seal_request=SealRequest(
+                    seal_owner, scope.ref, execution_options.seal_checkout, execution_options.seal_evidence
+                )
+                if seal_owner
+                else None,
                 operation_metadata=operation_metadata,
             ) as operation,
         ):
@@ -1096,7 +1122,15 @@ def _execute_execution_bound_driver(
     if not non_reversible:
         if execution_options.success_disposition == "seal":
             try:
-                seal_result = owner.seal(run_scope, output_binding=execution_options.seal_output_binding)
+                seal_result = owner.seal(
+                    run_scope,
+                    output_binding=execution_options.seal_output_binding,
+                    **(
+                        {"seal_origin": (execution_options.seal_owner, runtime_operation_id)}
+                        if execution_options.seal_owner and runtime_operation_id
+                        else {}
+                    ),
+                )
             except BaseException:
                 _discard_execution_run_scope_after_terminalization_failure(owner, run_scope, "seal")
                 raise
@@ -1130,7 +1164,12 @@ def _execute_execution_bound_driver(
                 oids=(),
                 value=AuthorityExecutionOutcome(driver_result=result, authority_result=authority_result),
             )
-        owner.merge(run_scope, scope)
+        try:
+            owner.merge(run_scope, scope)
+        except UnsupportedOverlayEntryError as exc:
+            if exc.kind in UnsupportedOverlayEntryError._REPLACEMENTS and owner._lifecycle_run is None:
+                _discard_execution_run_scope_after_terminalization_failure(owner, run_scope, "merge")
+            raise
     return RecordedCommandOutcome(oids=(), value=result)
 
 

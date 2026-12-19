@@ -2,8 +2,8 @@
 
 > Page status: scaffold
 > Source state: generated
-> Applies to: Shepherd v0.3.0
-> Owner: @docs-system-owner (TBD)
+> Applies to: Shepherd v0.4.0
+> Owner: Shepherd maintainers
 > Validation: scripts/gen_shepherd_api_inventory.py --check
 
 *Reference. Exact, generated facts. The mental model lives in concepts, recipes in guides.*
@@ -14,10 +14,11 @@
     API is still taking shape — expect names and signatures to change before a
     stable release.
 
-Shepherd's public surface is a small facade: you `import shepherd as sp` and
-reach the task/workspace/delivery spine plus the effect and run vocabulary. Only
-the public facade appears in this reference — internal implementation packages
-are not documented here just because they happen to be importable.
+Use `import shepherd as sp` and [`sp.open`](api/open.md) to work with a
+managed project. Declare instructions with [`sp.agent`](api/agent.md) or
+[`sp.AgentSpec`](api/AgentSpec.md). Use [`sp.TaskRepo`](api/TaskRepo.md)
+inside a Python worker and [`sp.GitRepo`](api/GitRepo.md) in your application.
 
-The per-symbol pages live under `reference/api/` — one page per public symbol
-(see [`task`](api/task.md) for the shape).
+See [Tasks](../concepts/tasks.md) for examples. The per-symbol pages cover
+the public imports. Some of these resolve at runtime and have only a source
+reference in the generated inventory.

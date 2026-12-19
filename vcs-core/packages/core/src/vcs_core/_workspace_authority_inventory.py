@@ -196,6 +196,9 @@ def _payload_fields(payload: dict[str, Any]) -> dict[str, object]:
 def _record_fields(pending: WorkspaceAuthorityPending) -> dict[str, object]:
     return {
         "operation_id": pending.operation_id,
+        "publication_operation_id": pending.publication_operation_id,
+        "workspace_store_id": pending.workspace_store_id,
+        "workspace_resource_id": pending.workspace_resource_id,
         "source_operation_id": pending.source_operation_id,
         "driver_command": pending.driver_command,
         "scope_name": pending.scope_name,
@@ -204,6 +207,7 @@ def _record_fields(pending: WorkspaceAuthorityPending) -> dict[str, object]:
         "scope_world_id": pending.scope_world_id,
         "expected_input_world_oid": pending.expected_input_world_oid,
         "scalar_source_commit": pending.scalar_source_commit,
+        "workspace_tree_oid": pending.workspace_tree_oid,
         "workspace_output_binding": pending.workspace_output_binding,
         "phase": pending.phase,
         "advance_materialized": pending.advance_materialized,

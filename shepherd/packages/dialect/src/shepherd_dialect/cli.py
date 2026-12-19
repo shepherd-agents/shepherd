@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
-import os
 from dataclasses import asdict, is_dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import click
@@ -191,8 +191,10 @@ def run_outputs(
     """List product run outputs after trace-descriptor and custody validation."""
     selector = _optional_run_selector(run_ref, latest=latest)
     workspace = _open_workspace(activate=False)
-    trace_store = None if trace_store_path is None else _open_trace_store(trace_store_path)
+    trace_store = None
     try:
+        if trace_store_path is not None:
+            trace_store = _open_trace_store(trace_store_path)
         outputs = _query(
             lambda: workspace.runs.outputs(run_ref=selector, binding=binding, state=state, trace_store=trace_store)
         )
@@ -229,8 +231,10 @@ def run_changeset(
         raise click.UsageError("--read and --json are mutually exclusive")
     selector = _run_selector(run_ref, latest=latest)
     workspace = _open_workspace(activate=False)
-    trace_store = None if trace_store_path is None else _open_trace_store(trace_store_path)
+    trace_store = None
     try:
+        if trace_store_path is not None:
+            trace_store = _open_trace_store(trace_store_path)
         changeset = _query(
             lambda: workspace.runs.changeset(
                 selector,
@@ -338,28 +342,97 @@ def run_publish_retained_workspace_output(run_ref: str) -> None:
 
 @run.command("repair")
 @click.option("--json", "json_output", is_flag=True, help="Emit the result as JSON.")
-def run_repair(json_output: bool) -> None:
-    """Reclaim orphaned operation refs left by an interrupted run.
+@click.option("--workspace", "workspace_id", metavar="ID", help="Use the full workspace ID without a checkout.")
+@click.option(
+    "--trace",
+    "repair_trace_db",
+    is_flag=True,
+    help="Recover the existing trace database for --workspace ID and verify citations.",
+)
+@click.option("--seal", metavar="RUN_ID", help="Inspect an interrupted seal by full run ID.")
+@click.option("--cancel", is_flag=True, help="Archive that unsealed child and cancel the run.")
+@click.option("--resume", is_flag=True, help="Finish publishing a retained proposal without running the task again.")
+def run_repair(
+    json_output: bool, workspace_id: str | None, seal: str | None, cancel: bool, resume: bool, repair_trace_db: bool
+) -> None:
+    """Inspect an interrupted run or reclaim orphaned operations.
 
-    A run interrupted by Ctrl-C, a kill, or a crash can leave an orphaned operation
-    ref that blocks the next run. Starting another run reclaims it automatically; this
-    command does it explicitly. Only orphaned *operations* (a dead run's bookkeeping)
-    are reclaimed — orphaned scopes (work-in-progress) are left for review.
+    With --seal RUN_ID, inspect one exact run. Add --cancel to abandon a verified
+    unsealed attempt or --resume to restore a retained proposal for review.
+    Neither action selects a proposal or updates checkout files.
+
+    Without --seal, reclaim orphaned operations only. Starting another run can
+    also reclaim them.
     """
     from vcs_core import VcsCoreError
 
-    workspace = _open_workspace(activate=True)
+    if repair_trace_db:
+        if not workspace_id or seal or resume or cancel:
+            raise click.UsageError("Use --trace with only --workspace ID and optionally --json.")
+        from shepherd_dialect.workspace_commands import repair_trace
+
+        try:
+            checked = repair_trace(workspace_id)
+        except (VcsCoreError, ValueError, RuntimeError, OSError, KeyError) as exc:
+            raise click.ClickException(f"Cannot verify this trace. Preserve the original evidence. {exc}") from exc
+        _emit(checked, json_output=json_output, human=_emit_mapping_summary)
+        return
+    if cancel and resume:
+        raise click.UsageError("--cancel and --resume are mutually exclusive")
+    if resume and not seal:
+        raise click.UsageError("--resume requires --seal RUN_ID")
+    if cancel and not seal:
+        raise click.UsageError("--cancel requires --seal RUN_ID")
+    if workspace_id is not None and not seal:
+        raise click.UsageError("--workspace ID requires --seal RUN_ID")
+    try:
+        workspace = _open_workspace(activate=seal is None, maintenance=cancel or resume, workspace_id=workspace_id)
+    except VcsCoreError as exc:
+        raise click.ClickException(f"Unable to acquire a repair session: {exc}") from exc
     try:
         try:
+            if seal is not None:
+                result = _query(lambda: workspace.runs.repair_seal(seal, cancel=cancel, resume=resume))
+                if json_output:
+                    _emit_json(result)
+                else:
+                    location = f" --workspace {workspace_id}" if workspace_id is not None else ""
+                    repair = f"shepherd run repair{location} --seal {seal}"
+                    child = result["seal"]["scope_ref"]
+                    click.echo(f"Run {seal} ({result['status']})")
+                    if result["seal"].get("phase") == "handoff":
+                        click.echo(
+                            f"To finish the interrupted handoff and publish for review, run '{repair} --resume'."
+                        )
+                        return
+                    if result["seal"].get("phase") == "retained":
+                        if result["status"] == "running":
+                            click.echo("The proposal is retained. Publication was interrupted.")
+                            click.echo(f"To restore it for review, run '{repair} --resume'.")
+                        elif workspace_id is not None:
+                            click.echo(f"Proposal available. Inspect 'shepherd workspace info {workspace_id}'.")
+                        else:
+                            click.echo(f"Proposal available. Review it with 'shepherd run changeset {seal}'.")
+                        return
+                    discarded = result["seal"]["discarded"]
+                    if child is None:
+                        click.echo("Execution stopped before creating a child.")
+                        action = "cancel this staged proposal"
+                    else:
+                        click.echo(f"{'Discarded' if discarded else 'Unsealed'} child {child}.")
+                        action = "finish cancelling this run" if discarded else "discard this child"
+                    if result["status"] == "running":
+                        click.echo(f"To {action}, run '{repair} --cancel'.")
+                return
             reclaimed = list(workspace.mg.archive_orphaned_operations())
         except VcsCoreError as exc:
             raise click.ClickException(f"could not reclaim orphaned operations: {exc}") from exc
         if json_output:
             _emit_json({"reclaimed": reclaimed})
         elif reclaimed:
-            click.echo(f"Reclaimed {len(reclaimed)} interrupted run(s): {', '.join(reclaimed)}")
+            click.echo(f"Archived {len(reclaimed)} orphaned operation(s): {', '.join(reclaimed)}")
         else:
-            click.echo("Nothing to repair — no orphaned operations.")
+            click.echo("No orphaned operations to archive.")
     finally:
         _close_workspace(workspace)
 
@@ -403,7 +476,10 @@ def task_register(source: str, task_id: str | None, may_default: str | None, met
     workspace = _open_workspace(activate=True)
     metadata = _json_object(metadata_json, label="--metadata")
     try:
-        _emit_json(workspace.tasks.register(source, task_id=task_id, may_default=may_default, metadata=metadata))
+        task_handle = _query(
+            lambda: workspace.tasks.register(source, task_id=task_id, may_default=may_default, metadata=metadata)
+        )
+        _emit_json(task_handle.definition)
     finally:
         _close_workspace(workspace)
 
@@ -432,12 +508,25 @@ def task_resolve(task_ref: str, reason: str, parent_run: str | None, json_output
         _close_workspace(workspace)
 
 
-def _open_workspace(*, activate: bool = False) -> ShepherdWorkspace:
-    workspace = os.path.abspath(".")
-    repo_path = os.path.join(workspace, ".vcscore")  # noqa: PTH118
-    if not os.path.exists(repo_path):  # noqa: PTH110
-        raise click.ClickException("not a Shepherd workspace. Run `sp init` first.")
-    return ShepherdWorkspace.discover(workspace, activate=activate)
+def _open_workspace(
+    *, activate: bool = False, maintenance: bool = False, workspace_id: str | None = None
+) -> ShepherdWorkspace:
+    from vcs_core import VcsCoreError
+
+    try:
+        if workspace_id is not None:
+            from shepherd_dialect.workspace_control.session import detached_control_core
+
+            if activate:
+                raise ValueError("A checkout is required to activate a workspace.")
+            mg = detached_control_core(workspace_id, maintenance=maintenance)
+            opener = ShepherdWorkspace._maintenance if maintenance else ShepherdWorkspace._inspection
+            return opener(mg)
+        if maintenance:
+            return ShepherdWorkspace._control_workspace(Path.cwd(), maintenance=True)
+        return ShepherdWorkspace.discover(Path.cwd(), activate=activate)
+    except (VcsCoreError, OSError, RuntimeError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 def _close_workspace(workspace: Any) -> None:
@@ -449,7 +538,7 @@ def _close_workspace(workspace: Any) -> None:
 def _open_trace_store(path: str) -> Any:
     from shepherd2.trace_store import SQLiteTraceStore
 
-    return SQLiteTraceStore(path)
+    return SQLiteTraceStore.open_readonly(path)
 
 
 def _run_selector(run_ref: str | None, *, latest: bool) -> str:
@@ -479,8 +568,10 @@ def _settle_run_output(
     binding: str | None,
 ) -> None:
     workspace = _open_workspace(activate=True)
-    trace_store = None if trace_store_path is None else _open_trace_store(trace_store_path)
+    trace_store = None
     try:
+        if trace_store_path is not None:
+            trace_store = _open_trace_store(trace_store_path)
         output = _query(
             lambda: workspace.runs.output_for_settlement(
                 run_ref,
@@ -562,6 +653,12 @@ def _emit_run_show(value: Any) -> None:
     click.echo(f"  enforcement:  {record.get('enforcement')} ({execution.get('enforcement_basis')})")
     click.echo(f"  terminal:     {terminal.get('body_status')} / {terminal.get('world_disposition')}")
     click.echo(f"  publication:  {terminal.get('output_publication_status')}")
+    # Keep the recorded path and remedy visible without dumping arbitrary task errors.
+    error = record.get("error")
+    if isinstance(error, dict) and error.get("type") == "UnsupportedOverlayEntryError":
+        message = error.get("message")
+        if isinstance(message, str) and message.startswith("Unsupported "):
+            click.echo(f"  filesystem refusal: {message}")
     if outputs:
         click.echo("  outputs:")
         for name, output in outputs.items():
@@ -604,9 +701,9 @@ def _emit_trace(trace: RunTrace, *, show_events: bool, json_output: bool) -> Non
         _emit_json({"summary": trace.summary(), "events": list(trace.events)} if show_events else trace.summary())
         return
     summary = trace.summary()
-    click.echo(f"Trace {summary.get('run_id') or summary.get('execution_id') or '(unknown)'}")
+    click.echo(f"Trace {trace.run_ref or '(unknown)'}")
     for key, item in summary.items():
-        if key in {"run_id", "execution_id"}:
+        if key == "run_ref":
             continue
         click.echo(f"  {key}: {item}")
     if show_events:
@@ -623,13 +720,13 @@ def _emit_task_list(value: Any) -> None:
     if not rows:
         click.echo("No tasks.")
         return
-    click.echo(f"{'TASK':40s} {'VERSION':10s} {'STATUS':10s} IMPORT")
+    click.echo(f"{'TASK':40s} {'VERSION':10s} {'STATUS':10s} IMPLEMENTATION")
     for row in rows:
         click.echo(
             f"{str(row.get('task_id', ''))[:40]:40s} "
             f"{str(row.get('version', ''))[:10]:10s} "
             f"{str(row.get('status', ''))[:10]:10s} "
-            f"{row.get('import_path')}"
+            f"{row.get('import_path') or row.get('kind')}"
         )
 
 
@@ -649,18 +746,18 @@ def _grant_access_label(grant: Any) -> str:
     return "read-write"
 
 
-def _task_binding_grants(signature: Any) -> list[tuple[str, str]]:
+def _task_binding_grants(contract: Any) -> list[tuple[str, str]]:
     """Return ``(parameter, access)`` pairs for every per-binding GitRepo grant, in order."""
     grants: list[tuple[str, str]] = []
-    if not isinstance(signature, dict):
+    if not isinstance(contract, dict):
         return grants
-    parameters = signature.get("parameters")
+    parameters = contract.get("parameters")
     if not isinstance(parameters, list | tuple):
         return grants
     for parameter in parameters:
         if not isinstance(parameter, dict):
             continue
-        grant = parameter.get("gitrepo_grant")
+        grant = parameter.get("grant")
         if grant is None:
             continue
         name = parameter.get("name")
@@ -677,10 +774,12 @@ def _task_grant_summary_line(task: Any) -> str | None:
     falls back to the task-level may profile (``may: ReadOnly``) when there are no
     per-binding grants; returns ``None`` when neither is recorded. Rendering only.
     """
-    grants = _task_binding_grants(task.get("signature_schema") or {}) if isinstance(task, dict) else []
+    contract = task.get("contract") if isinstance(task, dict) else None
+    grants = _task_binding_grants(contract or {})
     if grants:
         return " / ".join(f"{name} {access}" for name, access in grants)
-    may = task.get("may_default") if isinstance(task, dict) else None
+    policy = contract.get("intrinsic_policy") if isinstance(contract, dict) else None
+    may = policy.get("may_default") if isinstance(policy, dict) else None
     if may:
         return f"may: {may}"
     return None
@@ -688,25 +787,29 @@ def _task_grant_summary_line(task: Any) -> str | None:
 
 def _emit_task_show(value: Any) -> None:
     description = _jsonable(value)
-    task = description.get("task") or {}
-    artifact = description.get("artifact") or {}
+    task = description["task"]
     summary = _task_grant_summary_line(task)
     if summary is not None:
         click.echo(summary)
-    click.echo(f"Task {task.get('task_id')}@{task.get('version')}")
+    contract = task["contract"]
+    policy = contract.get("intrinsic_policy") or {} if isinstance(contract, dict) else {}
+    click.echo(f"Task {task['task_id']}@{task['version']}")
     click.echo(f"  status:  {task.get('status')}")
-    click.echo(f"  import:  {task.get('import_path')}")
-    click.echo(f"  may:     {task.get('may_default')}")
-    if task.get("artifact_ref"):
+    if task.get("import_path"):
+        click.echo(f"  import:  {task['import_path']}")
+    else:
+        click.echo("  implementation: agent declaration")
+    click.echo(f"  may:     {policy.get('may_default') if isinstance(policy, dict) else None}")
+    if description.get("artifact"):
         click.echo("  artifact: present")
-    if artifact.get("docstring"):
+    docstring = contract.get("docstring") if isinstance(contract, dict) else None
+    if docstring:
         click.echo("  docstring:")
-        for line in str(artifact["docstring"]).splitlines():
+        for line in str(docstring).splitlines():
             click.echo(f"    {line}")
-    signature = task.get("signature_schema") or {}
-    if signature:
-        click.echo("  signature:")
-        for line in json.dumps(signature, indent=4, sort_keys=True, default=str).splitlines():
+    if contract:
+        click.echo("  contract:")
+        for line in json.dumps(contract, indent=4, sort_keys=True, default=str).splitlines():
             click.echo(f"    {line}")
     if description.get("artifact_error"):
         click.echo(f"  artifact_error: {description['artifact_error']}")

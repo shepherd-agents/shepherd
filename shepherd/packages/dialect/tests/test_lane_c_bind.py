@@ -1,13 +1,16 @@
-"""Lane C, LC-1: named multi-binding acquisition (``ws.bind`` / ``ws[name]``) + bind-time disjoint validation.
+"""Lane C, LC-1: named multi-binding acquisition (``ws.bind`` / ``ws[name]``) through the facade.
 
-The pure validation paths (reserved/duplicate name, outside-workspace, overlapping/nested roots) run
-everywhere — they fail closed *before* any carrier work. The workspace-backed happy path (named handles
-over a real selected binding) is macOS-gated (clonefile carrier), matching the v0.1.x support matrix.
+The binding decisions (names, root resolution and realpath normalization, containment, bind-time
+disjointness, the open check, lookup) are exercised on the component in
+``test_lane_c_named_bindings.py``. These are facade witnesses: ``ShepherdWorkspace`` hands the
+component its workspace location, its open check and a handle acquisition over its ``mg``, and
+delegates ``bind`` and ``ws[name]``. They run everywhere and fail closed *before* any carrier work,
+except the workspace-backed happy path (named handles over a real selected binding), which is
+macOS-gated (clonefile carrier), matching the v0.1.x support matrix.
 """
 
 from __future__ import annotations
 
-import os
 import sys
 from typing import TYPE_CHECKING
 
@@ -22,55 +25,81 @@ if TYPE_CHECKING:
 _macos = pytest.mark.skipif(sys.platform != "darwin", reason="clonefile carrier is macOS-only")
 
 
-def _inert_workspace(workspace_path: Path | None) -> ShepherdWorkspace:
+def _inert_workspace(workspace_path: Path) -> ShepherdWorkspace:
     """An ``ShepherdWorkspace`` with an inert ``mg`` — enough for the pre-carrier validation paths,
-    which all fail closed before ``named_subroot_git_repo`` touches the substrate."""
+    which all fail closed before ``named_subroot_git_repo`` touches the substrate.
+
+    A bind that passes every check still raises ``WorkspaceControlError`` here, from the inert
+    ``mg`` inside ``named_subroot_git_repo``; every refusal test must therefore ``match=`` its own
+    message, or a removed check goes unnoticed."""
     return ShepherdWorkspace(object(), workspace_path=workspace_path)
 
 
-# --- bind-time validation (cross-platform; fails closed before any carrier work) -----------------
-
-
-def test_reserved_and_empty_binding_names_fail_closed(tmp_path: Path) -> None:
-    ws = _inert_workspace(tmp_path)
-    with pytest.raises(WorkspaceControlError):
-        ws.bind(root="backend", name="workspace")  # reserved: the selected-binding name
-    with pytest.raises(WorkspaceControlError):
-        ws.bind(root="backend", name="")
-
-
-def test_duplicate_binding_name_fails_closed(tmp_path: Path) -> None:
-    ws = _inert_workspace(tmp_path)
-    ws._bound_roots["backend"] = os.path.realpath(str(tmp_path / "backend"))
-    with pytest.raises(WorkspaceControlError):
-        ws.bind(root="other", name="backend")
+# --- facade wiring that fails closed before any carrier work (cross-platform) ---------------------
 
 
 def test_bind_root_outside_workspace_fails_closed(tmp_path: Path) -> None:
     ws = _inert_workspace(tmp_path)
-    with pytest.raises(WorkspaceControlError):
+    with pytest.raises(WorkspaceControlError, match="outside the workspace"):
         ws.bind(root="/etc", name="etc")
-
-
-def test_nested_and_identical_roots_fail_at_bind_time(tmp_path: Path) -> None:
-    ws = _inert_workspace(tmp_path)
-    ws._bound_roots["backend"] = os.path.realpath(str(tmp_path / "backend"))
-    with pytest.raises(WorkspaceControlError):
-        ws.bind(root="backend/vendor", name="vendor")  # nested child = sub-root = Tier-3
-    with pytest.raises(WorkspaceControlError):
-        ws.bind(root="backend", name="backend2")  # identical root
-
-
-def test_relative_root_requires_workspace_path() -> None:
-    ws = _inert_workspace(None)
-    with pytest.raises(WorkspaceControlError):
-        ws.bind(root="backend", name="backend")
 
 
 def test_unknown_getitem_fails_closed(tmp_path: Path) -> None:
     ws = _inert_workspace(tmp_path)
-    with pytest.raises(WorkspaceControlError):
+    with pytest.raises(WorkspaceControlError, match="no bound GitRepo named"):
         _ = ws["nope"]
+
+
+# --- bind/lookup semantics that need a hydrated handle but no carrier ----------------------------
+
+
+def _hydrating_workspace(workspace_path: Path) -> ShepherdWorkspace:
+    """An ``ShepherdWorkspace`` whose ``mg`` answers only what ``named_subroot_git_repo`` reads, so a
+    real ``bind`` completes (root recorded, handle returned) without any carrier or preparation."""
+    from types import SimpleNamespace
+
+    class HydratingCore:
+        def world_oid(self) -> str:
+            return "world-1"
+
+        def read_selected_binding_revision_with_head(self, binding: str) -> SimpleNamespace:
+            return SimpleNamespace(binding=binding, store_id="store-1", resource_id="resource-1", head="head-1")
+
+        def deactivate(self) -> None:
+            return None
+
+    return ShepherdWorkspace(HydratingCore(), workspace_path=workspace_path)
+
+
+def test_bind_hydrates_the_handle_over_the_workspace_and_serves_it_by_name(tmp_path: Path) -> None:
+    from shepherd_runtime.nucleus import GitRepoBasis
+
+    (tmp_path / "backend").mkdir()
+    ws = _hydrating_workspace(tmp_path)
+
+    backend = ws.bind(root="backend", name="backend")  # relative: resolved against the facade's location
+
+    # the handle is acquired over this workspace's `mg` (the selected basis) under the bound name
+    assert backend.binding == "backend"
+    assert backend.basis == GitRepoBasis(
+        world_oid="world-1", store_id="store-1", resource_id="resource-1", head="head-1"
+    )
+    assert backend.authority == frozenset({"read", "write"})
+    assert ws["backend"] is backend
+
+
+def test_bind_and_lookup_are_refused_on_a_closed_workspace(tmp_path: Path) -> None:
+    (tmp_path / "backend").mkdir()
+    (tmp_path / "docs").mkdir()
+    ws = _hydrating_workspace(tmp_path)
+    ws.bind(root="backend", name="backend")
+    ws.close()
+
+    with pytest.raises(WorkspaceControlError, match=r"facade is closed.*reacquire"):
+        ws.bind(root="docs", name="docs")
+    # a name bound before close is not served after it either
+    with pytest.raises(WorkspaceControlError, match=r"facade is closed.*reacquire"):
+        _ = ws["backend"]
 
 
 # --- workspace-backed happy path (macOS: clonefile carrier) --------------------------------------
@@ -133,8 +162,6 @@ def test_bind_two_disjoint_subroots_returns_named_handles(tmp_path: Path) -> Non
         assert docs.authority == frozenset({"read", "write"})
         # whole-workspace custody ⇒ shared basis; the *name* + recorded root distinguish the view
         assert docs.basis == backend.basis
-        # the workspace records name -> realpath(root) (the binding_roots map LC-2/LC-3 consume)
-        assert ws._bound_roots["backend"] == os.path.realpath(str(ws.workspace_path / "backend"))
         # ws[name] round-trips to the exact handle
         assert ws["docs"] is docs
         assert ws["backend"] is backend

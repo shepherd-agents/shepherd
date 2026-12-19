@@ -40,7 +40,7 @@ class _MockProvider:
         prompt: str,
         binding: Any,
         runtime: Any,
-        hooks: dict | None = None,
+        hooks: dict[Any, Any] | None = None,
     ) -> Any:
         """Mock execution that returns a placeholder result."""
         from shepherd_core.types import ExecutionResult

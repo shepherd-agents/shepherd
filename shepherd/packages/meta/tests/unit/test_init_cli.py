@@ -149,9 +149,15 @@ def test_workspace_init_creates_git_and_vcscore_workspace(tmp_path: Path) -> Non
 
     assert result.exit_code == 0, result.output
     assert (root / ".git").exists()
-    assert (root / ".vcscore").exists()
+    from shepherd_dialect.host_bootstrap import workspace_repository
+
+    assert not (root / ".vcscore").exists()
+    repository = workspace_repository(root)
+    assert not repository.is_relative_to(root)
+    assert repository.parent.name in result.output
+    assert (repository / "identity.json").is_file()
     assert "Initialized Shepherd workspace" in result.output
-    assert "sp demo write quickstart" in result.output
+    assert "shepherd demo write quickstart" in result.output
 
 
 def test_pyproject_exposes_sp_and_shepherd_scripts() -> None:

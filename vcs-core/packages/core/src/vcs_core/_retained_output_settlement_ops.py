@@ -8,13 +8,13 @@ from vcs_core._errors import InvalidRepositoryStateError
 from vcs_core._retained_output_selection import (
     _recover_current_parent_retained_selection,
     _recover_published_retained_selection,
-    _settlement_operation_id,
 )
 from vcs_core._retained_output_settlement import (
     read_retained_output_settlement,
     retained_output_settlement_ref,
     write_retained_output_settlement,
 )
+from vcs_core._retained_selection_world import _settlement_operation_id
 from vcs_core._vcscore_seal import (
     ValidatedRetainedWorkspace,
     _scope_selector,

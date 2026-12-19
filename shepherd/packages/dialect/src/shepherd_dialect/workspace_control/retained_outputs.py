@@ -9,7 +9,10 @@ from shepherd_dialect.workspace_control.errors import WorkspaceControlError
 from shepherd_dialect.workspace_control.run_outputs import RunOutput
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from shepherd2.schemas.run_outputs import RunOutputRef
+    from vcs_core.runtime_api import VcsCore
     from vcs_core.types import RetainedWorkspaceHandle, ScopeInfo
 
 
@@ -42,9 +45,12 @@ def _validated_retained_run_output_settlement_request(
         raise WorkspaceControlError("run-output settlement currently requires a tree materialization")
     identity = ref.identity
     parent = _live_parent_scope_for_run_output(workspace.mg, ref)
+    current = output._validated_current_output("settlement")
+    if current.state != "unconsumed":
+        raise WorkspaceControlError(f"run-output settlement requires an unconsumed output; got {current.state!r}")
     return _RetainedRunOutputSettlementRequest(
-        output=ref,
-        handle=_retained_workspace_handle_for_run_output(ref),
+        output=current.ref,
+        handle=_retained_workspace_handle_for_run_output(current.ref),
         parent=parent,
         binding=identity.binding,
     )
@@ -75,15 +81,21 @@ def _retained_workspace_handle_for_run_output(output: RunOutputRef) -> RetainedW
     )
 
 
-def _live_parent_scope_for_run_output(mg: Any, output: RunOutputRef) -> ScopeInfo:
+def _scope_lookup(mg: VcsCore) -> Callable[[str], ScopeInfo | None] | None:
+    # VcsCore returns ScopeInfo; absent lookup remains supported for read-only doubles.
+    lookup: Callable[[str], ScopeInfo | None] | None = getattr(mg, "lookup_scope", None)
+    return lookup if callable(lookup) else None
+
+
+def _live_parent_scope_for_run_output(mg: VcsCore, output: RunOutputRef) -> ScopeInfo:
     identity = output.identity
-    ground = getattr(mg, "ground", None)
+    ground: ScopeInfo | None = getattr(mg, "ground", None)
     if ground is not None and identity.parent_ref == getattr(ground, "ref", None):
         if identity.parent_scope_name != getattr(ground, "name", None) or identity.parent_scope_instance_id is not None:
             raise WorkspaceControlError("run-output parent identity disagrees with workspace ground scope")
         return ground
 
-    lookup_scope = getattr(mg, "lookup_scope", None)
+    lookup_scope = _scope_lookup(mg)
     parent = lookup_scope(identity.parent_scope_name) if callable(lookup_scope) else None
     if (
         parent is not None

@@ -33,7 +33,8 @@ def tell(effect: Tell) -> None | Awaitable[None]:
     context = active_task_run()
     if context is not None and context.is_async:
         return async_tell(effect)
-    return sync_tell(effect)
+    sync_tell(effect)
+    return None
 
 
 __all__ = ["ask", "tell"]

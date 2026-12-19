@@ -8,7 +8,7 @@ risk is N bespoke accelerators with subtly different fail-closed semantics:
   missing accelerator   -> the caller falls back to full recompute (correct, slow)
   corrupt accelerator   -> fail closed (raise); never silently fall back
   durable across procs  -> persisted + cheaply loadable; a fresh process's first
-                           query is O(delta), never O(total history)
+                           index read is bounded; complete authority discovery can require O(history)
   CAS-bound advance     -> a record written but not CAS-committed is inert; the
                            prior generation stays authoritative
   concurrent advance    -> one winner; the loser re-folds onto the new base or rebuilds
@@ -47,16 +47,17 @@ AcceleratorStatus = Literal["fresh", "stale", "missing", "corrupt"]
 # Which staleness direction a customer's *read* tolerates.
 ReadSafety = Literal["superset", "exact"]
 # How a customer orders its accelerator write relative to the authoritative write.
-CrashLagOrdering = Literal["index-leads", "authority-leads", "atomic"]
+CrashLagOrdering = Literal["index-leads", "authority-leads", "atomic", "co-write"]
 
 # A declared contract must pair a read-safety direction with a crash-lag ordering that actually
 # produces it, so the policy cannot drift back into prose-only territory: index-leads over-reports
-# (superset); an atomic co-write is both-or-neither (exact); authority-leads never over-reports
-# (exact, via the consumer's fail-closed / re-verify). Any other pairing is incoherent.
+# (superset); genuinely atomic storage commits both-or-neither; a co-write requires
+# read-side authority verification under ownership. Authority-leads also requires re-verification.
 _LEGAL_DERIVED_VIEW_PAIRINGS = frozenset(
     {
         ("superset", "index-leads"),
         ("exact", "atomic"),
+        ("exact", "co-write"),
         ("exact", "authority-leads"),
     }
 )
@@ -94,15 +95,10 @@ class DerivedViewContract:
         (tombstone after the ref is deleted), so a crash in either window leaves a
         SUPERSET. ``"authority-leads"`` is the mirror, for callers that must never
         over-report. (Pairs with ``read_safety``: ``index-leads`` ⇒ ``superset``.)
-        ``"atomic"`` (co-write) — the accelerator ref-move rides the **same**
-        ``git update-ref --stdin`` transaction as the authority write, so a crash
-        commits both or neither and the index is never out of step with authority
-        for any mutation routed through that path. This is strictly stronger than
-        ``index-leads``: it pairs with ``read_safety="exact"`` (no superset / no
-        read-side reconciliation). The "exact" guarantee holds only within the
-        closed set of writers routed through the co-write; out-of-model writers are
-        reconciled by fsck/recovery, and missing→fallback / corrupt→fail-closed
-        still resolve to the conservative direction for the consumer.
+        ``"atomic"`` requires a substrate that actually commits authority and view
+        together. Git multi-ref writes do not establish this guarantee.
+        ``"co-write"`` batches the moves but permits partial failure; exact consumers
+        must derive completeness from authority under coordinated writer exclusion.
     """
 
     read_safety: ReadSafety
@@ -113,7 +109,7 @@ class DerivedViewContract:
         if (self.read_safety, self.crash_lag) not in _LEGAL_DERIVED_VIEW_PAIRINGS:
             raise ValueError(
                 f"incoherent DerivedViewContract: read_safety={self.read_safety!r} with "
-                f"crash_lag={self.crash_lag!r} (legal: superset/index-leads, exact/atomic, "
+                f"crash_lag={self.crash_lag!r} (legal: superset/index-leads, exact/atomic, exact/co-write, "
                 "exact/authority-leads)"
             )
 

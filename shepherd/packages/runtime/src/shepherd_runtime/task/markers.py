@@ -1,4 +1,4 @@
-"""Runtime-owned field markers for task definition."""
+"""Task field markers, with canonical input metadata owned by shepherd-core."""
 
 from __future__ import annotations
 
@@ -8,41 +8,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, TypeVar
 
 from pydantic import Field as PydanticField
+from shepherd_core._infer import Infer, Input, InputMarker, _InferMarker
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
 T = TypeVar("T")
-
-
-class _InferMarker:
-    """Metadata marker indicating a field can be inferred from context."""
-
-    def __call__(self, typ: type[T]) -> type[T]:
-        """Wrap a type as inferable: ``Infer(str)`` -> ``Annotated[str, _InferMarker()]``."""
-        return Annotated[typ, _InferMarker()]  # type: ignore[return-value]
-
-    def __repr__(self) -> str:
-        return "Infer"
-
-
-Infer = _InferMarker()
-
-
-@dataclass(frozen=True, kw_only=True)
-class InputMarker:
-    """Marker indicating a field is a task input.
-
-    The nucleus stores this marker opaquely on `Annotated[T, InputMarker(...)]`
-    parameters so meta-tasks, autoconfig, and prompt construction can read
-    the per-input metadata. The nucleus does not interpret `description` or
-    `infer` semantics; downstream consumers do.
-
-    See ``docs/design/proposed/260505-plans/DECISIONS.md`` D1.
-    """
-
-    description: str = ""
-    infer: bool = False
 
 
 @dataclass(frozen=True)
@@ -55,25 +26,6 @@ class ContextMarker:
     """Marker indicating a field is an execution context."""
 
     inner_type: type[Any]
-
-
-class Input:
-    """Mark a type as a task input.
-
-    Supports both call syntax and bracket syntax::
-
-        class MyTask(BaseModel):
-            query: Input[str]
-            query: Input(str)
-    """
-
-    def __class_getitem__(cls, typ: type[T]) -> type[T]:
-        """Bracket syntax: ``Input[str]``."""
-        return Annotated[typ, InputMarker()]  # type: ignore[return-value]
-
-    def __new__(cls, typ: type[T], *, infer: bool = False) -> type[T]:  # type: ignore[misc]
-        """Call syntax: ``Input(str)``."""
-        return Annotated[typ, InputMarker(infer=infer)]  # type: ignore[return-value]
 
 
 class Output:

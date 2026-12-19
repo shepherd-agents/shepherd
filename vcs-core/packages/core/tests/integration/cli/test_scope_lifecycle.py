@@ -387,17 +387,28 @@ def test_archive_orphaned_scopes_does_not_archive_registry_live_scope(tmp_path: 
     assert VcsCore.from_config(str(tmp_path)).store.ref_exists(entry.ref)
 
 
-def test_status_does_not_report_registry_live_scope_as_orphaned(tmp_path: Path) -> None:
+def test_status_does_not_report_registry_live_scope_as_orphaned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     runner = CliRunner()
     _init(runner, tmp_path)
     branch = runner.invoke(main, ["branch", "task"])
     assert branch.exit_code == 0, branch.output
 
+    def unexpected_restore(*args: object, **kwargs: object) -> None:
+        pytest.fail("An inert view must not restore a live execution scope.")
+
+    before = _scope_registry_entry(tmp_path, "task")
+    monkeypatch.setattr(VcsCore, "restore_scope", unexpected_restore)
     result = runner.invoke(main, ["status"])
 
     assert result.exit_code == 0, result.output
     assert "Recovery:" not in result.output
     assert "orphan" not in result.output.lower()
+    preview = runner.invoke(main, ["push", "--dry-run"])
+    assert preview.exit_code == 1
+    assert "Live scope 'task'" in preview.output
+    assert _scope_registry_entry(tmp_path, "task") == before
 
 
 def test_status_reports_orphaned_operations(tmp_path: Path) -> None:
@@ -516,7 +527,7 @@ def test_status_reports_materialization_recovery(tmp_path: Path) -> None:
     assert "run-status-materialization" in result.output
 
 
-def test_activate_recover_repairs_corrupt_materialization_state(tmp_path: Path) -> None:
+def test_activate_recover_preserves_corrupt_materialization_state(tmp_path: Path) -> None:
     runner = CliRunner()
     _init(runner, tmp_path)
     repo_path = tmp_path / ".vcscore"
@@ -525,13 +536,13 @@ def test_activate_recover_repairs_corrupt_materialization_state(tmp_path: Path) 
 
     result = runner.invoke(main, ["activate", "--recover", "repair", str(tmp_path)])
 
-    assert result.exit_code == 0, result.output
-    assert "Repository validated." in result.output
-    assert not (repo_path / "dirty").exists()
-    assert not (repo_path / "materialization-run.json").exists()
+    assert result.exit_code != 0
+    assert "original versioned run ledger" in result.output
+    assert (repo_path / "dirty").read_text() == "{not json"
+    assert (repo_path / "materialization-run.json").read_text() == "{not json"
 
 
-def test_recover_materialization_cli_clears_run_only_ledger(tmp_path: Path) -> None:
+def test_recover_materialization_cli_preserves_unbound_filesystem_run(tmp_path: Path) -> None:
     runner = CliRunner()
     _init(runner, tmp_path)
     mg = VcsCore.from_config(str(tmp_path))
@@ -547,10 +558,10 @@ def test_recover_materialization_cli_clears_run_only_ledger(tmp_path: Path) -> N
 
     result = runner.invoke(main, ["recover-materialization", "--mode", "repair", str(tmp_path)])
 
-    assert result.exit_code == 0, result.output
-    assert "Materialization recovery completed (repair)." in result.output
-    assert "Cleared materialization run ledger." in result.output
-    assert not (tmp_path / ".vcscore" / "materialization-run.json").exists()
+    assert result.exit_code != 0
+    assert isinstance(result.exception, SystemExit)
+    assert "Unbound old-format filesystem" in result.output
+    assert (tmp_path / ".vcscore" / "materialization-run.json").exists()
 
 
 def test_archive_orphaned_operations_cli(tmp_path: Path) -> None:

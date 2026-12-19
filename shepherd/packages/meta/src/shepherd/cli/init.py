@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 from typing import Literal
 
@@ -35,6 +34,9 @@ WorkspaceBackendOption = Literal["auto", "clonefile", "fuse", "kernel", "copy"]
     show_default=True,
     help="Initialize a Git repository when PATH is not already inside one.",
 )
+@click.option("--resume", help="Resume exactly this incomplete workspace setup ID.")
+@click.option("--fresh-after", metavar="OLD_ID", help="Start independent history in a verified replacement checkout.")
+@click.option("--retire-setup", metavar="ID", help="Release the exact incomplete setup and preserve its evidence.")
 @click.pass_context
 def init(
     ctx: click.Context,
@@ -42,95 +44,76 @@ def init(
     backend: WorkspaceBackendOption,
     adopt: WorkspaceAdoptMode,
     init_git: bool,
+    resume: str | None,
+    fresh_after: str | None,
+    retire_setup: str | None,
 ) -> None:
     """Initialize PATH as a Shepherd workspace.
 
-    This creates or reuses ``.vcscore`` in PATH, validates the workspace-control
+    This creates or reuses a private installation outside PATH, validates the workspace-control
     substrate, and leaves ordinary Git history untouched. Use
     ``sp package init NAME`` for package scaffolding.
     """
+    if retire_setup is not None:
+        from shepherd_dialect.host_bootstrap import retire_incomplete_setup as retire
+
+        if any(
+            ctx.get_parameter_source(key) is ParameterSource.COMMANDLINE
+            for key in ("path", "backend", "adopt", "init_git", "resume", "fresh_after")
+        ):
+            raise click.UsageError("Use init --retire-setup ID without a path or setup options.")
+        try:
+            retire(retire_setup)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        click.echo(f"Retired incomplete setup {retire_setup}. Preserved the partial history.")
+        return
     workspace = path.expanduser().resolve()
     if not workspace.exists():
         raise click.ClickException(f"{workspace} does not exist")
     if not workspace.is_dir():
         raise click.ClickException(f"{workspace} is not a directory")
 
-    git_state = _ensure_git_workspace(workspace, init_git=init_git)
-    vcscore_state, adopted_count = _initialize_vcscore(
-        workspace,
-        adopt=adopt,
-        explicit_adopt=ctx.get_parameter_source("adopt") is ParameterSource.COMMANDLINE,
-    )
-    _validate_workspace(workspace, backend=backend)
-
-    click.echo(f"Initialized Shepherd workspace: {workspace}")
-    click.echo(f"  git:      {git_state}")
-    click.echo(f"  vcscore:  {vcscore_state}")
-    click.echo(f"  backend:  {backend}")
-    if adopt == "none":
-        click.echo("  adoption: none")
-    else:
-        click.echo(f"  adoption: {adopt} ({adopted_count} filesystem change(s))")
-    click.echo()
-    click.echo("Next:")
-    click.echo("  sp demo write quickstart > quickstart_demo.py")
-    click.echo("  python quickstart_demo.py")
-    click.echo("  sp run list")
-
-
-def _ensure_git_workspace(workspace: Path, *, init_git: bool) -> str:
-    git_root = _git_root(workspace)
-    if git_root is not None:
-        return f"existing ({git_root})"
-    if not init_git:
-        raise click.ClickException(
-            f"{workspace} is not inside a Git repository. Run `git init` first or pass `--init-git`."
-        )
-
-    result = subprocess.run(
-        ["git", "init"],
-        cwd=workspace,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if result.returncode != 0:
-        detail = result.stderr.strip() or result.stdout.strip() or "git init failed"
-        raise click.ClickException(detail)
-    return "initialized"
-
-
-def _git_root(workspace: Path) -> Path | None:
-    result = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"],
-        cwd=workspace,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if result.returncode != 0:
-        return None
-    raw = result.stdout.strip()
-    if not raw:
-        return None
-    return Path(raw).resolve()
-
-
-def _initialize_vcscore(
-    workspace: Path,
-    *,
-    adopt: WorkspaceAdoptMode,
-    explicit_adopt: bool,
-) -> tuple[str, int]:
-    # Route store bootstrap through the dialect integration home; the meta
-    # package imports no vcs-core surface directly (test_d2_boundary).
     from shepherd_dialect import WorkspaceInitError, initialize_workspace
 
     try:
-        result = initialize_workspace(workspace, adopt=adopt, explicit_adopt=explicit_adopt)
+        result = initialize_workspace(
+            workspace,
+            adopt=adopt,
+            explicit_adopt=ctx.get_parameter_source("adopt") is ParameterSource.COMMANDLINE,
+            init_git=init_git,
+            require_git=True,
+            resume=resume,
+            fresh_after=fresh_after,
+        )
     except WorkspaceInitError as exc:
         raise click.ClickException(str(exc)) from exc
-    return result.status, result.adopted_count
+    if result.adoption and not result.already_initialized:
+        _validate_workspace(workspace, backend=backend)
+
+    click.echo(f"Initialized Shepherd workspace: {workspace}")
+    click.echo(f"  git:      {'initialized' if result.git_created else 'existing'}")
+    click.echo(f"  vcscore:  {result.status} ({result.workspace_id})")
+    click.echo(f"  history:  {result.location} (survives project deletion)")
+    click.echo(f"  backend:  {backend}")
+    if not result.adoption:
+        click.echo("  adoption: none. Existing files are not saved. Use a fresh project to adopt them.")
+    elif result.already_initialized:
+        click.echo(f"  adoption: existing {result.adoption} baseline, no new adoption")
+    else:
+        click.echo(f"  adoption: {result.adoption} ({result.adopted_count} filesystem change(s))")
+    click.echo(f"Inspect with shepherd workspace info {result.workspace_id}")
+    click.echo()
+    if not result.adoption:
+        return
+    click.echo("For a portable proposal, run a demo you saved before initialization:")
+    click.echo("  shepherd doctor")
+    click.echo("  python demo.py")
+    click.echo("Or run the demo directly without adding files:")
+    click.echo("  shepherd demo write quickstart | python -")
+    click.echo("  shepherd run changeset --latest")
+    click.echo("For managed Python tasks, use shepherd runtime install and shepherd doctor python.")
+    click.echo("For the Claude CLI, use shepherd doctor claude.")
 
 
 def _validate_workspace(workspace: Path, *, backend: WorkspaceBackendOption) -> None:

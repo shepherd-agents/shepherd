@@ -20,6 +20,7 @@ from typing import Any
 import pygit2
 
 from vcs_core._errors import InvalidRepositoryStateError
+from vcs_core._publication_ownership import publication_writer_fds
 from vcs_core._pygit2_helpers import require_blob, require_commit
 from vcs_core._world_types import canonical_bytes, canonical_digest, load_canonical_json
 from vcs_core.git_store import create_commit_with_recovery, insert_tree_entry
@@ -91,7 +92,9 @@ def cas_update_ref(repo: pygit2.Repository, ref: str, new_oid: str, *, expected_
         raise InvalidRepositoryStateError(f"invalid record ref name: {ref!r}")
     cmd = ["git", "update-ref", ref, new_oid, expected_oid or ""]
     try:
-        result = subprocess.run(cmd, cwd=repo.path, capture_output=True, check=False, text=True)
+        result = subprocess.run(
+            cmd, pass_fds=publication_writer_fds(), cwd=repo.path, capture_output=True, check=False, text=True
+        )
     except OSError as exc:
         raise InvalidRepositoryStateError(f"failed to update ref {ref!r}: {exc}") from exc
     if result.returncode == 0:

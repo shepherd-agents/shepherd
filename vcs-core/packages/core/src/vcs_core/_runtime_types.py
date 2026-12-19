@@ -2,11 +2,60 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from vcs_core._workspace_files import WorkspaceFileInput
     from vcs_core.types import ScopeInfo
+
+
+@dataclass(frozen=True)
+class SealRequest:
+    """Execution-only ownership marker, distinct from caller-provided JSON."""
+
+    owner: str
+    parent: str
+
+    checkout: WorkspaceFileInput | None = None
+    evidence: Callable[[], dict[str, object]] | None = None
+
+    def to_metadata(self, creation: str) -> dict[str, object]:
+        result: dict[str, object] = {"owner": self.owner, "parent": self.parent, "creation": creation}
+        if self.checkout is not None:
+            from vcs_core._regular_file import digest
+            from vcs_core._workspace_checkout import CheckoutRequirement
+
+            if self.checkout.permissions is None or self.checkout.local is None:
+                raise ValueError("Missing local checkout permissions or bytes")
+            result["checkout"] = CheckoutRequirement(
+                self.checkout.path, digest(self.checkout.local), self.checkout.permissions, self.checkout.attachment_id
+            ).to_json()
+        return result
+
+
+@dataclass(frozen=True)
+class SealEvidence:
+    """Detached JSON for the operation completion, available before starting the seal."""
+
+    payload: dict[str, object]
+
+    @classmethod
+    def capture(cls, value: object) -> SealEvidence:
+        from vcs_core._world_types import compact_json_bytes
+
+        if not isinstance(value, dict) or not value:
+            raise ValueError("Expected a nonempty seal evidence object.")
+        data = compact_json_bytes(value)
+        if len(data) > 256 * 1024:
+            raise ValueError("Seal evidence exceeds 256 KiB.")
+        payload = json.loads(data)
+        if payload != value:
+            raise ValueError("Seal evidence must round-trip as JSON.")
+        return cls(payload)
 
 
 @dataclass(frozen=True)

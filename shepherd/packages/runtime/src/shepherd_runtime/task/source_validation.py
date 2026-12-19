@@ -14,11 +14,11 @@ __all__ = [
 
 
 class SourceValidationError(Exception):
-    """Raised when source code fails security validation."""
+    """Raised when task source fails the advisory syntax checks."""
 
     def __init__(self, violations: list[str]) -> None:
         self.violations = violations
-        super().__init__(f"Source validation failed: {violations}")
+        super().__init__(f"Advisory task source checks failed: {violations}")
 
 
 FORBIDDEN_IMPORTS = frozenset(
@@ -75,7 +75,7 @@ FORBIDDEN_ATTRIBUTES = frozenset(
 
 
 def validate_task_source(source: str, *, strict: bool = True) -> list[str]:
-    """Validate task source code for dangerous patterns."""
+    """Report selected syntax patterns. A clean result cannot establish that code is safe to run."""
     violations = []
 
     try:

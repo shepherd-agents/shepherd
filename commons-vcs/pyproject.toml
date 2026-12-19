@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Shared content-addressed graph kernel for profile-owned version-control semantics"
 license = { text = "MIT" }
 readme = "README.md"
-requires-python = ">=3.10.0,<4.0.0"
+requires-python = ">=3.11,<4.0.0"
 dependencies = []
 
 [project.optional-dependencies]
@@ -32,6 +32,7 @@ packages = ["src/commons_vcs"]
 [tool.pytest.ini_options]
 addopts = "--strict-markers --strict-config --durations=5"
 testpaths = ["tests"]
+pythonpath = ["tests"]  # `commons_support` helpers, without a conftest sys.path insertion
 markers = [
     "slow: marks tests as slow (>1s execution time)",
     "integration: marks tests requiring external resources or network",

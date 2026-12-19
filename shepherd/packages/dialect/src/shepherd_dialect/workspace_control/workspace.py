@@ -2,52 +2,50 @@
 
 from __future__ import annotations
 
-import ast
-import importlib
-import inspect
+import json
 import logging
 import os
-import sys
-import tempfile
-import textwrap
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NoReturn, Protocol, Self, get_type_hints
+from functools import partial
+from pathlib import Path
+from threading import RLock
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NoReturn, Protocol, Self
 
-from shepherd2.schemas.execution import execution_id_for
 from vcs_core import InvalidRepositoryStateError, terminate_as_interrupt
-from vcs_core.runtime_api import native_jail_available
-from vcs_core.runtime_substrate import TaskTraceSubstrateDriver, resolve_task_id
+from vcs_core.runtime_api import VcsCore, native_jail_available
 
 from shepherd_dialect.confinement import BindingRootGrant
-from shepherd_dialect.trace import VCSCORE_DOMAIN
 from shepherd_dialect.workspace_control._confined_task_executor import (
     ConfinedBindingAuthority,
     ConfinedProcessTaskExecutorDescriptor,
-    ConfinedRootTaskProvider,
     ConfinedTaskExecutionError,
 )
-from shepherd_dialect.workspace_control.authority_declarations import (
-    AuthorityDeclarationError,
-    compile_gitrepo_grant_from_annotation,
-    compile_gitrepo_grant_from_ast_annotation,
-    gitrepo_grant_spelling,
-    gitrepo_grant_spelling_from_ast,
-    raw_annotation_looks_like_authority,
+from shepherd_dialect.workspace_control._interruption import (
+    _NucleusAuthorityRunExecutionError,
+    _NucleusRetainedRunExecutionError,
+    _NucleusRunExecutionError,
+    _RetainedRunInterruption,
+    _RetainedRunProgress,
+    enter_retained_admission,
 )
-from shepherd_dialect.workspace_control.drivers import (
-    TASK_ARTIFACT_RESOURCE_ID,
-    TASK_ARTIFACT_STORE_ID,
-    ShepherdRunLedgerDriver,
-    ShepherdTaskArtifactDriver,
-    ShepherdTaskLedgerDriver,
-    mint_ledger_write_authority,
+from shepherd_dialect.workspace_control.completion import (
+    RetainedCompletion,
+    completion_evidence,
+    output_publication_error,
+    repair_seal,
+    run_trace_payload,
+    workspace_control_trace_ref,
 )
-from shepherd_dialect.workspace_control.errors import WorkspaceControlError
+from shepherd_dialect.workspace_control.drivers import mint_ledger_write_authority
+from shepherd_dialect.workspace_control.errors import (
+    RunStartError,
+    TaskNotFoundError,
+    TaskRegistrationError,
+    WorkspaceControlError,
+)
+from shepherd_dialect.workspace_control.gitrepo_handles import named_subroot_git_repo
 from shepherd_dialect.workspace_control.identities import (
     GENERATED_MODULE_PREFIX,
     RunRef,
@@ -62,21 +60,18 @@ from shepherd_dialect.workspace_control.identities import (
     coerce_task_ref,
 )
 from shepherd_dialect.workspace_control.input_refs import (
-    RunArtifactInputRef,
     build_run_args_payload,
-    iter_run_artifact_input_refs,
     validate_run_artifact_input_refs,
 )
 from shepherd_dialect.workspace_control.may import (
-    DEFAULT_WORKSPACE_MAY_PROFILE,
     MayProfileError,
     WorkspaceAuthorityDecision,
     canonical_may_profile_name,
     resolve_workspace_authority_decision,
 )
+from shepherd_dialect.workspace_control.named_bindings import NamedBindings
+from shepherd_dialect.workspace_control.prepared_contracts import PreparedTaskContract
 from shepherd_dialect.workspace_control.queries import (
-    TASK_ARTIFACT_BINDING,
-    TASK_ARTIFACT_SCHEMA,
     TASK_LEDGER_BINDING,
     TASK_LEDGER_SCHEMA,
     get_run,
@@ -101,19 +96,17 @@ from shepherd_dialect.workspace_control.run_ledger import (
     RunLedgerPublishError,
     append_resolution,
     canonical_digest,
+    complete_interrupted_run,
     publish_run_record,
     publish_terminal_run_record,
     run_ledger_payload,
+    seal_owner_key,
     utc_now,
 )
 from shepherd_dialect.workspace_control.run_outputs import RunOutput
 from shepherd_dialect.workspace_control.runtime_provider import (
-    CLAUDE_WORKSPACE_INPUT_DIR,
-    ClaudeWorkspaceRuntimeProvider,
     RuntimeProviderTaskExecutorDescriptor,
-    StaticWorkspaceRuntimeProvider,
     WorkspaceRunRuntimePlan,
-    WorkspaceRuntimeInputArtifact,
     WorkspaceRuntimePlanError,
     resolve_workspace_run_runtime_plan,
 )
@@ -133,17 +126,27 @@ from shepherd_dialect.workspace_control.schemas import (
     RunRetainedCustody,
     RunSummary,
     RunTerminalization,
-    TaskArtifactLock,
-    TaskArtifactRef,
-    TaskDefinitionVersion,
-    TaskDependencyLock,
     TaskExecutionRecord,
     TaskResolutionRecord,
     TaskSummary,
     TraceRef,
-    run_can_produce_source_identity,
-    run_has_published_workspace_output,
     run_trace_terminal_status,
+)
+from shepherd_dialect.workspace_control.session import (
+    Execution,
+    Inspection,
+    Maintenance,
+    SessionOwner,
+    control_core,
+    execution_core,
+)
+from shepherd_dialect.workspace_control.task_resolution import resolve_task_graph, select_task
+from shepherd_dialect.workspace_control.task_sources import (
+    _default_task_id,
+    _join_bindings_to_grants,
+    _single_binding_handle_authority_contract,
+    _workspace_gitrepo_grant_from_contract,
+    _workspace_gitrepo_grants_by_param_contract,
 )
 from shepherd_dialect.workspace_control.workspace_authority import (
     WORKSPACE_FILESYSTEM_AUTHORITY_BINDING_ROOTS,
@@ -154,17 +157,27 @@ from shepherd_dialect.workspace_control.workspace_authority import (
 )
 
 if TYPE_CHECKING:
+    from contextlib import ExitStack
     from types import TracebackType
 
     from shepherd_runtime.nucleus import GitRepo
     from vcs_core.runtime_api import AuthorityDecision
+    from vcs_core.spi import RawFilePut
     from vcs_core.types import RetainedOutputSelectionResult, RetainedOutputSettlementResult
 
     from shepherd_dialect.runtime_options import RuntimeOptions
+    from shepherd_dialect.workspace_control.agent_spec import AgentSpec
     from shepherd_dialect.workspace_control.changesets import Changeset
+    from shepherd_dialect.workspace_control.edit_source import EditSource
     from shepherd_dialect.workspace_control.flow_context import FlowRunContext
+    from shepherd_dialect.workspace_control.prepared_task_records import PreparedTaskLock, PreparedTaskVersion
+    from shepherd_dialect.workspace_control.registration import RegistrationPreparationOwner
+    from shepherd_dialect.workspace_control.registration_host import RegistrationHost
+    from shepherd_dialect.workspace_control.registration_records import RegistrationReceipt
     from shepherd_dialect.workspace_control.run_handles import WorkspaceRun
+    from shepherd_dialect.workspace_control.task_contracts import CompiledTaskContract
     from shepherd_dialect.workspace_control.task_handles import WorkspaceTask
+    from shepherd_dialect.workspace_control.text_edits import TextEdit
 
 JsonObject = dict[str, object]
 LaunchSurfaceValue = Literal["python", "cli", "model_tool", "sdk", "operator"]
@@ -192,35 +205,26 @@ _UNSET: Final = _UnsetType()
 # those grants enter the run.
 _SHADOWABLE_RUN_OPTIONS: Final = ("repo", "bindings", "args", "may", "placement", "runtime")
 WorkspaceBackend = Literal["clonefile", "fuse", "kernel", "copy"]
-BindingPolicy = Literal["pinned", "once_per_run", "live"]
-TaskLibraryMutationKind = Literal["create", "derive"]
 DeclaredDependencyInput = Mapping[str, object] | str | DeclaredTaskDependency
 
-_TASK_ARTIFACT_REF_SCHEMA = "shepherd.workspace_control.task_artifact_ref.v1"
-_BINDING_POLICIES = frozenset({"pinned", "once_per_run", "live"})
-_ARTIFACT_PUT_RETRIES = 3
 _FENCED_RUN_START_ENV = "SHEPHERD_ENABLE_FENCED_RUN_START"
 _FENCED_RUN_START_MESSAGE = (
     "V1D-015: runs.start is fenced as a compatibility entry point; use workspace.run(..., repo=...) "
     f"for the launch path, or set {_FENCED_RUN_START_ENV}=1 only for historical run-start probes"
 )
-_CURRENT_TASK_RUNTIME: ContextVar[TaskRuntimeContext | None] = ContextVar(
-    "shepherd_workspace_control_task_runtime",
-    default=None,
-)
-
 _logger = logging.getLogger(__name__)
 
 # Shepherd-level remedy for the vcs-core OrphanedOperationsError wedge — names a command a
 # Shepherd user can actually run, instead of the bare `archive_orphaned_operations()` the
 # substrate error names. Kept here so the CLI and the run path present one sentence.
 ORPHANED_OPERATIONS_REMEDY = (
-    "an earlier run was interrupted and left recovery state. Run `shepherd run repair` to clear "
-    "it — or just start another run, which reclaims a dead run's leftovers automatically."
+    "an earlier run left orphaned operation state. Run `shepherd run repair` to archive that state, "
+    "or start another run to reclaim it automatically. Run history may still show the interrupted "
+    "run as running."
 )
 
 
-def reclaim_dead_orphaned_operations_before_run(mg: Any) -> None:
+def reclaim_dead_orphaned_operations_before_run(mg: VcsCore) -> None:
     """Reclaim a dead prior run's orphaned operation refs before starting a new run.
 
     The wedge this dissolves: a run interrupted by Ctrl-C, a kill, or a crash leaves an
@@ -248,96 +252,33 @@ def reclaim_dead_orphaned_operations_before_run(mg: Any) -> None:
         return
     if reclaimed:
         _logger.warning(
-            "reclaimed %d interrupted run(s) from a dead prior session before starting: %s",
+            "reclaimed %d orphaned operation(s) from a dead prior session before starting: %s",
             len(reclaimed),
             ", ".join(reclaimed),
         )
 
 
-class TaskNotFoundError(WorkspaceControlError):
-    """Raised when a task ref cannot be resolved from the task library."""
-
-
-class TaskRegistrationError(WorkspaceControlError):
-    """Raised when a task source cannot be registered."""
-
-
-class RunStartError(WorkspaceControlError):
-    """Raised when a run cannot be started or recorded."""
-
-
-class _NucleusRunExecutionError(Exception):
-    """Internal wrapper preserving diagnostics collected before runtime failure."""
-
-    def __init__(
-        self,
-        cause: BaseException,
-        *,
-        task_resolutions: tuple[TaskResolutionRecord, ...],
-        task_executions: tuple[TaskExecutionRecord, ...],
-    ) -> None:
-        super().__init__(str(cause))
-        self.cause = cause
-        self.task_resolutions = task_resolutions
-        self.task_executions = task_executions
-
-
-class _NucleusRetainedRunExecutionError(_NucleusRunExecutionError):
-    """Retained-output runtime wrapper failure."""
-
-
-class _NucleusAuthorityRunExecutionError(_NucleusRunExecutionError):
-    """Authority-terminalized runtime wrapper failure."""
-
-
 @dataclass(frozen=True)
-class TaskExecutionRequest:
-    """Input to the workspace-control task executor seam."""
+class _TaskExecutionRecordRequest:
+    """Values needed to start a root execution ledger record."""
 
     run_ref: str
-    task_lock: TaskArtifactLock
-    repo: Any
-    kwargs: Mapping[str, Any]
-    call_kind: Literal["root_run", "linked_call"]
-    resolution_id: str | None = None
-    alias_path: str | None = None
-    metadata: Mapping[str, object] | None = None
-    # Lane C (LC-4): per-binding in-process carriers keyed by task parameter name. When present,
-    # the executor injects them by name instead of passing a single `repo` positional. `None` for
-    # every single-binding call, keeping that invocation shape byte-identical.
-    bindings: Mapping[str, Any] | None = None
+    task_lock: PreparedTaskLock
+    resolution_id: str
+    metadata: Mapping[str, object]
 
 
-class TaskExecutor(Protocol):
-    """Executes one exact task artifact lock under a recorded policy."""
+class TaskExecutorDescriptor(Protocol):
+    """Ledger identity of the selected root execution mechanism."""
 
-    executor_kind: Literal["in_process", "process", "confined_process"]
-    executor_id: str
-    executor_policy: str
+    @property
+    def executor_kind(self) -> Literal["in_process", "process", "confined_process"]: ...
 
-    def execute(self, workspace: Any, request: TaskExecutionRequest) -> Any:
-        """Execute the request and return the task body's value."""
+    @property
+    def executor_id(self) -> str: ...
 
-
-class InProcessTaskExecutor:
-    """Bridge executor for today's trusted same-interpreter task invocation."""
-
-    executor_kind: Literal["in_process"] = "in_process"
-    executor_id = "shepherd.workspace_control.executor.in_process.v0"
-    executor_policy = "trusted_bridge"
-
-    def execute(self, workspace: Any, request: TaskExecutionRequest) -> Any:
-        with _loaded_task_callable(workspace.mg, request.task_lock.artifact_ref) as task_body:
-            if request.bindings is not None:
-                # Lane C: inject one carrier per named binding by parameter name. kwargs collisions
-                # were already refused fail-closed when the carriers were built.
-                collisions = sorted(set(request.bindings) & set(request.kwargs))
-                if collisions:
-                    raise WorkspaceControlError(
-                        f"binding parameter(s) {collisions} collide with task arguments — refusing to inject"
-                    )
-                return task_body(**request.bindings, **request.kwargs)
-            return task_body(request.repo, **request.kwargs)
+    @property
+    def executor_policy(self) -> str: ...
 
 
 @dataclass(frozen=True)
@@ -398,425 +339,41 @@ class _WorkspaceRunPlacementDecision:
         )
 
 
-@dataclass
-class TaskHandle:
-    """Callable in-run task handle resolved by the workspace-control linker."""
-
-    runtime: TaskRuntimeContext
-    selector: str
-    policy: BindingPolicy
-    reason: str = "dynamic_lookup"
-    declared_alias: str | None = None
-    pinned_lock: TaskArtifactLock | None = None
-    source_resolution: TaskResolutionRecord | None = None
-    cached_resolution: TaskResolutionRecord | None = None
-    alias_path: str | None = None
-    handle_id: str = ""
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.selector, str) or not self.selector:
-            raise RunStartError("task handle selector must be a non-empty string")
-        if self.policy not in _BINDING_POLICIES:
-            raise RunStartError(f"unsupported task handle binding policy: {self.policy!r}")
-        if not isinstance(self.reason, str) or not self.reason:
-            raise RunStartError("task handle reason must be a non-empty string")
-        if self.policy == "pinned" and self.pinned_lock is None:
-            raise RunStartError("pinned task handles require an exact task lock")
-        if self.handle_id == "":
-            self.handle_id = f"task-handle-{uuid.uuid4().hex[:12]}"
-
-    def resolve(self) -> TaskResolutionRecord:
-        """Resolve or reuse the exact task lock selected by this handle."""
-        if self.policy == "once_per_run" and self.cached_resolution is not None:
-            return self.cached_resolution
-        if self.policy == "pinned":
-            if self.cached_resolution is None:
-                assert self.pinned_lock is not None
-                self.cached_resolution = self.runtime._resolution_for_lock(
-                    self.pinned_lock,
-                    selector=self.selector,
-                    reason=self.reason,
-                    declared_alias=self.declared_alias,
-                    source_resolution=self.source_resolution,
-                    metadata=self._metadata(),
-                )
-            return self.cached_resolution
-        resolution = self.runtime.resolve_task(
-            self.selector,
-            reason=self.reason,
-            declared_alias=self.declared_alias,
-            metadata=self._metadata(),
-        )
-        if self.policy == "once_per_run":
-            self.cached_resolution = resolution
-        return resolution
-
-    def __call__(self, **kwargs: Any) -> Any:
-        """Execute the linked task artifact inside the current run scope."""
-        resolution = self.resolve()
-        return self.runtime._invoke_lock(
-            resolution.task_lock,
-            kwargs,
-            resolution=resolution,
-            alias_path=self.alias_path,
-        )
-
-    def _metadata(self) -> JsonObject:
-        metadata: JsonObject = {
-            "binding_policy": self.policy,
-            "resolution_kind": "exact_lock" if self.policy == "pinned" else "symbolic",
-            "selector": self.selector,
-            "handle_id": self.handle_id,
-            "call_index": self.runtime._next_call_index(),
-        }
-        if self.source_resolution is not None:
-            metadata["source_resolution_id"] = self.source_resolution.resolution_id
-        if self.alias_path is not None:
-            metadata["alias_path"] = self.alias_path
-        return metadata
-
-
-class RuntimeTaskLibrary:
-    """Task-library facade available inside one active task runtime context."""
-
-    def __init__(self, runtime: TaskRuntimeContext) -> None:
-        self._runtime = runtime
-
-    def handle(
-        self,
-        selector: str,
-        *,
-        policy: BindingPolicy = "live",
-        reason: str = "dynamic_lookup",
-    ) -> TaskHandle:
-        return TaskHandle(
-            runtime=self._runtime,
-            selector=selector,
-            policy=policy,
-            reason=reason,
-        )
-
-    def pinned(self, lock_or_resolution: TaskArtifactLock | TaskResolutionRecord) -> TaskHandle:
-        source_resolution = lock_or_resolution if isinstance(lock_or_resolution, TaskResolutionRecord) else None
-        lock = lock_or_resolution.task_lock if source_resolution is not None else lock_or_resolution
-        if not isinstance(lock, TaskArtifactLock):
-            raise RunStartError("pinned task handles require a TaskArtifactLock or TaskResolutionRecord")
-        return TaskHandle(
-            runtime=self._runtime,
-            selector=f"{lock.task_id}@{lock.version}",
-            policy="pinned",
-            reason="pinned",
-            pinned_lock=lock,
-            source_resolution=source_resolution,
-        )
-
-    def declared(self, alias: str) -> TaskHandle:
-        if not isinstance(alias, str) or not alias:
-            raise RunStartError("child task alias must be a non-empty string")
-        current = self._runtime._current_lock
-        alias_path = self._runtime._child_alias_path(alias)
-        cache_key = (current.task_id, current.version, current.artifact_digest, alias_path)
-        cached = self._runtime._declared_handles.get(cache_key)
-        if cached is not None:
-            return cached
-        dependency = self._runtime._declared_dependency(alias)
-        selector = (
-            dependency.task_id if dependency.selector == "active" else f"{dependency.task_id}@{dependency.selector}"
-        )
-        handle = TaskHandle(
-            runtime=self._runtime,
-            selector=selector,
-            policy="once_per_run",
-            reason="declared_alias",
-            declared_alias=alias,
-            alias_path=alias_path,
-        )
-        self._runtime._declared_handles[cache_key] = handle
-        return handle
-
-    def register(
-        self,
-        source: str | Callable[..., Any],
-        *,
-        task_id: str | None = None,
-        may_default: str | None = None,
-        declared_dependencies: Mapping[str, DeclaredDependencyInput] | None = None,
-        metadata: Mapping[str, object] | None = None,
-    ) -> TaskDefinitionVersion:
-        self._raise_task_library_mutation_unsupported()
-
-    def update(
-        self,
-        task_id: str,
-        source: str | Callable[..., Any],
-        *,
-        base_version: str,
-        produced_by_run: str | None = None,
-        derived_from: tuple[str, ...] = (),
-        source_identity: str | None = None,
-        may_default: str | None = None,
-        declared_dependencies: Mapping[str, DeclaredDependencyInput] | None = None,
-        metadata: Mapping[str, object] | None = None,
-    ) -> TaskDefinitionVersion:
-        self._raise_task_library_mutation_unsupported()
-
-    def register_source(
-        self,
-        *,
-        task_id: str,
-        module: str,
-        source_text: str,
-        entrypoint: str,
-        may_default: str | None = None,
-        declared_dependencies: Mapping[str, DeclaredDependencyInput] | None = None,
-        metadata: Mapping[str, object] | None = None,
-    ) -> TaskDefinitionVersion:
-        self._raise_task_library_mutation_unsupported()
-
-    def update_source(
-        self,
-        task_id: str,
-        *,
-        base_version: str,
-        module: str,
-        source_text: str,
-        entrypoint: str,
-        may_default: str | None = None,
-        declared_dependencies: Mapping[str, DeclaredDependencyInput] | None = None,
-        metadata: Mapping[str, object] | None = None,
-    ) -> TaskDefinitionVersion:
-        self._raise_task_library_mutation_unsupported()
-
-    def _raise_task_library_mutation_unsupported(self) -> NoReturn:
-        raise RunStartError(
-            "task-library mutation during a retained nucleus run is not supported; "
-            "register or update tasks before starting the run"
-        )
-
-
-class TaskRuntimeContext:
-    """Runtime surface exposed to task bodies for declared child-task calls."""
-
-    def __init__(
-        self,
-        *,
-        workspace: ShepherdWorkspace,
-        run_ref: str,
-        graph: ResolvedTaskGraph,
-        repo: Any,
-        root_resolution: TaskResolutionRecord,
-        task_execution_metadata: Mapping[str, object] | None = None,
-    ) -> None:
-        self._workspace = workspace
-        self._run_ref = run_ref
-        self._graph = graph
-        self._repo = repo
-        self._task_stack: list[TaskArtifactLock] = [root_resolution.task_lock]
-        self._alias_path_stack: list[str | None] = [None]
-        self._resolutions: list[TaskResolutionRecord] = [root_resolution]
-        self._executions: list[TaskExecutionRecord] = []
-        self._task_execution_metadata = dict(task_execution_metadata or {})
-        self._declared_handles: dict[tuple[str, str, str, str], TaskHandle] = {}
-        self._call_index = 0
-        self.tasks = RuntimeTaskLibrary(self)
-
-    @property
-    def run_ref(self) -> str:
-        return self._run_ref
-
-    @property
-    def ref(self) -> RunRef:
-        """Return this task run's typed public identity value."""
-        return RunRef(id=self._run_ref)
-
-    @property
-    def graph(self) -> ResolvedTaskGraph:
-        return self._graph
-
-    @property
-    def task_resolutions(self) -> tuple[TaskResolutionRecord, ...]:
-        return tuple(self._resolutions)
-
-    @property
-    def task_executions(self) -> tuple[TaskExecutionRecord, ...]:
-        return tuple(self._executions)
-
-    def resolve_task(
-        self,
-        task_ref: TaskRefInput,
-        /,
-        *,
-        reason: str = "dynamic_lookup",
-        declared_alias: str | None = None,
-        metadata: Mapping[str, object] | None = None,
-    ) -> TaskResolutionRecord:
-        """Resolve a symbolic task ref and record the lock in this run's link map."""
-        task_ref_id = coerce_task_ref(task_ref)
-        task_payload, task_ledger_head = _selected_task_ledger_payload_with_head(self._workspace.mg)
-        task = _get_task_from_payload(task_payload, task_ref_id)
-        if task is None:
-            raise TaskNotFoundError(_task_not_found_message(task_ref_id, from_callable=_task_ref_is_callable(task_ref)))
-        if task.status == "draft":
-            raise RunStartError(f"task {task.task_id}@{task.version} is draft; activate it after dependencies resolve")
-        resolution = _task_resolution_record(
-            task_ref=task_ref_id,
-            task=task,
-            reason=reason,
-            task_ledger_head=task_ledger_head,
-            parent_run_ref=self._run_ref,
-            requester_task_id=self._current_lock.task_id,
-            requester_task_version=self._current_lock.version,
-            declared_alias=declared_alias,
-            launch_surface="python",
-            metadata=metadata,
-        )
-        self._remember_resolution(resolution)
-        return resolution
-
-    def run_task(self, resolution: TaskResolutionRecord | TaskArtifactLock, /, **kwargs: Any) -> Any:
-        """Run an already resolved task lock inside the current run context."""
-        lock = resolution.task_lock if isinstance(resolution, TaskResolutionRecord) else resolution
-        if not isinstance(lock, TaskArtifactLock):
-            raise RunStartError("run_task requires a TaskResolutionRecord or TaskArtifactLock")
-        return self._invoke_lock(lock, kwargs)
-
-    def call_task(self, alias: str, /, **kwargs: Any) -> Any:
-        """Call a declared child task by alias through a once-per-run handle."""
-        return self.tasks.declared(alias)(**kwargs)
-
-    @property
-    def _current_lock(self) -> TaskArtifactLock:
-        return self._task_stack[-1]
-
-    @property
-    def _current_alias_path(self) -> str | None:
-        return self._alias_path_stack[-1]
-
-    def _child_alias_path(self, alias: str) -> str:
-        current = self._current_alias_path
-        return alias if current is None else f"{current}.{alias}"
-
-    def _next_call_index(self) -> int:
-        self._call_index += 1
-        return self._call_index
-
-    def _remember_resolution(self, resolution: TaskResolutionRecord) -> None:
-        if not any(existing.resolution_id == resolution.resolution_id for existing in self._resolutions):
-            self._resolutions.append(resolution)
-
-    def _resolution_for_lock(
-        self,
-        lock: TaskArtifactLock,
-        *,
-        selector: str,
-        reason: str,
-        declared_alias: str | None,
-        source_resolution: TaskResolutionRecord | None,
-        metadata: Mapping[str, object],
-    ) -> TaskResolutionRecord:
-        task_ledger_head = None if source_resolution is None else source_resolution.task_ledger_head
-        resolution = TaskResolutionRecord(
-            resolution_id=f"task-resolution-{uuid.uuid4().hex[:12]}",
-            reason=reason,
-            requested_ref=selector,
-            task_ledger_head=task_ledger_head,
-            task_lock=lock,
-            parent_run_ref=self._run_ref,
-            requester_task_id=self._current_lock.task_id,
-            requester_task_version=self._current_lock.version,
-            declared_alias=declared_alias,
-            launch_surface="python",
-            resolved_at=_utc_now(),
-            metadata=dict(metadata),
-        )
-        self._remember_resolution(resolution)
-        return resolution
-
-    def _declared_dependency(self, alias: str) -> DeclaredTaskDependency:
-        payload = _read_task_artifact(self._workspace.mg, self._current_lock.artifact_ref)
-        raw_dependencies = payload.get("declared_dependencies", {})
-        if not isinstance(raw_dependencies, Mapping):
-            raise RunStartError("task artifact declared_dependencies must be an object")
-        raw_dependency = raw_dependencies.get(alias)
-        if not isinstance(raw_dependency, Mapping):
-            raise RunStartError(
-                f"task {self._current_lock.task_id}@{self._current_lock.version} "
-                f"did not declare a dependency alias {alias!r}"
-            )
-        return DeclaredTaskDependency.from_json(raw_dependency)
-
-    def _invoke_lock(
-        self,
-        lock: TaskArtifactLock,
-        kwargs: Mapping[str, Any],
-        *,
-        resolution: TaskResolutionRecord | None = None,
-        alias_path: str | None = None,
-    ) -> Any:
-        self._task_stack.append(lock)
-        self._alias_path_stack.append(alias_path)
-        bindings = _linked_call_handle_bindings(lock.signature_schema, repo=self._repo, kwargs=kwargs)
-        request = TaskExecutionRequest(
-            run_ref=self._run_ref,
-            task_lock=lock,
-            repo=self._repo,
-            kwargs=dict(kwargs),
-            call_kind="linked_call",
-            resolution_id=None if resolution is None else resolution.resolution_id,
-            alias_path=alias_path,
-            metadata=dict(self._task_execution_metadata),
-            bindings=bindings,
-        )
-        started = _started_task_execution_record(self._workspace.task_executor, request)
-        try:
-            result = self._workspace.task_executor.execute(self._workspace, request)
-        except Exception as exc:
-            self._executions.append(_failed_task_execution_record(started, exc))
-            raise
-        else:
-            self._executions.append(_completed_task_execution_record(started))
-            return result
-        finally:
-            self._alias_path_stack.pop()
-            self._task_stack.pop()
-
-
-def current_task_context() -> TaskRuntimeContext:
-    """Return the current workspace-control task runtime context."""
-    context = _CURRENT_TASK_RUNTIME.get()
-    if context is None:
-        raise RuntimeError("no Shepherd task runtime context is active")
-    return context
-
-
-class ShepherdWorkspace:
+class ShepherdWorkspace(SessionOwner):
     """Shepherd workspace-control facade over a vcs-core workspace."""
 
     def __init__(
         self,
-        mg: Any,
+        mg: VcsCore,
         *,
         trace_store_path: str | Path | None = None,
         workspace_path: str | Path | None = None,
-        task_executor: TaskExecutor | None = None,
+        registration_host: RegistrationHost | None = None,
     ) -> None:
-        self.mg = mg
+        super().__init__(Execution(mg))
+        self._registration_host = registration_host
         self.workspace_path = None if workspace_path is None else Path(workspace_path)
-        self.trace_store_path = (
-            Path(trace_store_path) if trace_store_path is not None else _default_trace_store_path(self.workspace_path)
-        )
-        self.task_executor = task_executor or InProcessTaskExecutor()
+        self._trace_store_path = Path(trace_store_path) if trace_store_path is not None else None
         self.tasks = TaskLibraryClient(self)
         self.runs = RunControlClient(self)
-        self._closed = False
         from shepherd_dialect.workspace_control.flows import FlowControlClient
 
         self.flows = FlowControlClient(self)
-        # LC-1: named multi-binding acquisition. `name -> realpath(root)` for disjoint sub-root
-        # bindings, plus the returned handles for `ws[name]`. Threaded to the jail/authority
-        # lowering by LC-2/LC-3; empty for the single-binding `git_repo()` path.
-        self._bound_roots: dict[str, str] = {}
-        self._bound_handles: dict[str, GitRepo] = {}
+        # LC-1: named multi-binding acquisition. The component owns `name -> realpath(root)` for
+        # disjoint sub-root bindings plus the returned handles for `ws[name]`, and resolves a run's
+        # `bindings=` to the recorded roots the jail/authority lowering consume (LC-2/LC-3); it is
+        # empty for the single-binding `git_repo()` path. It receives this facade's location, open
+        # check and a handle-acquisition callable over `mg`, never the facade itself.
+        self._named_bindings = NamedBindings(
+            workspace_path=self.workspace_path,
+            ensure_open=self._require_execution,
+            acquire_handle=partial(named_subroot_git_repo, mg),
+        )
+
+    @property
+    def trace_store_path(self) -> Path:
+        self._live_session("resolve trace storage")
+        return self._trace_store_path or _default_trace_store_path(self.workspace_path)
 
     @classmethod
     def discover(
@@ -826,11 +383,7 @@ class ShepherdWorkspace:
         activate: bool = True,
         backend: WorkspaceBackend | None = None,
     ) -> ShepherdWorkspace:
-        """Open an activated Shepherd workspace-control facade at ``cwd``.
-
-        The workspace-control read APIs are selected-world queries, so the
-        facade is readable by default. ``activate=False`` is reserved for
-        callers that only need an inert VcsCore handle.
+        """Open the initialized project root at ``cwd``. Use ``activate=False`` for read-only inspection.
 
         ``backend`` selects the filesystem carrier. The default ``None`` resolves
         per platform (APFS clonefile on macOS, kernel/FUSE overlay on Linux, and
@@ -838,45 +391,50 @@ class ShepherdWorkspace:
         ``"fuse"``, ``"kernel"``, or ``"copy"`` to force one explicitly.
         """
         workspace = Path(cwd).resolve()
-        repo_path = workspace / ".vcscore"
-        if not repo_path.exists():
-            raise WorkspaceControlError("not a Shepherd workspace. Run `sp init` first.")
-        from vcs_core import FilesystemSubstrate, MarkerSubstrate, Store, VcsCore, build_builtin_substrate_context
+        if not activate:
+            return cls._control_workspace(workspace)
+        mg, host = execution_core(workspace, backend)
+        mg.activate()
+        try:
+            trace = Path(mg.store.repo_path) / "shepherd" / "trace.sqlite"
+            return cls(mg, workspace_path=workspace, registration_host=host, trace_store_path=trace)
+        except BaseException:
+            mg.deactivate()
+            raise
 
-        from shepherd_dialect.run_driver import ShepherdRunDriver
+    @classmethod
+    def _control_workspace(cls, workspace: Path, *, maintenance: bool = False) -> ShepherdWorkspace:
+        mg = control_core(workspace, maintenance=maintenance)
+        opener = cls._maintenance if maintenance else cls._inspection
+        return opener(mg, workspace_path=workspace)
 
-        store = Store(str(repo_path))
-        config = {} if backend is None else {"backend": backend}
-        context = build_builtin_substrate_context(store=store, workspace=workspace, config=config)
-        mg = VcsCore(
-            str(workspace),
-            substrates=[
-                MarkerSubstrate(context),
-                FilesystemSubstrate(context),
-                TaskTraceSubstrateDriver(),
-                ShepherdTaskLedgerDriver(),
-                ShepherdTaskArtifactDriver(),
-                ShepherdRunLedgerDriver(),
-                ShepherdRunDriver(),
-            ],
-            store=store,
-        )
-        if activate:
-            mg.activate()
-        return cls(mg, workspace_path=workspace)
+    @classmethod
+    def _inspection(cls, mg: VcsCore, *, workspace_path: Path | None = None) -> ShepherdWorkspace:
+        mg.begin_inspection()
+        return cls._control_view(Inspection(mg), workspace_path)
 
-    def close(self) -> None:
-        """Deactivate the underlying vcs-core handle when supported."""
-        if self._closed:
-            return
-        self._closed = True
-        deactivate = getattr(self.mg, "deactivate", None)
-        if callable(deactivate):
-            deactivate()
+    @classmethod
+    def _maintenance(
+        cls, mg: VcsCore, *, workspace_path: Path | None = None, registration: bool = False
+    ) -> ShepherdWorkspace:
+        commands = frozenset({("trace", "append"), ("shepherd.runs", "publish")})
+        mg.begin_maintenance(commands=frozenset() if registration else commands)
+        return cls._control_view(Maintenance(mg), workspace_path)
+
+    @classmethod
+    def _control_view(cls, session: Inspection, workspace_path: Path | None) -> ShepherdWorkspace:
+        try:
+            trace = Path(session.core.store.repo_path) / "shepherd" / "trace.sqlite"
+            facade = cls(session.core, workspace_path=workspace_path, trace_store_path=trace)
+            facade._session = session
+            return facade
+        except BaseException:
+            session.close()
+            raise
 
     def __enter__(self) -> Self:
         """Return this workspace for ``with sp.open(...) as workspace`` blocks."""
-        self._ensure_open("enter workspace context")
+        self._live_session("enter workspace context")
         return self
 
     def __exit__(
@@ -884,7 +442,7 @@ class ShepherdWorkspace:
         exc_type: type[BaseException] | None,
         exc: BaseException | None,
         tb: TracebackType | None,
-    ) -> bool:
+    ) -> Literal[False]:
         """Close the facade while preserving a body exception as the primary failure."""
         if exc_type is None:
             self.close()
@@ -902,87 +460,63 @@ class ShepherdWorkspace:
         return False
 
     @property
-    def closed(self) -> bool:
-        """Whether this facade has been closed."""
-        return self._closed
-
-    def _ensure_open(self, operation: str) -> None:
-        if self._closed:
-            raise WorkspaceControlError(
-                f"cannot {operation}: this Shepherd workspace facade is closed. "
-                "Open the workspace again with sp.open(...) and reacquire live handles before retrying."
-            )
-
-    @property
     def ref(self) -> WorkspaceRef:
-        """Return this facade's typed workspace identity value."""
-        if self.workspace_path is None:
-            raise WorkspaceControlError("workspace identity requires a workspace path")
-        return WorkspaceRef.from_path(self.workspace_path)
+        """Identify the verified installation independently of its checkout path."""
+        identifier = self._live_session("read workspace identity").workspace_id
+        if identifier is None:
+            raise WorkspaceControlError("workspace identity requires a verified installation")
+        return WorkspaceRef(identifier)
 
     def git_repo(self) -> GitRepo:
         """Return the current selected workspace binding as a GitRepo value noun."""
         from shepherd_dialect.workspace_control.gitrepo_handles import selected_workspace_git_repo
 
-        self._ensure_open("acquire workspace GitRepo")
+        self._live_session("acquire workspace GitRepo")
         return selected_workspace_git_repo(self.mg)
+
+    def read_text(self, path: str, *, repo: GitRepo | None = None) -> str:
+        """Read up to 1 MiB of selected UTF-8 text, preserving all line endings."""
+        from shepherd_dialect.workspace_control.text_edits import read_text
+
+        self._live_session("read a selected file")
+        return read_text(self.mg, repo=self.git_repo() if repo is None else repo, path=path)
+
+    def read_json(self, path: str, *, repo: GitRepo | None = None) -> object:
+        """Read one selected UTF-8 file and parse it as JSON."""
+        return json.loads(self.read_text(path, repo=repo))
+
+    def edit(self, path: str, value: str | EditSource, *, repo: GitRepo | None = None) -> WorkspaceRun:
+        """Retain complete text or a local ``sp.FROM_CHECKOUT`` edit for review.
+
+        Edit one non-executable regular file in an existing selected directory
+        with up to 1 MiB of UTF-8 without NUL bytes. No deletion or mode changes.
+        Use the same ``repo`` as an earlier read to reject stale input. Selection
+        is a separate decision. Run ``vcs-core push`` after close to update disk.
+        """
+        from shepherd_dialect.workspace_control.text_edits import edit
+
+        self._require_execution("edit a file")
+        return edit(self, repo=self.git_repo() if repo is None else repo, path=path, value=value)
 
     def bind(self, *, root: str | Path, name: str) -> GitRepo:
         """Bind a named, disjoint sub-root ``GitRepo`` handle (Lane C, LC-1).
 
         ``root`` is a plain path (relative to the workspace, or absolute) — deliberately not
         ``GitRepo(root=…)``: the ``GitRepo`` value noun has no ``root`` field and "GitRepo is always
-        a value" (sp-user-model §3). ``bind`` records ``name -> realpath(root)`` on the workspace
+        a value" (sp-user-model §3). ``bind`` records ``name -> realpath(root)`` for this workspace
         (the ``binding_roots`` entry the jail/authority lowering consume in LC-2/LC-3) and returns
         the binding's full-authority ``GitRepo`` value; per-parameter grants clamp it at spawn.
 
         Bound roots must be **disjoint** — a root that equals, contains, or is contained by an
         existing bound root is refused **at bind time** (the §4 soundness precondition: a nested root
         is sub-root semantics, i.e. Tier-3). Single-binding ``git_repo()`` is unaffected (additive).
+        The decisions live in :class:`~shepherd_dialect.workspace_control.named_bindings.NamedBindings`.
         """
-        from shepherd_dialect.confinement import OverlappingBoundRootsError, validate_disjoint_roots
-        from shepherd_dialect.workspace_control.gitrepo_handles import (
-            WORKSPACE_GIT_REPO_BINDING,
-            named_subroot_git_repo,
-        )
-
-        self._ensure_open("bind a GitRepo")
-        if not name or name == WORKSPACE_GIT_REPO_BINDING:
-            raise WorkspaceControlError(f"invalid binding name {name!r}")
-        if name in self._bound_roots:
-            raise WorkspaceControlError(f"binding {name!r} is already bound")
-
-        root_path = Path(root)
-        if not root_path.is_absolute():
-            if self.workspace_path is None:
-                raise WorkspaceControlError("a relative bind root requires a workspace path")
-            root_path = self.workspace_path / root_path
-        resolved = os.path.realpath(str(root_path))
-
-        if self.workspace_path is not None:
-            ws_real = os.path.realpath(str(self.workspace_path))
-            if resolved != ws_real and not Path(resolved).is_relative_to(ws_real):
-                raise WorkspaceControlError(f"bind root {resolved!r} is outside the workspace {ws_real!r}")
-
-        # Disjoint validation across all bound roots — the §4 precondition, enforced at bind time
-        # (not only at lowering). Reuses the confinement validator so the two agree.
-        try:
-            validate_disjoint_roots([*self._bound_roots.values(), resolved])
-        except OverlappingBoundRootsError as exc:
-            raise WorkspaceControlError(str(exc)) from exc
-
-        handle = named_subroot_git_repo(self.mg, name)
-        self._bound_roots[name] = resolved
-        self._bound_handles[name] = handle
-        return handle
+        return self._named_bindings.bind(root=root, name=name)
 
     def __getitem__(self, name: str) -> GitRepo:
         """Look up a bound ``GitRepo`` by name (Lane C, LC-1)."""
-        self._ensure_open("look up a bound GitRepo")
-        try:
-            return self._bound_handles[name]
-        except KeyError:
-            raise WorkspaceControlError(f"no bound GitRepo named {name!r}") from None
+        return self._named_bindings.lookup(name)
 
     def run(
         self,
@@ -999,7 +533,8 @@ class ShepherdWorkspace:
     ) -> WorkspaceRun:
         """Run a task against a selected or named-bound GitRepo basis.
 
-        Exactly one of ``repo`` / ``bindings`` is given. ``repo`` is the v0.1 single
+        Handle-bearing tasks require exactly one of ``repo`` / ``bindings``. Value-only tasks
+        may omit both and receive no repository grant. ``repo`` is the v0.1 single
         selected-workspace binding (handle in, retained output views out).
         ``bindings={"docs": docs, "backend": backend}`` (Lane C) runs against named
         sub-root handles from :meth:`bind`, each with its own signature grant.
@@ -1015,7 +550,7 @@ class ShepherdWorkspace:
         should reacquire ``workspace.git_repo()`` after selecting an output before
         starting the next run.
         """
-        self._ensure_open("start a run")
+        self._require_execution("start a run")
         resolved_args = self._resolve_run_task_args(
             task_ref,
             repo=repo,
@@ -1033,6 +568,24 @@ class ShepherdWorkspace:
         # operation refs first ("just run it again"). Safe — the workspace is activated, so a
         # live session was already refused; declined reclaims fall back to `shepherd run repair`.
         reclaim_dead_orphaned_operations_before_run(self.mg)
+        if repo is None and bindings is None:
+            lock = self.tasks.resolve(task_ref)
+            if lock is None:
+                task_ref_id = coerce_task_ref(task_ref)
+                raise TaskNotFoundError(
+                    _task_not_found_message(task_ref_id, from_callable=_task_ref_is_callable(task_ref))
+                )
+            if any("grant" in parameter for parameter in lock.contract.to_json()["parameters"]):
+                raise WorkspaceControlError("handle-bearing tasks require exactly one of repo= or bindings=")
+            return self._run_retained_workspace(
+                task_ref,
+                repo=None,
+                args=resolved_args,
+                may=resolved_may,
+                placement=resolved_placement,
+                runtime=resolved_runtime,
+                flow_context=None,
+            )
         selected_repo, binding_roots = self._resolve_run_targets(repo, bindings)
         if binding_roots is not None:
             # Lane C LC-4: the per-binding staging path is live. `_resolve_run_targets` already
@@ -1100,7 +653,7 @@ class ShepherdWorkspace:
             name for name in ("may", "placement", "runtime") if not isinstance(option_values[name], _UnsetType)
         )
         if passed_shadowable:
-            value_params = _task_value_param_names(self._signature_schema_for_ref(task_ref))
+            value_params = _task_value_param_names(self._contract_for_ref(task_ref))
             if value_params:
                 shadowed = sorted((passed_shadowable & value_params) - explicit_args.keys())
                 if shadowed:
@@ -1113,55 +666,37 @@ class ShepherdWorkspace:
         merged = {**explicit_args, **task_args}
         return merged or None
 
-    def _signature_schema_for_ref(self, task_ref: TaskRefInput) -> JsonObject | None:
-        """Best-effort signature schema for a task ref — for the shadow-name guard only.
+    def _contract_for_ref(self, task_ref: TaskRefInput) -> CompiledTaskContract | PreparedTaskContract | None:
+        """Best-effort typed contract for a task ref — for the shadow-name guard only.
 
-        Returns ``None`` when the schema cannot be resolved (an unregistered ref, a callable
-        with unresolved authority annotations). The guard then simply does not fire; a
-        genuinely malformed call still fails closed downstream at task resolution/dispatch.
+        Reads the selected prepared contract only. Returns ``None`` when the ref is unregistered,
+        so the guard simply does not fire and the ref proceeds to the ordinary not-found refusal;
+        a genuinely malformed call still fails closed downstream at task resolution/dispatch.
+        A callable ref is never compiled here: registration is the only capture boundary, and
+        improving a preflight message is not a reason to resolve source for an unregistered object.
         """
-        if _task_ref_is_callable(task_ref):
-            try:
-                return _signature_schema(inspect.unwrap(task_ref))
-            except Exception:  # noqa: BLE001 - best-effort guard; failing to introspect must not break a valid run
-                return None
         try:
             definition = self.tasks.get(task_ref)
-        except Exception:  # noqa: BLE001 - best-effort guard; failing to introspect must not break a valid run
+        except Exception:  # noqa: BLE001 - best-effort guard; an unresolvable ref just skips the guard
             return None
-        return None if definition is None else definition.signature_schema
+        if definition is not None:
+            return definition.contract
+        return None
 
     def _resolve_run_targets(
         self, repo: GitRepo | None, bindings: Mapping[str, GitRepo] | None
     ) -> tuple[GitRepo | None, dict[str, str] | None]:
         """Validate run targets to ``(selected_repo, binding_roots)`` — exactly one populated (LC-2).
 
-        Exactly one of ``repo`` / ``bindings`` must be given. For ``bindings``, every handle must be
-        one produced by *this* workspace's :meth:`bind`: a raw ``git_repo()`` handle, a handle from
-        another workspace, or a name that was never bound all **fail closed** — the run never proceeds
-        unconfined against an unrecognized binding. Returns the ``name → realpath(root)`` map that LC-3
-        lowers to the per-binding jail profile.
+        Exactly one of ``repo`` / ``bindings`` must be given. For ``bindings``, the named-binding
+        component checks that every name was bound on this workspace and every handle equals the one
+        bound under that name, failing closed otherwise, and returns the ``name → realpath(root)``
+        map that LC-3 lowers to the per-binding jail profile.
         """
         if (repo is None) == (bindings is None):
             raise WorkspaceControlError("run requires exactly one of repo= or bindings=")
         if bindings is not None:
-            if not isinstance(bindings, Mapping):
-                raise WorkspaceControlError("bindings= must be a non-empty mapping of name -> GitRepo")
-            if not bindings:
-                raise WorkspaceControlError("bindings= must be a non-empty mapping of name -> GitRepo")
-            roots: dict[str, str] = {}
-            for name, handle in bindings.items():
-                bound = self._bound_handles.get(name)
-                if bound is None:
-                    raise WorkspaceControlError(
-                        f"binding {name!r} is not bound on this workspace; call ws.bind(root=..., name={name!r}) first"
-                    )
-                if handle is not bound and handle != bound:
-                    raise WorkspaceControlError(
-                        f"the handle passed for binding {name!r} was not produced by this workspace's ws.bind"
-                    )
-                roots[name] = self._bound_roots[name]
-            return None, roots
+            return None, self._named_bindings.roots_for(bindings)
         return repo, None
 
     def _run_with_flow_context(
@@ -1190,7 +725,7 @@ class ShepherdWorkspace:
         self,
         task_ref: TaskRefInput,
         *,
-        repo: GitRepo,
+        repo: GitRepo | None,
         args: Mapping[str, Any] | None,
         may: str | None,
         placement: WorkspaceRunPlacement,
@@ -1200,7 +735,8 @@ class ShepherdWorkspace:
         from shepherd_dialect.workspace_control.gitrepo_handles import require_selected_workspace_git_repo
         from shepherd_dialect.workspace_control.run_handles import WorkspaceRun
 
-        require_selected_workspace_git_repo(self.mg, repo)
+        if repo is not None:
+            require_selected_workspace_git_repo(self.mg, repo)
         # Pass the raw ref (which may be a task callable) so a not-found refusal can name
         # the callable-registered-under-a-custom-id case; `_start_retained_workspace_run`
         # coerces once, internally.
@@ -1212,6 +748,8 @@ class ShepherdWorkspace:
             runtime=runtime,
             launch_surface="python",
             flow_context=flow_context,
+            value_only=repo is None,
+            repo=repo,
         )
         return WorkspaceRun(self, record)
 
@@ -1251,7 +789,7 @@ class ShepherdWorkspace:
 
     def select(self, output: RunOutput) -> RetainedOutputSelectionResult:
         """Select a resolved retained run output into its live parent world."""
-        self._ensure_open("select a retained output")
+        self._require_execution("select a retained output")
         return self._settle_retained_run_output(output, method_name="select_retained_output")
 
     def apply(self, output: RunOutput) -> RetainedOutputSettlementResult:
@@ -1264,17 +802,17 @@ class ShepherdWorkspace:
         Whole-output only: per-binding / sub-root apply stays gated on the ``commit_prepared``
         keystone. Consume-once, like every settlement verb.
         """
-        self._ensure_open("apply a retained output")
+        self._require_execution("apply a retained output")
         return self._settle_retained_run_output(output, method_name="apply_retained_output")
 
     def release(self, output: RunOutput) -> RetainedOutputSettlementResult:
         """Consume a resolved retained run output without selecting it."""
-        self._ensure_open("release a retained output")
+        self._require_execution("release a retained output")
         return self._settle_retained_run_output(output, method_name="release_retained_output")
 
     def discard(self, output: RunOutput) -> RetainedOutputSettlementResult:
         """Consume a resolved retained run output as discarded."""
-        self._ensure_open("discard a retained output")
+        self._require_execution("discard a retained output")
         return self._settle_retained_run_output(output, method_name="discard_retained_output")
 
     def _refuse_readonly_multi_binding_mutation(self, output: RunOutput, *, verb: str) -> None:
@@ -1354,15 +892,92 @@ class TaskLibraryClient:
 
     def __init__(self, workspace: ShepherdWorkspace) -> None:
         self._workspace = workspace
+        # The sole prepared-registration owner, acquired lazily with host authority.
+        self._registration_preparation: object | None = None
+        self._registration_writes = RLock()
+        self._owner_lock = RLock()
 
     @property
-    def mg(self) -> Any:
+    def mg(self) -> VcsCore:
         return self._workspace.mg
+
+    def _prepared_owner(
+        self, *, require_runtime: bool = True, new_declaration: bool = False
+    ) -> RegistrationPreparationOwner:
+        """Issue the durable publication owner once and add worker authority only as needed."""
+        from shepherd_dialect.workspace_control.registration import RegistrationPreparationOwner
+        from shepherd_dialect.workspace_control.registration_host import (
+            provision_registration_host,
+            registration_publication,
+        )
+
+        with self._owner_lock:
+            workspace = self._workspace.workspace_path
+            owner = self._registration_preparation
+            host = self._workspace._registration_host
+            if not isinstance(owner, RegistrationPreparationOwner):
+                if workspace is None:
+                    raise TaskRegistrationError("registration requires a workspace path")
+                policy = registration_publication(workspace, existing=not require_runtime and not new_declaration)
+                if host is not None:
+                    policy = host.publication
+                self.mg.configure_registration_preparation(policy)
+                owner = RegistrationPreparationOwner(
+                    self,
+                    publication=policy,
+                    bootstrap=None if host is None else host.bootstrap,
+                    runtime=None,
+                    ledger_authority=mint_ledger_write_authority(),
+                )
+            if require_runtime:
+                if host is not None:
+                    host.check_configuration()
+                if owner.runtime is None:
+                    if workspace is None:
+                        raise TaskRegistrationError("registration requires a workspace path")
+                    if host is None:
+                        host, runtime = provision_registration_host(workspace)
+                        host = replace(host, publication=owner.policy)
+                        self._workspace._registration_host = host
+                    else:
+                        runtime = host.captured_runtime()
+                    owner.provision(host.bootstrap, runtime)
+            return owner
+
+    def inspect_registration(self, operation_ref: str) -> RegistrationReceipt:
+        """Read the exact durable outcome without acquiring a worker."""
+        self._workspace._live_session("inspect registration")
+        if not isinstance(self._workspace._session, Execution):
+            from shepherd_dialect.workspace_control.registration_host import inspect_registration
+
+            return inspect_registration(self.mg, operation_ref)
+        return self._prepared_owner(require_runtime=False).inspect(operation_ref)
+
+    def cancel_registration(self, operation_ref: str) -> RegistrationReceipt:
+        """Cancel an owned registration before finalization and report any cleanup debt."""
+        self._workspace._require_maintenance("cancel registration")
+        return self._prepared_owner(require_runtime=False).cancel(operation_ref)
+
+    def resume_registration(self, operation_ref: str) -> RegistrationReceipt:
+        """Resume one interrupted registration, never replaying a consumed preparation attempt."""
+        self._workspace._require_maintenance("resume registration")
+        with self._registration_writes:
+            owner = self._prepared_owner(require_runtime=False)
+            receipt = owner.resume(operation_ref)
+            if receipt.to_json()["outcome"] != "pending":
+                return receipt
+            if owner.publication.read_staged_binding(operation_ref, TASK_LEDGER_BINDING) is None:
+                if not owner._admitted(operation_ref).request.is_agent:
+                    self._prepared_owner()
+                receipt = owner.prepare_candidate(operation_ref)
+                if receipt.to_json()["outcome"] != "pending":
+                    return receipt
+            return owner.publish_candidate(operation_ref)
 
     def list(self, *, status: str | None = None, prefix: str | None = None) -> tuple[TaskSummary, ...]:
         return list_tasks(self.mg, status=status, prefix=prefix)
 
-    def get(self, task_ref: TaskRefInput) -> TaskDefinitionVersion | None:
+    def get(self, task_ref: TaskRefInput) -> PreparedTaskVersion | None:
         return get_task(self.mg, coerce_task_ref(task_ref))
 
     def describe(self, task_ref: TaskRefInput) -> JsonObject | None:
@@ -1370,19 +985,25 @@ class TaskLibraryClient:
         task = self.get(task_ref)
         if task is None:
             return None
-        artifact: JsonObject | None = None
-        artifact_error: str | None = None
-        if task.artifact_ref is not None:
-            try:
-                payload = _read_task_artifact(self.mg, task.artifact_ref)
-            except (TypeError, ValueError, RuntimeError) as exc:
-                artifact_error = str(exc)
-            else:
-                artifact = _task_artifact_description(payload)
         return {
-            "task": task.to_json(),
-            "artifact": artifact,
-            "artifact_error": artifact_error,
+            "task": {
+                "task_id": task.task_id,
+                "version": task.version,
+                "base_version": task.base_version,
+                "status": task.status,
+                "import_path": task.import_path,
+                "kind": task.kind,
+                "contract": task.contract.to_json(),
+                "revision": task.revision.to_json(),
+                **(
+                    {"attestation": task.attestation.to_json()}
+                    if task.kind == "python"
+                    else {"validation": task.lock.to_json()["validation"]}
+                ),
+                "metadata": task.metadata,
+            },
+            "artifact": task.artifact.to_json() if task.kind == "python" else None,
+            "artifact_error": None,
         }
 
     def task(self, task_ref: TaskRefInput) -> WorkspaceTask:
@@ -1391,12 +1012,12 @@ class TaskLibraryClient:
 
         return WorkspaceTask(self._workspace, coerce_task_ref(task_ref))
 
-    def resolve(self, task_ref: TaskRefInput) -> ResolvedTask | None:
+    def resolve(self, task_ref: TaskRefInput) -> PreparedTaskLock | None:
         return resolve_task(self.mg, coerce_task_ref(task_ref))
 
     def register(
         self,
-        source: str | Callable[..., Any],
+        source: str | AgentSpec,
         *,
         task_id: str | None = None,
         may_default: str | None = None,
@@ -1405,32 +1026,141 @@ class TaskLibraryClient:
         produced_by_run: str | None = None,
         derived_from: tuple[str, ...] = (),
         source_identity: str | None = None,
-    ) -> TaskDefinitionVersion:
-        """Register a task source as a new task version.
-
-        Versions with unresolved declared dependencies are accepted as
-        ``draft``; active versions must have a fully resolvable dependency graph.
-        """
-        self._workspace._ensure_open("register a task")
-        task_source = _resolve_task_source(source)
-        resolved_task_id = task_id or _default_task_id(task_source.import_path)
-        resolved_may_default, ceiling_provenance = _resolve_task_may_default_with_provenance(may_default, task_source)
-        resolved_metadata = _registration_metadata(
-            metadata, source=source, task_source=task_source, ceiling_provenance=ceiling_provenance
+    ) -> WorkspaceTask:
+        """Return the exact registered task, reusing an identical active definition."""
+        self._workspace._require_execution("register a task")
+        return self._register_definition(
+            source,
+            task_id=task_id,
+            base_version=None,
+            may_default=may_default,
+            declared_dependencies=declared_dependencies,
+            metadata=metadata,
+            produced_by_run=produced_by_run,
+            derived_from=derived_from,
+            source_identity=source_identity,
         )
-        return self._apply_mutation(
-            _TaskLibraryMutation(
-                kind="create",
-                task_id=resolved_task_id,
-                source=task_source,
-                may_default=resolved_may_default,
-                declared_dependencies=_coerce_declared_dependencies(declared_dependencies),
-                metadata=resolved_metadata,
-                base_version=None,
-                produced_by_run=produced_by_run,
-                derived_from=derived_from,
-                source_identity=source_identity,
+
+    def _register_definition(
+        self,
+        source: str | AgentSpec,
+        *,
+        task_id: str | None,
+        base_version: str | None,
+        may_default: str | None,
+        declared_dependencies: Mapping[str, DeclaredDependencyInput] | None,
+        metadata: Mapping[str, object] | None,
+        produced_by_run: str | None,
+        derived_from: tuple[str, ...],
+        source_identity: str | None,
+    ) -> WorkspaceTask:
+        from shepherd_dialect.workspace_control.agent_spec import AgentSpec
+        from shepherd_dialect.workspace_control.prepared_ingress import capture_import_path
+
+        if type(source) not in (str, AgentSpec):
+            raise TaskRegistrationError(
+                "callable registration is unsupported; choose @sp.agent for instructions or a canonical "
+                "'module:qualname' import path or register_file for managed Python"
             )
+        _refuse_producer(produced_by_run, source_identity)
+        if isinstance(source, str):
+            captured: object = capture_import_path(source)
+            name = _default_task_id(source)
+        else:
+            captured = source
+            name = source.name
+        return self._register_captured(
+            captured,
+            task_id=name if task_id is None else task_id,
+            base_version=base_version,
+            may_default=may_default,
+            declared_dependencies=declared_dependencies,
+            metadata=metadata,
+            produced_by_run=produced_by_run,
+            derived_from=derived_from,
+            source_identity=source_identity,
+        )
+
+    def register_file(
+        self,
+        path: str | Path,
+        *,
+        entrypoint: str,
+        task_id: str | None = None,
+        may_default: str | None = None,
+        declared_dependencies: Mapping[str, DeclaredDependencyInput] | None = None,
+        metadata: Mapping[str, object] | None = None,
+        derived_from: tuple[str, ...] = (),
+        produced_by_run: str | None = None,
+        source_identity: str | None = None,
+    ) -> WorkspaceTask:
+        """Capture one explicit Python file, independent of the client's import path."""
+        self._workspace._require_execution("register a task file")
+        _refuse_producer(produced_by_run, source_identity)
+        from shepherd_dialect.workspace_control.prepared_ingress import capture_source_file
+
+        captured = capture_source_file(path, qualname=entrypoint)
+        identity = _default_task_id(f"{captured.module}:{entrypoint}") if task_id is None else task_id
+        return self._register_captured(
+            captured,
+            task_id=identity,
+            base_version=None,
+            may_default=may_default,
+            declared_dependencies=declared_dependencies,
+            metadata=metadata,
+            produced_by_run=None,
+            derived_from=derived_from,
+            source_identity=None,
+        )
+
+    def update_file(
+        self,
+        task_id: str,
+        path: str | Path,
+        *,
+        entrypoint: str,
+        base_version: str,
+        may_default: str | None = None,
+        declared_dependencies: Mapping[str, DeclaredDependencyInput] | None = None,
+        metadata: Mapping[str, object] | None = None,
+        derived_from: tuple[str, ...] = (),
+        produced_by_run: str | None = None,
+        source_identity: str | None = None,
+    ) -> WorkspaceTask:
+        """Replace an exact active definition using one file, without importing it."""
+        self._workspace._require_execution("update a task file")
+        _refuse_producer(produced_by_run, source_identity)
+        from shepherd_dialect.workspace_control.prepared_ingress import capture_source_file
+
+        return self._register_captured(
+            capture_source_file(path, qualname=entrypoint),
+            task_id=task_id,
+            base_version=base_version,
+            may_default=may_default,
+            declared_dependencies=declared_dependencies,
+            metadata=metadata,
+            produced_by_run=None,
+            derived_from=derived_from,
+            source_identity=None,
+        )
+
+    def _register_writer(self, spec: AgentSpec) -> WorkspaceTask:
+        from shepherd_dialect.workspace_control.agent_spec import AgentSpec, writer_spec
+
+        self._workspace._require_execution("register the text writer")
+        if type(spec) is not AgentSpec or spec.canonical_bytes != writer_spec().canonical_bytes:
+            raise TaskRegistrationError("invalid built-in text writer")
+        return self._register_captured(
+            spec,
+            task_id=spec.name,
+            base_version=None,
+            may_default=None,
+            declared_dependencies=None,
+            metadata=None,
+            produced_by_run=None,
+            derived_from=(),
+            source_identity=None,
+            writer=True,
         )
 
     def update_source(
@@ -1446,27 +1176,22 @@ class TaskLibraryClient:
         metadata: Mapping[str, object] | None = None,
         produced_by_run: str | None = None,
         derived_from: tuple[str, ...] = (),
-    ) -> TaskDefinitionVersion:
+    ) -> WorkspaceTask:
         """Commit a generated source update derived from an existing task version."""
-        self._workspace._ensure_open("update task source")
-        task_source = _task_source_from_source_text(
-            module_name=module,
-            qualname=entrypoint,
-            source_text=source_text,
-        )
-        return self._apply_mutation(
-            _TaskLibraryMutation(
-                kind="derive",
-                task_id=task_id,
-                source=task_source,
-                may_default=_resolve_task_may_default(may_default, task_source),
-                declared_dependencies=_coerce_declared_dependencies(declared_dependencies),
-                metadata=dict(metadata or {}),
-                base_version=base_version,
-                produced_by_run=produced_by_run,
-                derived_from=derived_from,
-                source_identity=None,
-            )
+        self._workspace._require_execution("update task source")
+        _refuse_producer(produced_by_run)
+        from shepherd_dialect.workspace_control.prepared_ingress import capture_source_text
+
+        return self._register_captured(
+            capture_source_text(module=module, qualname=entrypoint, source_text=source_text),
+            task_id=task_id,
+            base_version=base_version,
+            may_default=may_default,
+            declared_dependencies=declared_dependencies,
+            metadata=metadata,
+            produced_by_run=produced_by_run,
+            derived_from=derived_from,
+            source_identity=None,
         )
 
     def register_source(
@@ -1481,37 +1206,33 @@ class TaskLibraryClient:
         metadata: Mapping[str, object] | None = None,
         produced_by_run: str | None = None,
         derived_from: tuple[str, ...] = (),
-    ) -> TaskDefinitionVersion:
-        """Register generated task source directly into the task artifact store."""
-        self._workspace._ensure_open("register task source")
-        task_source = _task_source_from_source_text(
-            module_name=module,
-            qualname=entrypoint,
-            source_text=source_text,
-        )
-        resolved_may_default, ceiling_provenance = _resolve_task_may_default_with_provenance(may_default, task_source)
-        resolved_metadata = _registration_metadata(
-            metadata, source=None, task_source=task_source, ceiling_provenance=ceiling_provenance
-        )
-        return self._apply_mutation(
-            _TaskLibraryMutation(
-                kind="create",
-                task_id=task_id,
-                source=task_source,
-                may_default=resolved_may_default,
-                declared_dependencies=_coerce_declared_dependencies(declared_dependencies),
-                metadata=resolved_metadata,
-                base_version=None,
-                produced_by_run=produced_by_run,
-                derived_from=derived_from,
-                source_identity=None,
-            )
+    ) -> WorkspaceTask:
+        """Register generated task source directly into the task artifact store.
+
+        The task module's top-level name must not be a Python standard-library module name or a
+        package of the prepared runtime (for example ``queue``, ``json``, ``shepherd`` or
+        ``pydantic``); registration refuses such a name before anything is prepared.
+        """
+        self._workspace._require_execution("register task source")
+        _refuse_producer(produced_by_run)
+        from shepherd_dialect.workspace_control.prepared_ingress import capture_source_text
+
+        return self._register_captured(
+            capture_source_text(module=module, qualname=entrypoint, source_text=source_text),
+            task_id=task_id,
+            base_version=None,
+            may_default=may_default,
+            declared_dependencies=declared_dependencies,
+            metadata=metadata,
+            produced_by_run=produced_by_run,
+            derived_from=derived_from,
+            source_identity=None,
         )
 
     def update(
         self,
         task_id: str,
-        source: str | Callable[..., Any],
+        source: str | AgentSpec,
         *,
         base_version: str,
         produced_by_run: str | None = None,
@@ -1520,191 +1241,90 @@ class TaskLibraryClient:
         may_default: str | None = None,
         declared_dependencies: Mapping[str, DeclaredDependencyInput] | None = None,
         metadata: Mapping[str, object] | None = None,
-    ) -> TaskDefinitionVersion:
+    ) -> WorkspaceTask:
         """Commit an updated task definition version."""
-        self._workspace._ensure_open("update a task")
-        if produced_by_run is not None and source_identity is not None:
-            _validate_run_produced_source_identity(self.mg, produced_by_run, source_identity)
-        task_source = _resolve_task_source(source)
-        return self._apply_mutation(
-            _TaskLibraryMutation(
-                kind="derive",
+        self._workspace._require_execution("update a task")
+        return self._register_definition(
+            source,
+            task_id=task_id,
+            base_version=base_version,
+            may_default=may_default,
+            declared_dependencies=declared_dependencies,
+            metadata=metadata,
+            produced_by_run=produced_by_run,
+            derived_from=derived_from,
+            source_identity=source_identity,
+        )
+
+    def _register_captured(
+        self,
+        captured: Any,
+        *,
+        task_id: str,
+        base_version: str | None,
+        may_default: str | None,
+        declared_dependencies: Mapping[str, DeclaredDependencyInput] | None,
+        metadata: Mapping[str, object] | None,
+        produced_by_run: str | None,
+        derived_from: tuple[str, ...],
+        source_identity: str | None,
+        writer: bool = False,
+    ) -> WorkspaceTask:
+        from shepherd_dialect.workspace_control.agent_spec import AgentSpec
+        from shepherd_dialect.workspace_control.prepared_ingress import register_captured_source
+        from shepherd_dialect.workspace_control.prepared_task_records import WRITER_NAME
+        from shepherd_dialect.workspace_control.registration_records import (
+            CEILING_PROVENANCE_METADATA_KEY,
+            DERIVED_FROM_CALLABLE_METADATA_KEY,
+        )
+
+        if (task_id == WRITER_NAME) != writer:
+            raise TaskRegistrationError("the workspace writer name is reserved")
+        resolved_metadata = dict(metadata or {})
+        for reserved in (CEILING_PROVENANCE_METADATA_KEY, DERIVED_FROM_CALLABLE_METADATA_KEY):
+            if reserved in resolved_metadata:
+                raise TaskRegistrationError(
+                    f"metadata key {reserved!r} is reserved for registration provenance and cannot be set by callers"
+                )
+        policy = None
+        if may_default is not None:
+            try:
+                policy = canonical_may_profile_name(may_default)
+            except MayProfileError as exc:
+                raise TaskRegistrationError(str(exc)) from exc
+            if policy not in {"ReadOnly", "ReadWrite"}:
+                raise TaskRegistrationError("prepared registration supports ReadOnly or ReadWrite task authority")
+        dependencies = _coerce_declared_dependencies(declared_dependencies)
+        with self._registration_writes:
+            agent = type(captured) is AgentSpec
+            active = self.get(task_id)
+            if active is not None and (active.kind == "agent") != agent:
+                raise TaskRegistrationError("changing task implementation kind requires a new task name")
+            owner = self._prepared_owner(require_runtime=not agent, new_declaration=agent)
+            version = register_captured_source(
+                owner,
+                captured,
                 task_id=task_id,
-                source=task_source,
-                may_default=_resolve_task_may_default(may_default, task_source),
-                declared_dependencies=_coerce_declared_dependencies(declared_dependencies),
-                metadata=dict(metadata or {}),
                 base_version=base_version,
+                may_default=policy,
+                declared_dependencies={alias: value.to_json() for alias, value in dependencies.items()},
+                metadata=resolved_metadata,
                 produced_by_run=produced_by_run,
                 derived_from=derived_from,
                 source_identity=source_identity,
             )
-        )
+            return self.task(f"{version.task_id}@{version.version}")
 
-    def activate(self, task_ref: TaskRefInput) -> TaskDefinitionVersion:
-        """Mark a registered task version active after dependency resolution succeeds."""
-        self._workspace._ensure_open("activate a task")
+    def activate(self, task_ref: TaskRefInput) -> PreparedTaskVersion:
+        """Return an already-active prepared version; preparation admits dependencies first."""
+        self._workspace._require_execution("activate a task")
         task_ref_id = coerce_task_ref(task_ref)
-        payload, expected_head = _selected_task_ledger_payload_with_head(self.mg)
-        task = _get_task_from_payload(payload, task_ref_id)
+        task = get_task(self.mg, task_ref_id)
         if task is None:
             raise TaskRegistrationError(f"no task version matches {task_ref_id!r}")
-        if task.artifact_ref is None:
-            raise TaskRegistrationError(f"task {task.task_id}@{task.version} has no artifact_ref")
-        _resolve_task_graph_from_payload(self.mg, payload, task)
-        existing_versions = _task_versions_for_payload(payload, task.task_id)
-        updated_versions: list[TaskDefinitionVersion] = []
-        activated: TaskDefinitionVersion | None = None
-        for version in existing_versions:
-            if version.version == task.version:
-                activated = replace(version, status="active")
-                updated_versions.append(activated)
-            elif version.status == "active":
-                updated_versions.append(replace(version, status="superseded"))
-            else:
-                updated_versions.append(version)
-        if activated is None:
-            raise TaskRegistrationError(f"no task version matches {task_ref_id!r}")
-        tasks_payload = payload["tasks"]
-        assert isinstance(tasks_payload, dict)
-        tasks_payload[task.task_id] = [item.to_json() for item in updated_versions]
-        self._publish_payload(payload, expected_head=expected_head)
-        return activated
-
-    def _apply_mutation(self, mutation: _TaskLibraryMutation) -> TaskDefinitionVersion:
-        if mutation.kind == "derive" and mutation.base_version is None:
-            raise TaskRegistrationError("task derivation requires base_version")
-        if mutation.kind == "create" and mutation.base_version is not None:
-            raise TaskRegistrationError("task creation cannot specify base_version")
-        return self._publish_new_version(
-            task_id=mutation.task_id,
-            source=mutation.source,
-            may_default=mutation.may_default,
-            declared_dependencies=mutation.declared_dependencies,
-            metadata=mutation.metadata,
-            base_version=mutation.base_version,
-            produced_by_run=mutation.produced_by_run,
-            derived_from=mutation.derived_from,
-            source_identity=mutation.source_identity,
-        )
-
-    def _publish_new_version(
-        self,
-        *,
-        task_id: str,
-        source: _TaskSource,
-        may_default: str,
-        declared_dependencies: Mapping[str, DeclaredTaskDependency],
-        metadata: JsonObject,
-        base_version: str | None,
-        produced_by_run: str | None,
-        derived_from: tuple[str, ...],
-        source_identity: str | None,
-    ) -> TaskDefinitionVersion:
-        if not task_id:
-            raise TaskRegistrationError("task_id must be a non-empty string")
-        artifact_ref, artifact_digest = self._publish_artifact(
-            _task_artifact_payload(
-                source=source,
-                declared_dependencies=declared_dependencies,
-                source_identity=source_identity,
-                produced_by_run=produced_by_run,
-            )
-        )
-        payload, expected_head = _selected_task_ledger_payload_with_head(self.mg)
-        existing_versions = _task_versions_for_payload(payload, task_id)
-        if base_version is not None and not any(version.version == base_version for version in existing_versions):
-            raise TaskRegistrationError(f"task {task_id!r} cannot update from missing base_version {base_version!r}")
-        active_versions = [version for version in existing_versions if version.status == "active"]
-        if base_version is not None and not any(version.version == base_version for version in active_versions):
-            raise TaskRegistrationError(f"task {task_id!r} cannot update from stale base_version {base_version!r}")
-        next_version = _next_version(existing_versions)
-        signature_schema = _task_source_signature_schema(source)
-        status = "draft"
-        version = TaskDefinitionVersion(
-            task_id=task_id,
-            version=next_version,
-            base_version=base_version,
-            import_path=source.import_path,
-            artifact_ref=artifact_ref,
-            artifact_digest=artifact_digest,
-            source_identity=source_identity,
-            schema_digest=_task_schema_digest(
-                import_path=source.import_path,
-                signature_schema=signature_schema,
-                may_default=may_default,
-                artifact_digest=artifact_digest,
-            ),
-            signature_schema=signature_schema,
-            declared_dependencies=declared_dependencies,
-            may_default=may_default,
-            status=status,
-            metadata=metadata,
-            produced_by_run=produced_by_run,
-            derived_from=derived_from,
-            created_at=_utc_now(),
-        )
-        if _task_dependencies_resolve(self.mg, payload, version):
-            version = replace(version, status="active")
-        superseded = (
-            [replace(item, status="superseded") for item in active_versions] if version.status == "active" else []
-        )
-        carried = [item for item in existing_versions if item.status != "active" or version.status != "active"]
-        tasks_payload = payload["tasks"]
-        assert isinstance(tasks_payload, dict)
-        tasks_payload[task_id] = [item.to_json() for item in (*carried, *superseded, version)]
-        self._publish_payload(payload, expected_head=expected_head)
-        return version
-
-    def _publish_artifact(self, payload: Mapping[str, object]) -> tuple[TaskArtifactRef, str]:
-        artifact_digest = _artifact_digest_from_payload(payload)
-        artifact_payload = dict(payload)
-        artifact_payload["artifact_id"] = f"task-artifact:{artifact_digest.removeprefix('sha256:')}"
-        artifact_payload["artifact_digest"] = artifact_digest
-        outcome = None
-        last_error: Exception | None = None
-        for _attempt in range(_ARTIFACT_PUT_RETRIES):
-            _, expected_head = _selected_payload_with_head(self.mg, TASK_ARTIFACT_BINDING)
-            try:
-                outcome = self.mg.exec(
-                    TASK_ARTIFACT_BINDING,
-                    "put",
-                    scope=self.mg.ground,
-                    payload=artifact_payload,
-                    expected_head=expected_head,
-                    authority=mint_ledger_write_authority(),
-                )
-                break
-            except RuntimeError as exc:
-                if "selected head moved" not in str(exc):
-                    raise
-                last_error = exc
-        if outcome is None:
-            raise TaskRegistrationError("task-artifact put failed after stale-head retries") from last_error
-        if not outcome.oids:
-            raise TaskRegistrationError("task-artifact put produced no revision oid")
-        ref = TaskArtifactRef(
-            schema=_TASK_ARTIFACT_REF_SCHEMA,
-            binding=TASK_ARTIFACT_BINDING,
-            store_id=TASK_ARTIFACT_STORE_ID,
-            resource_id=TASK_ARTIFACT_RESOURCE_ID,
-            head=outcome.oids[0],
-            artifact_digest=artifact_digest,
-        )
-        return ref, artifact_digest
-
-    def _publish_payload(self, payload: Mapping[str, object], *, expected_head: str | None) -> str:
-        outcome = self.mg.exec(
-            TASK_LEDGER_BINDING,
-            "publish",
-            scope=self.mg.ground,
-            payload=dict(payload),
-            expected_head=expected_head,
-            authority=mint_ledger_write_authority(),
-        )
-        if not outcome.oids:
-            raise TaskRegistrationError("task-ledger publish produced no revision oid")
-        return outcome.oids[0]
+        if task.status != "active":
+            raise TaskRegistrationError("prepared task versions cannot be activated without a new preparation")
+        return task
 
 
 def _coerce_run_query_input(run_ref: RunSelectorInput) -> tuple[str, bool]:
@@ -1727,8 +1347,14 @@ class RunControlClient:
     def __init__(self, workspace: ShepherdWorkspace) -> None:
         self._workspace = workspace
 
+    def __getitem__(self, key: RunRefInput) -> WorkspaceRun:
+        """Look up one exact attempt in this workspace without running it."""
+        from shepherd_dialect.workspace_control.run_handles import exact_run
+
+        return exact_run(self._workspace, key)
+
     @property
-    def mg(self) -> Any:
+    def mg(self) -> VcsCore:
         return self._workspace.mg
 
     def list(
@@ -1779,11 +1405,14 @@ class RunControlClient:
         state: str | None = None,
         trace_store: Any = None,
     ) -> tuple[RunOutput, ...]:
+        self._workspace._live_session("read run outputs")
         owned_store = None
         if trace_store is None:
             from shepherd2.trace_store import SQLiteTraceStore
 
-            owned_store = SQLiteTraceStore(self._workspace.trace_store_path)
+            if not self.output_citations(run_ref=run_ref, binding=binding):
+                return ()
+            owned_store = SQLiteTraceStore.open_readonly(self._workspace.trace_store_path)
             trace_store = owned_store
         try:
             run_ref_id, exact_run_ref = _coerce_optional_run_query_input(run_ref)
@@ -1849,7 +1478,7 @@ class RunControlClient:
         trace_store: Any = None,
     ) -> RunOutput:
         """Resolve exactly one run-owned output for a mutation/settlement boundary."""
-        self._workspace._ensure_open("resolve a run output for settlement")
+        self._workspace._require_execution("resolve a run output for settlement")
         if not isinstance(output_name, str) or not output_name:
             raise WorkspaceControlError("run output settlement output_name must be a non-empty string")
         try:
@@ -1872,11 +1501,18 @@ class RunControlClient:
             raise WorkspaceControlError(f"run {run_ref_id!r} has multiple outputs named {output_name!r}")
         return outputs[0]
 
+    def repair_seal(self, run_ref: str, *, cancel: bool = False, resume: bool = False) -> JsonObject:
+        """Inspect or explicitly resolve one interrupted run by its full ID."""
+        self._workspace._live_session("repair a run")
+        if cancel or resume:
+            self._workspace._require_maintenance("repair a run")
+        return repair_seal(self, run_ref, cancel=cancel, resume=resume, project=_completed_launch)
+
     def publish_retained_workspace_output(self, run_ref: RunRefInput) -> RunRecord:
         """Publish or repair the retained workspace output for one terminal run."""
         from shepherd_dialect.workspace_control.output_transition import publish_retained_workspace_output
 
-        self._workspace._ensure_open("publish a retained workspace output")
+        self._workspace._require_maintenance("publish a retained workspace output")
         try:
             run_ref_id = coerce_exact_run_ref(run_ref)
         except ValueError as exc:
@@ -1918,7 +1554,7 @@ class RunControlClient:
         task_ref_id = coerce_task_ref(task_ref)
         parent_run_ref_id = coerce_optional_run_ref(parent_run_ref, field_name="parent_run_ref")
         task_payload, task_ledger_head = _selected_task_ledger_payload_with_head(self.mg)
-        task = _get_task_from_payload(task_payload, task_ref_id)
+        task = select_task(task_payload, task_ref_id)
         if task is None:
             raise TaskNotFoundError(_task_not_found_message(task_ref_id, from_callable=_task_ref_is_callable(task_ref)))
         if task.status == "draft":
@@ -1951,7 +1587,7 @@ class RunControlClient:
         placement: WorkspaceRunPlacement = "auto",
     ) -> RunRecord:
         """Compatibility start surface routed through the retained nucleus spine."""
-        self._workspace._ensure_open("start a run")
+        self._workspace._require_execution("start a run")
         if os.environ.get(_FENCED_RUN_START_ENV) != "1":
             raise RunStartError(_FENCED_RUN_START_MESSAGE)
         return self.start_retained_workspace_run(
@@ -1968,6 +1604,7 @@ class RunControlClient:
         self,
         task_ref: TaskRefInput,
         *,
+        execution_provider: Any,
         args: Mapping[str, Any] | None = None,
         may: str | None = None,
         parent: Any = None,
@@ -1976,24 +1613,22 @@ class RunControlClient:
     ) -> RunRecord:
         """Start a task through direct filesystem authority terminalization.
 
-        This is a private authority-lane evidence hook, not the public
-        handle-in launch surface. Public callers should use
+        This is a private authority-lane evidence hook with an explicit,
+        controlled execution provider, not the public handle-in launch surface. Public callers should use
         ``ShepherdWorkspace.run(..., repo=...)``.
         """
         task_ref_id = coerce_task_ref(task_ref)
         task_payload, task_ledger_head = _selected_task_ledger_payload_with_head(self.mg)
-        task = _get_task_from_payload(task_payload, task_ref_id)
+        task = select_task(task_payload, task_ref_id)
         if task is None:
             raise TaskNotFoundError(_task_not_found_message(task_ref_id, from_callable=_task_ref_is_callable(task_ref)))
         if task.status == "draft":
             raise RunStartError(f"task {task.task_id}@{task.version} is draft; activate it after dependencies resolve")
-        if task.artifact_ref is None:
-            raise RunStartError(f"task {task.task_id}@{task.version} has no artifact_ref")
         try:
-            resolved_graph = _resolve_task_graph_from_payload(self.mg, task_payload, task)
+            resolved_graph = resolve_task_graph(task_payload, task)
         except TaskRegistrationError as exc:
             raise RunStartError(f"task dependency resolution failed: {exc}") from exc
-        resolved = task.resolved()
+        resolved = task
         root_resolution = _task_resolution_record(
             task_ref=task_ref_id,
             task=task,
@@ -2007,13 +1642,17 @@ class RunControlClient:
             authority_decision = resolve_workspace_authority_decision(
                 task_default=resolved.may_default,
                 requested=may,
-                gitrepo_grant=_workspace_gitrepo_grant_from_signature(resolved.signature_schema),
+                gitrepo_grant=_workspace_gitrepo_grant_from_contract(resolved.contract),
             )
         except MayProfileError as exc:
             raise RunStartError(str(exc)) from exc
-        single_binding_authority = _single_binding_handle_authority(
-            signature_schema=resolved.signature_schema,
-            authority=authority_decision.repo_authority,
+        single_binding_authority = (
+            None
+            if _workspace_gitrepo_grant_from_contract(resolved.contract) is None
+            else _single_binding_handle_authority_contract(
+                contract=resolved.contract,
+                authority=authority_decision.repo_authority,
+            )
         )
         authority_context = run_authority_context_for_decision(authority_decision)
         may_profile = authority_context.effective_may
@@ -2029,7 +1668,7 @@ class RunControlClient:
         )
         args_digest = str(args_payload["args_digest"])
         validate_run_artifact_input_refs(self._workspace, args_payload["payload"])
-        trace_ref = _workspace_control_trace_ref(run_ref)
+        trace_ref = workspace_control_trace_ref(run_ref)
         authority_shepherd_context = _workspace_authority_shepherd_context(
             run_ref=run_ref,
             root_resolution=root_resolution,
@@ -2053,7 +1692,9 @@ class RunControlClient:
             run_ref=run_ref,
             task_id=resolved.task_id,
             task_version=resolved.version,
-            task_schema_digest=resolved.schema_digest,
+            task_revision_digest=resolved.task_revision_digest,
+            task_attestation_digest=resolved.task_attestation_digest,
+            resolved_task_graph_digest=resolved_graph.digest,
             task_source_identity=resolved.source_identity,
             args_digest=args_digest,
             args_ref=str(args_payload["args_ref"]),
@@ -2092,6 +1733,7 @@ class RunControlClient:
                 root_resolution=root_resolution,
                 resolved_graph=resolved_graph,
                 single_binding_authority=single_binding_authority,
+                execution_provider=execution_provider,
             )
         except _NucleusAuthorityRunExecutionError as exc:
             recovered = self._recover_authority_runtime_failure(
@@ -2264,6 +1906,7 @@ class RunControlClient:
             flow_context=None,
         )
 
+    @terminate_as_interrupt()
     def _start_retained_workspace_run(
         self,
         task_ref: TaskRefInput,
@@ -2277,6 +1920,8 @@ class RunControlClient:
         placement: WorkspaceRunPlacement = "auto",
         flow_context: FlowRunContext | None = None,
         binding_roots: Mapping[str, str] | None = None,
+        value_only: bool = False,
+        repo: GitRepo | None = None,
     ) -> RunRecord:
         """Start a retained workspace run with optional internal flow metadata.
 
@@ -2286,18 +1931,26 @@ class RunControlClient:
         """
         task_ref_id = coerce_task_ref(task_ref)
         task_payload, task_ledger_head = _selected_task_ledger_payload_with_head(self.mg)
-        task = _get_task_from_payload(task_payload, task_ref_id)
+        task = select_task(task_payload, task_ref_id)
         if task is None:
             raise TaskNotFoundError(_task_not_found_message(task_ref_id, from_callable=_task_ref_is_callable(task_ref)))
+        from shepherd_dialect.workspace_control.agent_dispatch import bind_agent, check_dispatch
+
+        runtime_plan = _workspace_run_runtime_plan(runtime)
+        if not task.declared_dependencies:
+            check_dispatch(task, runtime_plan, named=binding_roots is not None)
+        if value_only:
+            if any("grant" in p for p in task.contract.to_json()["parameters"]):
+                raise RunStartError("value-only invocation cannot acquire task handle grants")
+            if self.mg.read_selected_binding_revision_with_head("workspace") is None:
+                raise RunStartError("retained value execution requires an explicitly initialized workspace baseline")
         if task.status == "draft":
             raise RunStartError(f"task {task.task_id}@{task.version} is draft; activate it after dependencies resolve")
-        if task.artifact_ref is None:
-            raise RunStartError(f"task {task.task_id}@{task.version} has no artifact_ref")
         try:
-            resolved_graph = _resolve_task_graph_from_payload(self.mg, task_payload, task)
+            resolved_graph = resolve_task_graph(task_payload, task)
         except TaskRegistrationError as exc:
             raise RunStartError(f"task dependency resolution failed: {exc}") from exc
-        resolved = task.resolved()
+        resolved = task
         root_resolution = _task_resolution_record(
             task_ref=task_ref_id,
             task=task,
@@ -2311,7 +1964,7 @@ class RunControlClient:
         if binding_roots is not None:
             try:
                 multi_binding = _stage_multi_binding_run(
-                    signature_schema=resolved.signature_schema,
+                    contract=resolved.contract,
                     binding_roots=binding_roots,
                     task_default=resolved.may_default,
                     requested_may=may,
@@ -2331,13 +1984,17 @@ class RunControlClient:
                 authority_decision = resolve_workspace_authority_decision(
                     task_default=resolved.may_default,
                     requested=may,
-                    gitrepo_grant=_workspace_gitrepo_grant_from_signature(resolved.signature_schema),
+                    gitrepo_grant=_workspace_gitrepo_grant_from_contract(resolved.contract),
                 )
             except MayProfileError as exc:
                 raise RunStartError(str(exc)) from exc
-            single_binding_authority = _single_binding_handle_authority(
-                signature_schema=resolved.signature_schema,
-                authority=authority_decision.repo_authority,
+            single_binding_authority = (
+                None
+                if _workspace_gitrepo_grant_from_contract(resolved.contract) is None
+                else _single_binding_handle_authority_contract(
+                    contract=resolved.contract,
+                    authority=authority_decision.repo_authority,
+                )
             )
             authority_context = run_authority_context_for_decision(authority_decision)
             placement_decision = _workspace_run_placement_decision(
@@ -2346,15 +2003,25 @@ class RunControlClient:
                 authority_decision=authority_decision,
             )
         may_profile = authority_context.effective_may
-        runtime_plan = _workspace_run_runtime_plan(runtime)
         _validate_workspace_runtime_plan_for_placement(runtime_plan, placement_decision)
         if multi_binding is not None and runtime_plan.uses_execution_provider:
             raise RunStartError("multi-binding runs do not support runtime execution providers")
 
+        edit = None
+        if task.kind == "agent":
+            run_args, edit = bind_agent(
+                self.mg,
+                task,
+                runtime_plan,
+                args or {},
+                repo=repo,
+                writable=authority_decision.repo_authority == "readwrite",
+            )
+        else:
+            run_args = dict(args or {})
         self._workspace.trace_store_path.parent.mkdir(parents=True, exist_ok=True)
         run_ref = f"run-{uuid.uuid4().hex[:12]}"
         started_at = _utc_now()
-        run_args = dict(args or {})
         args_payload = build_run_args_payload(
             run_ref=run_ref,
             args=run_args,
@@ -2370,7 +2037,7 @@ class RunControlClient:
                 created_at=started_at,
             )
         )
-        trace_ref = _workspace_control_trace_ref(run_ref)
+        trace_ref = workspace_control_trace_ref(run_ref)
         authority_shepherd_context = _workspace_authority_shepherd_context(
             run_ref=run_ref,
             root_resolution=root_resolution,
@@ -2407,11 +2074,19 @@ class RunControlClient:
             settlement_policy=settlement_policy,
         )
         run_execution_evidence = placement_decision.evidence()
+        if edit is not None:
+            from vcs_core.runtime_api import fork_checkpoint
+
+            key = seal_owner_key(run_ref, root_resolution.resolution_id)
+            proof = fork_checkpoint(self.mg, key=key)
+            root_resolution = replace(root_resolution, metadata={**root_resolution.metadata, "fork_checkpoint": proof})
         running = RunRecord(
             run_ref=run_ref,
             task_id=resolved.task_id,
             task_version=resolved.version,
-            task_schema_digest=resolved.schema_digest,
+            task_revision_digest=resolved.task_revision_digest,
+            task_attestation_digest=resolved.task_attestation_digest,
+            resolved_task_graph_digest=resolved_graph.digest,
             task_source_identity=resolved.source_identity,
             args_digest=args_digest,
             args_ref=str(args_payload["args_ref"]),
@@ -2436,21 +2111,29 @@ class RunControlClient:
             resolved_task_graph=resolved_graph,
             task_resolutions=(root_resolution,),
         )
-        running = replace(
-            running,
-            operation_refs=replace(
-                running.operation_refs,
-                run_start_revision=self._publish_record(
-                    running,
-                    args_payload=args_payload,
-                    flow_run_payload=flow_run_payload,
-                ),
-            ),
+        interruption_records = _RetainedRunInterruption(
+            self.mg,
+            self._publish_record,
+            self._publish_terminal_record,
+            _exception_error_evidence,
+            _run_enforcement_for_task_executions,
+            _run_execution_evidence_for_task_executions,
+            _failed_task_execution_record,
         )
-        try:
-            sealed_execution, completed_resolutions, task_executions = self._execute_nucleus_retained_run(
-                run_ref=run_ref,
+        publish = partial(self._publish_record, args_payload=args_payload, flow_run_payload=flow_run_payload)
+        if edit is not None:
+            publish = partial(publish, staged_file=edit.stage(run_ref))
+        running = interruption_records.publish_running(
+            running,
+            publish=publish,
+        )
+        return interruption_records.run(
+            running,
+            execute=partial(
+                self._execute_nucleus_retained_run,
+                running=running,
                 args=run_args,
+                edit=edit,
                 authority_decision=authority_decision,
                 execution_plan=retained_execution,
                 parent_scope=parent_scope,
@@ -2460,24 +2143,9 @@ class RunControlClient:
                 runtime_plan=runtime_plan,
                 multi_binding=multi_binding,
                 single_binding_authority=single_binding_authority,
-            )
-        except _NucleusRetainedRunExecutionError as exc:
-            self._publish_failed_retained_workspace_run(
-                running,
-                exc.cause,
-                task_resolutions=exc.task_resolutions,
-                task_executions=exc.task_executions,
-            )
-        except Exception as exc:  # noqa: BLE001 - terminalize arbitrary task/runtime failures.
-            self._publish_failed_retained_workspace_run(running, exc)
-
-        return self._publish_successful_retained_workspace_run(
-            running,
-            sealed_execution=sealed_execution,
-            completed_resolutions=completed_resolutions,
-            task_executions=task_executions,
-            trace_ref=trace_ref,
-            resolved=resolved,
+            ),
+            publish_success=partial(self._publish_successful_retained_workspace_run, running),
+            publish_failure=partial(self._publish_failed_retained_workspace_run, running),
         )
 
     def _publish_failed_retained_workspace_run(
@@ -2523,36 +2191,66 @@ class RunControlClient:
         sealed_execution: Any,
         completed_resolutions: tuple[TaskResolutionRecord, ...],
         task_executions: tuple[TaskExecutionRecord, ...],
-        trace_ref: TraceRef,
-        resolved: ResolvedTask,
     ) -> RunRecord:
-        retained_custody = RunRetainedCustody.from_seal_handoff(sealed_execution.handoff)
+        return self._complete_retained_run(
+            running,
+            RetainedCompletion(
+                sealed_execution.handoff,
+                sealed_execution.seal_result.parent,
+                _runtime_operation_id_for_sealed_execution(sealed_execution),
+            ),
+            completed_resolutions,
+            task_executions,
+        )
+
+    def _complete_retained_run(
+        self,
+        running: RunRecord,
+        completion: RetainedCompletion,
+        completed_resolutions: tuple[TaskResolutionRecord, ...],
+        task_executions: tuple[TaskExecutionRecord, ...],
+        *,
+        recovering: RunRecord | None = None,
+        existing_trace: str | None = None,
+    ) -> RunRecord:
+        trace_ref = running.trace_ref
+        if trace_ref is None:
+            raise RunStartError("retained execution has no trace identity")
+        retained_custody = RunRetainedCustody.from_seal_handoff(completion.handoff)
+        interrupted_terminal = replace(
+            _completed_launch(running, task_executions),
+            status="retained",
+            terminal_workspace_world_oid=retained_custody.output_world_oid,
+            task_resolutions=completed_resolutions,
+            finished_at=_utc_now(),
+            terminalization=RunTerminalization(
+                body_status="completed",
+                world_disposition="retained",
+                output_publication_status="pending",
+                retained_custody=retained_custody,
+            ),
+        )
         output_citations: dict[str, RunOutputCitationRef] = {}
         publication_error: JsonObject | None = None
         try:
             output_citations = _nucleus_output_citations_for_sealed_execution(
                 self._workspace,
                 trace_ref=trace_ref,
-                sealed_execution=sealed_execution,
+                completion=completion,
             )
-        except Exception as exc:  # noqa: BLE001 - custody exists; record diagnosable terminal state.
-            publication_error = _output_publication_error(exc, sealed_execution=sealed_execution)
+        except Exception as exc:
+            if recovering is not None:
+                # Preserve the retry point if publication is still unavailable.
+                raise
+            publication_error = output_publication_error(exc, completion=completion)
+        except (KeyboardInterrupt, SystemExit) as exc:
+            exc.__dict__["_shepherd_interrupted_terminal_record"] = interrupted_terminal
+            exc.__dict__["_shepherd_interrupted_phase"] = "output_publication"
+            raise
 
         terminal_without_trace = replace(
-            running,
-            status="retained",
-            launch_context=_terminal_launch_context_with_execution_evidence(running.launch_context),
-            trace_ref=trace_ref,
-            terminal_workspace_world_oid=sealed_execution.handoff.output_world_oid,
+            interrupted_terminal,
             outputs=output_citations,
-            enforcement=_run_enforcement_for_task_executions(task_executions, fallback=running.enforcement),
-            execution_evidence=_run_execution_evidence_for_task_executions(
-                running.execution_evidence,
-                task_executions,
-            ),
-            task_resolutions=completed_resolutions,
-            task_executions=task_executions,
-            finished_at=_utc_now(),
             terminalization=RunTerminalization(
                 body_status="completed",
                 world_disposition="retained",
@@ -2561,22 +2259,36 @@ class RunControlClient:
                 publication_error=publication_error,
             ),
         )
-        trace_head = self._append_run_trace(
-            run_ref=running.run_ref,
-            trace_ref=trace_ref,
-            resolved=resolved,
-            status=run_trace_terminal_status(terminal_without_trace),
-        )
-        runtime_operation = _runtime_operation_id_for_sealed_execution(sealed_execution)
+        try:
+            trace_head = existing_trace or self._append_run_trace(
+                run_ref=running.run_ref,
+                trace_ref=trace_ref,
+                resolved=completed_resolutions[0].task_lock,
+                status=run_trace_terminal_status(terminal_without_trace),
+                executions=task_executions,
+            )
+        except (KeyboardInterrupt, SystemExit) as exc:
+            exc.__dict__["_shepherd_interrupted_terminal_record"] = terminal_without_trace
+            exc.__dict__["_shepherd_interrupted_phase"] = "trace_publication"
+            raise
         terminal = replace(
             terminal_without_trace,
             operation_refs=replace(
                 running.operation_refs,
-                runtime_operation=runtime_operation,
+                runtime_operation=completion.runtime_operation,
                 trace_head=trace_head,
             ),
         )
-        published = self._publish_terminal_record(terminal)
+        try:
+            published = (
+                self._publish_terminal_record(terminal)
+                if recovering is None
+                else self._publish_terminal_record(terminal, recovering=recovering)
+            )
+        except (KeyboardInterrupt, SystemExit) as exc:
+            exc.__dict__["_shepherd_interrupted_terminal_record"] = terminal
+            exc.__dict__["_shepherd_interrupted_phase"] = "terminal_publication"
+            raise
         if publication_error is not None:
             raise RunStartError(
                 f"run {running.run_ref} retained output publication failed: "
@@ -2587,15 +2299,18 @@ class RunControlClient:
     def _execute_nucleus_retained_run(
         self,
         *,
-        run_ref: str,
+        running: RunRecord,
+        admission_stack: ExitStack,
         args: Mapping[str, Any],
         authority_decision: WorkspaceAuthorityDecision,
         execution_plan: RetainedExecutionPlan,
         parent_scope: Any,
         root_resolution: TaskResolutionRecord,
         resolved_graph: ResolvedTaskGraph,
+        progress: _RetainedRunProgress,
         placement_decision: _WorkspaceRunPlacementDecision,
         runtime_plan: WorkspaceRunRuntimePlan,
+        edit: TextEdit | None = None,
         multi_binding: _MultiBindingRunStaging | None = None,
         single_binding_authority: ConfinedBindingAuthority | None = None,
     ) -> tuple[Any, tuple[TaskResolutionRecord, ...], tuple[TaskExecutionRecord, ...]]:
@@ -2603,8 +2318,11 @@ class RunControlClient:
         from vcs_core.runtime_api import CommandExecutionOptions
         from vcs_core.types import SealedExecutionOutcome
 
+        run_ref = running.run_ref
         task_execution_metadata = placement_decision.task_execution_metadata()
+        progress.metadata = task_execution_metadata
         execution_provider = self._retained_execution_provider(
+            admission_stack=admission_stack,
             authority_decision=authority_decision,
             execution_plan=execution_plan,
             root_resolution=root_resolution,
@@ -2613,28 +2331,34 @@ class RunControlClient:
             placement_decision=placement_decision,
             task_execution_metadata=task_execution_metadata,
             runtime_plan=runtime_plan,
+            edit=edit,
             multi_binding=multi_binding,
             single_binding_authority=single_binding_authority,
+            progress=progress,
         )
         executor_descriptor = (
             RuntimeProviderTaskExecutorDescriptor(execution_plan.executor_kind)
             if runtime_plan.uses_execution_provider
             else None
         )
-        recorded_value, task_resolutions, task_executions = self._execute_nucleus_runtime_run(
+        recorded_value, task_resolutions, task_executions = self._execute_nucleus_confined_root_runtime_run(
             run_ref=run_ref,
-            args=args,
             authority_decision=authority_decision,
             parent_scope=parent_scope,
             root_resolution=root_resolution,
-            resolved_graph=resolved_graph,
-            execution_options=CommandExecutionOptions(success_disposition="seal"),
+            execution_options=CommandExecutionOptions(
+                success_disposition="seal",
+                seal_owner=seal_owner_key(run_ref, root_resolution.resolution_id),
+                seal_checkout=edit.checkout if edit is not None else None,
+            ),
             execution_provider=execution_provider,
             executor_descriptor=executor_descriptor,
             task_execution_metadata=task_execution_metadata,
             error_cls=_NucleusRetainedRunExecutionError,
+            running=running,
             multi_binding=multi_binding,
             single_binding_authority=single_binding_authority,
+            progress=progress,
         )
         if not isinstance(recorded_value, SealedExecutionOutcome):
             raise RunStartError("nucleus retained workspace run did not return a sealed execution outcome")
@@ -2643,6 +2367,7 @@ class RunControlClient:
     def _retained_execution_provider(
         self,
         *,
+        admission_stack: ExitStack,
         authority_decision: WorkspaceAuthorityDecision,
         execution_plan: RetainedExecutionPlan,
         root_resolution: TaskResolutionRecord,
@@ -2651,65 +2376,41 @@ class RunControlClient:
         placement_decision: _WorkspaceRunPlacementDecision,
         task_execution_metadata: dict[str, object],
         runtime_plan: WorkspaceRunRuntimePlan,
+        edit: TextEdit | None = None,
+        progress: _RetainedRunProgress,
         multi_binding: _MultiBindingRunStaging | None = None,
         single_binding_authority: ConfinedBindingAuthority | None = None,
     ) -> Any | None:
         """Return the execution-bound provider for retained runs that require syscall enforcement."""
-        if runtime_plan.provider_kind == "static":
-            if resolved_graph.dependencies:
-                raise RunStartError("static runtime workspace runs do not yet support linked task dependencies")
-            task_execution_metadata["launch_confined_attempted"] = False
-            task_execution_metadata["runtime_provider"] = "static"
-            if runtime_plan.model_name is not None:
-                task_execution_metadata["runtime_model"] = runtime_plan.model_name
-            return StaticWorkspaceRuntimeProvider(
-                task_lock=root_resolution.task_lock,
-                kwargs=dict(args),
-                model_name=runtime_plan.model_name,
-                enforce_with_launch_confined=placement_decision.resolved == "jail",
-                launch_metadata=task_execution_metadata,
-            )
-        if runtime_plan.provider_kind == "claude":
-            if resolved_graph.dependencies:
-                raise RunStartError("Claude runtime workspace runs do not yet support linked task dependencies")
-            if placement_decision.resolved != "jail":
-                raise RunStartError("Claude runtime workspace runs require native jail placement")
-            artifact_payload = _read_task_artifact(self.mg, root_resolution.task_lock.artifact_ref)
-            task_execution_metadata["launch_confined_attempted"] = False
-            task_execution_metadata["runtime_provider"] = "claude"
-            task_execution_metadata["runtime_provider_transport"] = "claude-headless"
-            task_execution_metadata["network_credential_posture"] = "advisory"
-            if runtime_plan.model_name is not None:
-                task_execution_metadata["runtime_model"] = runtime_plan.model_name
-            return ClaudeWorkspaceRuntimeProvider(
-                task_lock=root_resolution.task_lock,
-                artifact_payload=artifact_payload,
-                kwargs=dict(args),
-                model_name=runtime_plan.model_name,
-                input_artifacts=_workspace_runtime_input_artifacts(self._workspace, args),
-                launch_metadata=task_execution_metadata,
-            )
-        if execution_plan.mode != "confined_process" or placement_decision.resolved != "jail":
-            return None
         if resolved_graph.dependencies:
-            raise RunStartError("confined retained workspace runs do not yet support linked task dependencies")
-        artifact_payload = _read_task_artifact(self.mg, root_resolution.task_lock.artifact_ref)
-        task_execution_metadata["launch_confined_attempted"] = False
-        if multi_binding is not None:
-            # Lane C jailed path: one in-body handle per named binding, each with its own clamped
-            # authority + sub-root — never a run-wide `repo_authority` scalar (the S2 collapse).
-            return _confined_multi_binding_provider(
-                artifact_payload=artifact_payload,
-                args=args,
-                binding_authorities=multi_binding.binding_authorities,
-                launch_metadata=task_execution_metadata,
+            raise RunStartError("workspace runs do not yet support linked task dependencies")
+        if runtime_plan.uses_execution_provider:
+            from shepherd_dialect.workspace_control.agent_dispatch import agent_provider
+
+            return agent_provider(
+                self._workspace,
+                root_resolution.task_lock,
+                runtime_plan,
+                args,
+                authority=authority_decision.repo_authority,
+                jailed=placement_decision.resolved == "jail",
+                metadata=task_execution_metadata,
+                edit=edit,
             )
-        if single_binding_authority is None:
-            raise RunStartError("single-binding workspace run requires a GitRepo handle parameter")
-        return ConfinedRootTaskProvider(
-            artifact_payload=artifact_payload,
+        task_execution_metadata["launch_confined_attempted"] = False
+        from shepherd_dialect.workspace_control.prepared_execution import (
+            PreparedRootTaskProvider,
+        )
+
+        authorities = (
+            multi_binding.binding_authorities
+            if multi_binding is not None
+            else (() if single_binding_authority is None else (single_binding_authority,))
+        )
+        return PreparedRootTaskProvider(
+            admission=enter_retained_admission(self.mg, admission_stack, root_resolution.task_lock, progress),
             kwargs=dict(args),
-            binding_authorities=(single_binding_authority,),
+            binding_authorities=authorities,
             launch_metadata=task_execution_metadata,
         )
 
@@ -2723,6 +2424,7 @@ class RunControlClient:
         root_resolution: TaskResolutionRecord,
         resolved_graph: ResolvedTaskGraph,
         single_binding_authority: ConfinedBindingAuthority,
+        execution_provider: Any,
     ) -> tuple[Any, tuple[TaskResolutionRecord, ...], tuple[TaskExecutionRecord, ...]]:
         """Execute a workspace-control task through authority terminalization."""
         from vcs_core.runtime_api import AuthorityExecutionOutcome
@@ -2742,165 +2444,39 @@ class RunControlClient:
                 "launch_surface": root_resolution.launch_surface,
             },
         )
-        recorded_value, task_resolutions, task_executions = self._execute_nucleus_runtime_run(
+        recorded_value, task_resolutions, task_executions = self._execute_nucleus_confined_root_runtime_run(
             run_ref=run_ref,
-            args=args,
             authority_decision=authority_decision,
             parent_scope=parent_scope,
             root_resolution=root_resolution,
-            resolved_graph=resolved_graph,
             execution_options=execution_options,
             error_cls=_NucleusAuthorityRunExecutionError,
             single_binding_authority=single_binding_authority,
+            execution_provider=execution_provider,
+            executor_descriptor=RuntimeProviderTaskExecutorDescriptor("in_process"),
+            task_execution_metadata={"authority_evidence_provider": getattr(execution_provider, "provider_id", None)},
         )
         if not isinstance(recorded_value, AuthorityExecutionOutcome):
             raise RunStartError("nucleus authority workspace run did not return an authority execution outcome")
         return recorded_value, task_resolutions, task_executions
 
     @terminate_as_interrupt()
-    def _execute_nucleus_runtime_run(
-        self,
-        *,
-        run_ref: str,
-        args: Mapping[str, Any],
-        authority_decision: WorkspaceAuthorityDecision,
-        parent_scope: Any,
-        root_resolution: TaskResolutionRecord,
-        resolved_graph: ResolvedTaskGraph,
-        execution_options: Any,
-        error_cls: type[_NucleusRunExecutionError],
-        execution_provider: Any | None = None,
-        executor_descriptor: TaskExecutor | None = None,
-        task_execution_metadata: Mapping[str, object] | None = None,
-        multi_binding: _MultiBindingRunStaging | None = None,
-        single_binding_authority: ConfinedBindingAuthority | None = None,
-    ) -> tuple[Any, tuple[TaskResolutionRecord, ...], tuple[TaskExecutionRecord, ...]]:
-        """Execute a workspace-control task through vcs-core's runtime command."""
-        if execution_provider is not None:
-            return self._execute_nucleus_confined_root_runtime_run(
-                run_ref=run_ref,
-                args=args,
-                authority_decision=authority_decision,
-                parent_scope=parent_scope,
-                root_resolution=root_resolution,
-                execution_options=execution_options,
-                execution_provider=execution_provider,
-                executor_descriptor=executor_descriptor,
-                task_execution_metadata=task_execution_metadata,
-                error_cls=error_cls,
-                multi_binding=multi_binding,
-                single_binding_authority=single_binding_authority,
-            )
-        if multi_binding is None and single_binding_authority is None:
-            raise RunStartError("single-binding workspace run requires a GitRepo handle parameter")
-        task_executions: list[TaskExecutionRecord] = []
-        runtime_ref: TaskRuntimeContext | None = None
-
-        def task_body(_stack: Any, *, working_path: str) -> object:
-            nonlocal runtime_ref
-            bindings_handles: dict[str, Any] | None = None
-            if multi_binding is not None:
-                # Lane C advisory (all-RW) path: inject one in-process carrier per named binding,
-                # by parameter name, each rooted at its own sub-root with its own clamped authority
-                # (the in-process mirror of the confined runner's per-binding handles). kwargs
-                # collisions fail closed, mirroring the runner's `_binding_handles`.
-                bindings_handles = _in_process_binding_carriers(
-                    working_path=working_path,
-                    binding_authorities=multi_binding.binding_authorities,
-                )
-                collisions = sorted(set(bindings_handles) & set(args))
-                if collisions:
-                    raise WorkspaceControlError(
-                        f"binding parameter(s) {collisions} collide with task arguments — refusing to inject"
-                    )
-                repo: Any = None
-            else:
-                assert single_binding_authority is not None
-                bindings_handles = _in_process_binding_carriers(
-                    working_path=working_path,
-                    binding_authorities=(single_binding_authority,),
-                )
-                collisions = sorted(set(bindings_handles) & set(args))
-                if collisions:
-                    raise WorkspaceControlError(
-                        f"binding parameter(s) {collisions} collide with task arguments — refusing to inject"
-                    )
-                repo = bindings_handles[single_binding_authority.param]
-            runtime = TaskRuntimeContext(
-                workspace=self._workspace,
-                run_ref=run_ref,
-                graph=resolved_graph,
-                repo=repo,
-                root_resolution=root_resolution,
-                task_execution_metadata=task_execution_metadata,
-            )
-            runtime_ref = runtime
-            token = _CURRENT_TASK_RUNTIME.set(runtime)
-            request = TaskExecutionRequest(
-                run_ref=run_ref,
-                task_lock=root_resolution.task_lock,
-                repo=repo,
-                kwargs=dict(args),
-                call_kind="root_run",
-                resolution_id=root_resolution.resolution_id,
-                metadata=dict(task_execution_metadata or {}),
-                bindings=bindings_handles,
-            )
-            started = _started_task_execution_record(self._workspace.task_executor, request)
-            try:
-                result = self._workspace.task_executor.execute(self._workspace, request)
-            except Exception as exc:
-                failed_execution = _failed_task_execution_record(started, exc)
-                task_executions.append(failed_execution)
-                raise
-            else:
-                task_executions.append(_completed_task_execution_record(started))
-                return _portable_runtime_result(result)
-            finally:
-                _CURRENT_TASK_RUNTIME.reset(token)
-
-        task_body.__module__ = root_resolution.task_lock.task_id.rpartition(".")[0] or task_body.__module__
-        task_body.__qualname__ = root_resolution.task_lock.task_id
-        task_body.__name__ = root_resolution.task_lock.task_id.rsplit(".", 1)[-1]
-        try:
-            recorded = self.mg.execute_recorded(
-                "runtime",
-                "run",
-                scope=parent_scope,
-                task_body=task_body,
-                may=_runtime_provenance_may(authority_decision, multi_binding),
-                execution_options=execution_options,
-            )
-        except Exception as exc:
-            runtime = runtime_ref
-            task_runtime_executions: tuple[TaskExecutionRecord, ...] = (
-                () if runtime is None else runtime.task_executions
-            )
-            raise error_cls(
-                exc,
-                task_resolutions=(root_resolution,) if runtime is None else runtime.task_resolutions,
-                task_executions=(*task_runtime_executions, *task_executions),
-            ) from exc
-        runtime = runtime_ref
-        if runtime is None:
-            raise RunStartError("nucleus workspace run did not enter task runtime")
-        return recorded.value, runtime.task_resolutions, (*runtime.task_executions, *task_executions)
-
     def _execute_nucleus_confined_root_runtime_run(
         self,
         *,
         run_ref: str,
-        args: Mapping[str, Any],
         authority_decision: WorkspaceAuthorityDecision,
         parent_scope: Any,
         root_resolution: TaskResolutionRecord,
         execution_options: Any,
         execution_provider: Any,
-        executor_descriptor: TaskExecutor | None,
+        executor_descriptor: TaskExecutorDescriptor | None,
         task_execution_metadata: Mapping[str, object] | None,
         error_cls: type[_NucleusRunExecutionError],
+        running: RunRecord | None = None,
         multi_binding: _MultiBindingRunStaging | None = None,
         single_binding_authority: ConfinedBindingAuthority | None = None,
+        progress: _RetainedRunProgress | None = None,
     ) -> tuple[Any, tuple[TaskResolutionRecord, ...], tuple[TaskExecutionRecord, ...]]:
         """Execute a root workspace task via an execution-bound confined provider."""
         executor = executor_descriptor or ConfinedProcessTaskExecutorDescriptor()
@@ -2916,40 +2492,22 @@ class RunControlClient:
             # driver joins it to the clone working path (the run executes in an overlay clone whose
             # absolute path differs from the bound workspace roots). The recorded `may` is
             # provenance only (never a run-wide scalar — the S2 collapse the tripwire forbids).
-            request_repo: Any = {
-                "bindings": [
-                    {"param": a.param, "binding": a.binding, "authority": a.authority, "root": a.root}
-                    for a in multi_binding.binding_authorities
-                ]
-            }
             binding_grants: Any = [
                 BindingRootGrant(binding=a.binding, root=a.root, writable=a.authority == "readwrite")
                 for a in multi_binding.binding_authorities
             ]
         else:
-            if single_binding_authority is None:
-                raise RunStartError("single-binding workspace run requires a GitRepo handle parameter")
-            request_repo = {
-                "bindings": [
-                    {
-                        "param": single_binding_authority.param,
-                        "binding": single_binding_authority.binding,
-                        "authority": single_binding_authority.authority,
-                        "root": single_binding_authority.root,
-                    }
-                ]
-            }
-            binding_grants = None
-        request = TaskExecutionRequest(
+            binding_grants = [] if single_binding_authority is None else None
+        request = _TaskExecutionRecordRequest(
             run_ref=run_ref,
             task_lock=root_resolution.task_lock,
-            repo=request_repo,
-            kwargs=dict(args),
-            call_kind="root_run",
             resolution_id=root_resolution.resolution_id,
             metadata=execution_metadata,
         )
         started = _started_task_execution_record(executor, request)
+        if progress is not None:
+            progress.executions = (started,)
+            progress.metadata = execution_metadata
 
         def task_body(_stack: Any) -> object:
             return None
@@ -2957,6 +2515,15 @@ class RunControlClient:
         task_body.__module__ = root_resolution.task_lock.task_id.rpartition(".")[0] or task_body.__module__
         task_body.__qualname__ = root_resolution.task_lock.task_id
         task_body.__name__ = root_resolution.task_lock.task_id.rsplit(".", 1)[-1]
+        completed: TaskExecutionRecord | None = None
+        if running is not None:
+
+            def capture() -> JsonObject:
+                nonlocal completed
+                completed = _completed_task_execution_record(replace(started, metadata=dict(execution_metadata)))
+                return completion_evidence(running, _completed_launch(running, (completed,)))
+
+            execution_options = replace(execution_options, seal_evidence=capture)
         recorded_kwargs: dict[str, Any] = {
             "task_body": task_body,
             "may": _runtime_provenance_may(authority_decision, multi_binding),
@@ -2966,50 +2533,44 @@ class RunControlClient:
         if binding_grants is not None:
             recorded_kwargs["binding_grants"] = binding_grants
         try:
+            if progress is not None:
+                progress.runtime_requested = True
             recorded = self.mg.execute_recorded(
                 "runtime",
                 "run",
                 scope=parent_scope,
                 **recorded_kwargs,
             )
-        except Exception as exc:
+        except (Exception, KeyboardInterrupt, SystemExit) as exc:
+            if not isinstance(exc, Exception) and error_cls is not _NucleusRetainedRunExecutionError:
+                raise
+            materialization = exc.__dict__.get("_vcscore_materialization_cleanup")
+            if isinstance(materialization, dict):
+                execution_metadata["materialization_cleanup"] = dict(materialization)
             failed_started = replace(started, metadata=dict(execution_metadata))
             raise error_cls(
                 exc,
                 task_resolutions=(root_resolution,),
                 task_executions=(_failed_task_execution_record(failed_started, exc),),
             ) from exc
-        completed_started = replace(started, metadata=dict(execution_metadata))
-        return recorded.value, (root_resolution,), (_completed_task_execution_record(completed_started),)
+        if completed is None:
+            if running is not None:
+                raise RunStartError("sealed execution returned without recording completion")
+            completed = _completed_task_execution_record(replace(started, metadata=dict(execution_metadata)))
+        return recorded.value, (root_resolution,), (completed,)
 
     def _append_run_trace(
         self,
         *,
         run_ref: str,
         trace_ref: TraceRef,
-        resolved: ResolvedTask,
+        resolved: ResolvedTask | PreparedTaskLock,
         status: str,
+        executions: tuple[TaskExecutionRecord, ...] = (),
     ) -> str | None:
-        payload: JsonObject = {
-            "trace_runtime": "shepherd.workspace_control.trace.v1",
-            "trace_owner_id": f"task:{resolved.task_id}@{resolved.version}:{run_ref}",
-            "frontier_id": trace_ref.frontier_id,
-            "run_ref": run_ref,
-            "identity_domain": VCSCORE_DOMAIN,
-            "events": [
-                {
-                    "id": f"{run_ref}:terminal",
-                    "kind": "run.lifecycle",
-                    "transition": status,
-                    "terminal_status": status,
-                    "task_id": resolved.task_id,
-                    "task_version": resolved.version,
-                    "artifact_digest": resolved.artifact_digest,
-                }
-            ],
-            "causal_edges": [],
-            "owner_paths": {f"task:{resolved.task_id}@{resolved.version}:{run_ref}": [f"{run_ref}:terminal"]},
-        }
+        payload = run_trace_payload(
+            run_ref=run_ref, trace_ref=trace_ref, resolved=resolved, status=status, executions=executions
+        )
         outcome = self.mg.exec("trace", "append", scope=self.mg.ground, payload=payload)
         return outcome.oids[0] if outcome.oids else None
 
@@ -3019,12 +2580,14 @@ class RunControlClient:
         *,
         args_payload: Mapping[str, object] | None = None,
         flow_run_payload: Mapping[str, object] | None = None,
+        staged_file: RawFilePut | None = None,
     ) -> str:
         return publish_run_record(
             self.mg,
             record,
             args_payload=args_payload,
             flow_run_payload=flow_run_payload,
+            **({"staged_file": staged_file} if staged_file is not None else {}),
         )
 
     def _publish_resolution_record(self, run_ref: str, resolution: TaskResolutionRecord) -> str:
@@ -3033,7 +2596,9 @@ class RunControlClient:
         except RunLedgerPublishError as exc:
             raise RunStartError(str(exc)) from exc
 
-    def _publish_terminal_record(self, record: RunRecord) -> RunRecord:
+    def _publish_terminal_record(self, record: RunRecord, *, recovering: RunRecord | None = None) -> RunRecord:
+        if recovering is not None:
+            return complete_interrupted_run(self.mg, recovering, record)
         return publish_terminal_run_record(self.mg, record)
 
     def _merge_current_run_state(self, record: RunRecord) -> RunRecord:
@@ -3042,87 +2607,28 @@ class RunControlClient:
         return merge_current_run_state(self.mg, record)
 
 
-@dataclass(frozen=True)
-class _TaskSource:
-    import_path: str
-    module_name: str
-    qualname: str
-    file_path: Path | None
-    source_text: str
-    callable: Callable[..., Any] | None
-    signature_schema: JsonObject | None = None
-    provenance_kind: str = "imported_source"
+def _refuse_producer(produced_by_run: str | None, source_identity: str | None = None) -> None:
+    """Refuse unverifiable assertions before looking up a run or capturing source bytes."""
+    if produced_by_run is not None or source_identity is not None:
+        from shepherd_dialect.workspace_control.registration_records import UNSUPPORTED_PRODUCER
 
-
-@dataclass(frozen=True)
-class _TaskLibraryMutation:
-    kind: TaskLibraryMutationKind
-    task_id: str
-    source: _TaskSource
-    may_default: str
-    declared_dependencies: Mapping[str, DeclaredTaskDependency]
-    metadata: JsonObject
-    base_version: str | None
-    produced_by_run: str | None
-    derived_from: tuple[str, ...]
-    source_identity: str | None
-
-
-@dataclass(frozen=True)
-class _SourceIdentity:
-    world_oid: str
-    path: str
-
-
-def _validate_run_produced_source_identity(
-    mg: Any,
-    produced_by_run: str,
-    source_identity: str | None,
-) -> None:
-    if source_identity is None:
-        raise TaskRegistrationError("tasks.update requires source_identity for task definitions produced by a run")
-    identity = _parse_source_identity(source_identity)
-    record = get_run(mg, produced_by_run)
-    if record is None:
-        raise TaskRegistrationError(f"source_identity cites missing produced_by_run {produced_by_run!r}")
-    if not run_has_published_workspace_output(record):
-        raise TaskRegistrationError(
-            f"source_identity produced_by_run {produced_by_run!r} has no published workspace output"
-        )
-    if not run_can_produce_source_identity(record, identity.world_oid):
-        raise TaskRegistrationError("source_identity world does not match the produced_by_run workspace output world")
-
-
-def _parse_source_identity(value: str) -> _SourceIdentity:
-    if not isinstance(value, str) or not value:
-        raise TaskRegistrationError("source_identity must be a non-empty string")
-    prefix = "world:"
-    marker = ":path:"
-    if not value.startswith(prefix) or marker not in value:
-        raise TaskRegistrationError("source_identity must be shaped as world:<world_oid>:path:<relative_path>")
-    world_oid, path = value[len(prefix) :].split(marker, 1)
-    if not world_oid:
-        raise TaskRegistrationError("source_identity world oid must be non-empty")
-    _validate_source_identity_path(path)
-    return _SourceIdentity(world_oid=world_oid, path=path)
-
-
-def _validate_source_identity_path(path: str) -> None:
-    if not path:
-        raise TaskRegistrationError("source_identity path must be non-empty")
-    parsed = PurePosixPath(path)
-    if path in {".", ".."} or parsed.is_absolute() or any(part in {"", ".", ".."} for part in parsed.parts):
-        raise TaskRegistrationError("source_identity path must be a relative workspace path")
+        raise TaskRegistrationError(UNSUPPORTED_PRODUCER)
 
 
 def _task_not_found_message(task_ref_id: str, *, from_callable: bool = False) -> str:
+    # Registration accepts a canonical import path or explicit source only; no active diagnostic
+    # may recommend passing a callable to register().
+    register_remedy = (
+        "register it first with `ws.tasks.register('module:qualname')` or "
+        "`ws.tasks.register_source(...)`, then run by the returned task id"
+    )
     if task_ref_id.startswith(GENERATED_MODULE_PREFIX):
-        hint = " — register it first, e.g. `ws.tasks.register(the_task)`"
+        hint = f" — {register_remedy}"
     elif from_callable:
         # The lookup id was derived from a task callable, but registration used a
         # different id — the caller passed `task_id=` at register time. Name that case.
         hint = (
-            " — resolved from a task callable; register it first, or if you registered "
+            f" — resolved from a task callable; {register_remedy}, or if you registered "
             "with an explicit `task_id=`, run with that id string"
         )
     else:
@@ -3134,31 +2640,26 @@ def _task_ref_is_callable(task_ref: object) -> bool:
     return callable(task_ref) and not isinstance(task_ref, str)
 
 
-def _task_value_param_names(signature_schema: Mapping[str, object] | None) -> set[str] | None:
+def _task_value_param_names(contract: CompiledTaskContract | PreparedTaskContract | None) -> set[str] | None:
     """Names of a task's *value* parameters (everything but handle grants), or None if unknown.
 
-    Handle parameters carry a ``gitrepo_grant`` descriptor in the signature schema and are fed
+    Handle parameters carry a grant in the canonical contract and are fed
     by ``repo=`` / ``bindings=``, so they are excluded. Unannotated parameters, including one
     literally named ``repo``, are value parameters. The shadow-name guard only concerns
     parameters a caller would pass as keyword values. Returns None when the schema is missing
     or malformed, which the guard treats as "cannot check, do not fire".
     """
-    if not signature_schema:
+    if contract is None:
         return None
-    raw_parameters = signature_schema.get("parameters")
-    if not isinstance(raw_parameters, list | tuple):
-        return None
-    names: set[str] = set()
-    for raw_parameter in raw_parameters:
-        if not isinstance(raw_parameter, Mapping):
-            continue
-        name = raw_parameter.get("name")
-        if not isinstance(name, str):
-            continue
-        if raw_parameter.get("gitrepo_grant") is not None:
-            continue  # handle parameter — fed by repo=/bindings=, never a bare keyword value
-        names.add(name)
-    return names
+    if isinstance(contract, PreparedTaskContract):
+        parameters = contract.to_json()["parameters"]
+        assert isinstance(parameters, list)
+        return {
+            parameter["name"]
+            for parameter in parameters
+            if isinstance(parameter, dict) and "grant" not in parameter and isinstance(parameter.get("name"), str)
+        }
+    return {parameter.name for parameter in contract.parameters if parameter.grant is None}
 
 
 def _shadowed_run_option_message(shadowed: Sequence[str]) -> str:
@@ -3174,442 +2675,6 @@ def _shadowed_run_option_message(shadowed: Sequence[str]) -> str:
         f"{base}. If parameter 'repo' is meant to receive the workspace handle, annotate it as "
         "GitRepo or May[GitRepo, ...]"
     )
-
-
-def _resolve_task_source(source: str | Callable[..., Any]) -> _TaskSource:
-    if isinstance(source, str):
-        task_body = resolve_task_id(source)
-        import_path = _canonical_import_path(source)
-        return _task_source_from_callable(import_path, task_body)
-    if callable(source):
-        import_path = _import_path_for_callable(source)
-        task_body = resolve_task_id(import_path)
-        if task_body is not source:
-            raise TaskRegistrationError(f"callable {source!r} does not resolve stably from {import_path!r}")
-        return _task_source_from_callable(import_path, source)
-    raise TaskRegistrationError("task source must be an import path string or callable")
-
-
-def _task_source_from_callable(import_path: str, task_body: Callable[..., Any]) -> _TaskSource:
-    module_name, _, qualname = import_path.partition(":")
-    if not module_name or not qualname:
-        raise TaskRegistrationError(f"task source {import_path!r} is not a canonical import path")
-    # The executing artifact is always a plain function; `@sp.task` is a caller-side
-    # affordance. Unwrap so source capture, execution, and re-import all key off the
-    # underlying function.
-    plain_body = inspect.unwrap(task_body)
-    # A task defined in a run-as-script module (`__main__`) has no importable home:
-    # whole-file capture would embed the driver script as the artifact. Capture the
-    # definition alone instead — sound exactly for bodyless tasks (self-contained by
-    # construction); refuse a script-defined body loudly.
-    if module_name == "__main__":
-        return _generated_source_from_main_callable(qualname, plain_body)
-    source_file = inspect.getsourcefile(plain_body)
-    if source_file is None:
-        raise TaskRegistrationError(f"task source {import_path!r} has no readable source file")
-    file_path = Path(source_file)
-    try:
-        source_text = file_path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise TaskRegistrationError(f"task source file {source_file!r} is not readable") from exc
-    task_source = _TaskSource(
-        import_path=import_path,
-        module_name=module_name,
-        qualname=qualname,
-        file_path=file_path,
-        source_text=source_text,
-        callable=plain_body,
-        # Every _TaskSource carries the compiled signature schema, so the task-ceiling
-        # derivation (`_ceiling_from_signature_schema`) reads authority off one seam —
-        # the same per-parameter grant descriptors every registration path produces —
-        # rather than a second walk of the live annotations.
-        signature_schema=_signature_schema(plain_body),
-        provenance_kind="imported_source",
-    )
-    _validate_single_file_capture_imports(task_source)
-    return task_source
-
-
-def _generated_source_from_main_callable(qualname: str, plain_body: Callable[..., Any]) -> _TaskSource:
-    """Capture a ``__main__``-defined task at definition scope (bodyless only).
-
-    A run-as-script module is not importable in the confined runner, so the artifact
-    cannot be "the module file". For a bodyless task the definition is the whole
-    contract, so we synthesize a minimal module carrying just the (decorator-stripped)
-    def plus the ``shepherd`` import its annotations need. A script-defined *body* is
-    refused: its statements may reference module-level names that would not survive
-    definition-scoped extraction, and silently capturing the whole script is the
-    footgun this replaces.
-    """
-    from shepherd_runtime.nucleus import classify_task_body
-
-    if "<locals>" in getattr(plain_body, "__qualname__", ""):
-        raise TaskRegistrationError(f"cannot register local function {qualname!r}: define the task at module scope")
-    classification = classify_task_body(plain_body)
-    if classification != "bodyless":
-        raise TaskRegistrationError(
-            f"task {qualname!r} is defined in a run-as-script module (__main__) with a "
-            f"{'non-empty' if classification == 'bodied' else 'non-introspectable'} body; "
-            "move it to an importable module (e.g. tasks.py) and register it from there, "
-            "so its artifact is the module rather than the whole script"
-        )
-    try:
-        definition = textwrap.dedent(inspect.getsource(plain_body))
-    except (OSError, TypeError) as exc:
-        raise TaskRegistrationError(
-            f"task {qualname!r} has no readable source; define it in an importable module"
-        ) from exc
-    definition = _strip_leading_decorators(definition, qualname)
-    module_name = f"{GENERATED_MODULE_PREFIX}{qualname.replace('.', '_')}"
-    source_text = f"import shepherd as sp\nfrom shepherd import GitRepo, May, ReadOnly, ReadWrite\n\n{definition}"
-    _fence_generated_module_resolves(source_text, qualname)
-    return _task_source_from_source_text(
-        module_name=module_name,
-        qualname=qualname,
-        source_text=source_text,
-    )
-
-
-def _fence_generated_module_resolves(source_text: str, qualname: str) -> None:
-    """Refuse a generated artifact whose annotations name things only ``__main__`` has.
-
-    The generated module carries only the public Shepherd permission vocabulary plus the
-    def, so its signature annotations must resolve against that vocabulary and builtins.
-    We reconstruct the artifact and force its annotations to evaluate against that same
-    namespace: a name the signature needs but the artifact lacks raises ``NameError``,
-    which we turn into a teachable refusal instead of a confusing in-jail failure later.
-    """
-    try:
-        # dont_inherit=True: the generated module has no `from __future__ import
-        # annotations`, so it does not inherit this module's PEP 563 posture.
-        code = compile(source_text, f"<shepherd-generated:{qualname}>", "exec", dont_inherit=True)
-        namespace: dict[str, Any] = {}
-        exec(code, namespace)  # noqa: S102
-        # Force annotation evaluation explicitly rather than relying on the ``def``
-        # statement to do it. Through Python 3.13 the def eager-evaluates annotations,
-        # so the exec above already raised; on 3.14+ (PEP 649/749) annotation
-        # evaluation is deferred, so the def succeeds and the check must force it.
-        # ``get_type_hints`` resolves against the artifact's own globals (which carry
-        # only the public Shepherd permission vocabulary), so an undefined script-local
-        # name raises ``NameError`` on every supported Python.
-        fn = namespace.get(qualname)
-        if fn is not None:
-            get_type_hints(fn, globalns=namespace, include_extras=True)
-    except NameError as exc:
-        raise TaskRegistrationError(
-            f"task {qualname!r} has a signature that references a name only its script defines "
-            f"({exc}); the generated task artifact carries only Shepherd's public permission "
-            "vocabulary. Move the task to an importable module so its dependencies travel with it."
-        ) from exc
-
-
-def _strip_leading_decorators(definition: str, qualname: str) -> str:
-    """Remove decorator lines above the def so the generated artifact is a plain fn."""
-    tree = ast.parse(definition)
-    func = next(
-        (node for node in tree.body if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)),
-        None,
-    )
-    if func is None:
-        raise TaskRegistrationError(f"generated task source for {qualname!r} has no function definition")
-    func.decorator_list = []
-    return ast.unparse(func)
-
-
-def _task_source_from_source_text(
-    *,
-    module_name: str,
-    qualname: str,
-    source_text: str,
-) -> _TaskSource:
-    _require_non_empty_task_source_field(module_name, "module")
-    _require_non_empty_task_source_field(qualname, "entrypoint")
-    _require_non_empty_task_source_field(source_text, "source_text")
-    try:
-        tree = ast.parse(source_text, filename=f"<shepherd-generated:{module_name}>")
-    except SyntaxError as exc:
-        raise TaskRegistrationError(f"generated task source {module_name!r} is not valid Python") from exc
-    signature_schema = _signature_schema_from_ast(tree, module_name=module_name, qualname=qualname)
-    task_source = _TaskSource(
-        import_path=f"{module_name}:{qualname}",
-        module_name=module_name,
-        qualname=qualname,
-        file_path=None,
-        source_text=source_text,
-        callable=None,
-        signature_schema=signature_schema,
-        provenance_kind="generated_source",
-    )
-    _validate_single_file_capture_imports(task_source)
-    return task_source
-
-
-def _require_non_empty_task_source_field(value: object, field_name: str) -> None:
-    if not isinstance(value, str) or not value:
-        raise TaskRegistrationError(f"generated task {field_name} must be a non-empty string")
-
-
-def _canonical_import_path(source: str) -> str:
-    module_name, sep, attr_name = source.partition(":")
-    if sep:
-        return f"{module_name}:{attr_name}"
-    module_name, dot, attr_name = source.rpartition(".")
-    if not dot:
-        raise TaskRegistrationError(
-            f"task source {source!r} is not a fully-qualified import path ('pkg.module:attr' or 'pkg.module.attr')"
-        )
-    return f"{module_name}:{attr_name}"
-
-
-def _validate_single_file_capture_imports(source: _TaskSource) -> None:
-    try:
-        tree = ast.parse(source.source_text, filename=_source_filename(source))
-    except SyntaxError as exc:
-        raise TaskRegistrationError(f"task source {source.import_path!r} is not valid Python") from exc
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                _reject_local_import(source, alias.name, node.lineno)
-        elif isinstance(node, ast.ImportFrom):
-            if node.level:
-                raise TaskRegistrationError(
-                    f"task source {source.import_path!r} uses relative import at line {node.lineno}; "
-                    "register an explicit task bundle instead"
-                )
-            if node.module is not None:
-                _reject_local_import(source, node.module, node.lineno)
-
-
-def _reject_local_import(source: _TaskSource, module_name: str, line: int) -> None:
-    top_level = module_name.split(".", 1)[0]
-    current_top_level = source.module_name.split(".", 1)[0]
-    if top_level == current_top_level:
-        raise TaskRegistrationError(
-            f"task source {source.import_path!r} imports same-package module {module_name!r} at line {line}; "
-            "register an explicit task bundle instead"
-        )
-    if source.file_path is None:
-        return
-    source_dir = source.file_path.parent
-    if (source_dir / f"{top_level}.py").exists() or (source_dir / top_level / "__init__.py").exists():
-        raise TaskRegistrationError(
-            f"task source {source.import_path!r} imports local module {top_level!r} at line {line}; "
-            "register an explicit task bundle instead"
-        )
-
-
-def _source_filename(source: _TaskSource) -> str:
-    if source.file_path is None:
-        return f"<shepherd-generated:{source.module_name}>"
-    return str(source.file_path)
-
-
-def _import_path_for_callable(task_body: Callable[..., Any]) -> str:
-    module_name = getattr(task_body, "__module__", "")
-    qualname = getattr(task_body, "__qualname__", getattr(task_body, "__name__", ""))
-    if not module_name or not qualname or "<locals>" in qualname:
-        raise TaskRegistrationError(f"callable {task_body!r} does not have a stable import path")
-    return f"{module_name}:{qualname}"
-
-
-def _default_task_id(import_path: str) -> str:
-    return import_path.replace(":", ".")
-
-
-# Ceiling provenance — durable registry vocabulary (recorded on every registration so a
-# ceiling that came from the call site is never indistinguishable from one the signature
-# earned). Reserving unemitted values now is free; re-carving the enum later is a compat
-# event (the naming-vs-identity discipline).
-CEILING_PROVENANCE_EXPLICIT = "explicit"  # the registration `may_default=` kwarg
-CEILING_PROVENANCE_DECLARED = "declared"  # reserved: definition-site `@task(may=...)`,
-#   wired when the Match-surface-to-profile lowering lands (needs the Match algebra; today
-#   the decorator's `may` is not lowered to a coarse profile at registration).
-CEILING_PROVENANCE_DERIVED = "derived"  # the grant-lattice join over the signature's grants
-CEILING_PROVENANCE_DEFAULT = "default"  # no authority grants in the signature
-CEILING_PROVENANCE_DEFAULT_UNKNOWN_GRANT = "default_unknown_grant"  # reserved: a grant is
-#   present but uncompilable. The schema seam fails closed on such grants *before* this
-#   point today, so this value is not currently emitted; it is the labeled home for a
-#   future soft-profile that would admit-then-refuse rather than refuse at build.
-
-CEILING_PROVENANCE_METADATA_KEY = "shepherd.ceiling_provenance"
-
-
-def _resolve_task_may_default(explicit: str | None, source: _TaskSource) -> str:
-    return _resolve_task_may_default_with_provenance(explicit, source)[0]
-
-
-def _resolve_task_may_default_with_provenance(explicit: str | None, source: _TaskSource) -> tuple[str, str]:
-    """Resolve the task-level may ceiling and record where it came from.
-
-    Priority: an explicit ``may_default=`` override wins (loud, provenance ``explicit``);
-    otherwise the ceiling is derived from the signature's compiled grants — the join over
-    the grant lattice (``derived``), or the workspace default when the signature declares
-    no grants (``default``). One seam, every registration path.
-    """
-    if explicit is not None:
-        return _canonical_may(explicit), CEILING_PROVENANCE_EXPLICIT
-    ceiling, provenance = _ceiling_from_signature_schema(source.signature_schema)
-    if ceiling is None:
-        return _canonical_may(DEFAULT_WORKSPACE_MAY_PROFILE), provenance
-    return _canonical_may(ceiling), provenance
-
-
-def _canonical_may(raw_may: str) -> str:
-    try:
-        return canonical_may_profile_name(raw_may)
-    except MayProfileError as exc:
-        raise TaskRegistrationError(str(exc)) from exc
-
-
-def _ceiling_from_signature_schema(signature_schema: JsonObject | None) -> tuple[str | None, str]:
-    """Derive the task ceiling as the join over the signature's grant lattice.
-
-    Returns ``(profile_or_None, provenance)``. ``None`` means the signature declares no
-    grants, so the caller applies the workspace default. Today the lattice is the two-point
-    ``{ReadOnly, ReadWrite}`` profile lattice; when Match-valued grants land (the T4
-    successor spec, T5 behind Wall 2) this join becomes Match union — P-030 §4's
-    the union of parameter grants — the same rule at a wider lattice.
-    """
-    grants = _workspace_gitrepo_grants_by_param(signature_schema or {})
-    if not grants:
-        return None, CEILING_PROVENANCE_DEFAULT
-    any_mutating = any(_grant_descriptor_allows_mutation(descriptor) for descriptor in grants.values())
-    return ("ReadWrite" if any_mutating else "ReadOnly"), CEILING_PROVENANCE_DERIVED
-
-
-def _grant_descriptor_allows_mutation(descriptor: Any) -> bool:
-    # A ReadOnly grant compiles to clauses that all deny mutation (``mutates is False``);
-    # any clause that does not deny mutation makes the grant writable. Mirrors the jail
-    # lowering's `_gitrepo_grant_clamp_allows_mutation` so ceiling and clamp agree.
-    return any(getattr(clause, "mutates", None) is not False for clause in descriptor.clauses)
-
-
-DERIVED_FROM_CALLABLE_METADATA_KEY = "shepherd.derived_from_callable"
-
-
-def _registration_metadata(
-    user_metadata: Mapping[str, object] | None,
-    *,
-    source: object,
-    task_source: _TaskSource,
-    ceiling_provenance: str,
-) -> dict[str, object]:
-    """Build the artifact metadata, recording ceiling provenance and callable origin.
-
-    User metadata may not collide with the reserved ``shepherd.*`` keys — a silent
-    overwrite of provenance would defeat the point of recording it.
-    """
-    resolved: dict[str, object] = dict(user_metadata or {})
-    for reserved in (CEILING_PROVENANCE_METADATA_KEY, DERIVED_FROM_CALLABLE_METADATA_KEY):
-        if reserved in resolved:
-            raise TaskRegistrationError(
-                f"metadata key {reserved!r} is reserved for registration provenance and cannot be set by callers"
-            )
-    resolved[CEILING_PROVENANCE_METADATA_KEY] = ceiling_provenance
-    if callable(source):
-        resolved[DERIVED_FROM_CALLABLE_METADATA_KEY] = {
-            "module": task_source.module_name,
-            "qualname": task_source.qualname,
-            # ``file_path`` is None for a definition-scoped generated (__main__) artifact;
-            # record the originating script instead so ``shepherd task show`` can still
-            # name where it came from.
-            "source_file": (
-                str(task_source.file_path) if task_source.file_path is not None else _callable_source_file(source)
-            ),
-        }
-    return resolved
-
-
-def _callable_source_file(source: object) -> str | None:
-    try:
-        return inspect.getsourcefile(inspect.unwrap(source))  # type: ignore[arg-type]
-    except (TypeError, OSError):
-        return None
-
-
-@dataclass(frozen=True)
-class _WorkspaceControlCarrierGitRepo:
-    """Compatibility repo facade over the runtime command's carrier path.
-
-    Single-binding ``git_repo()`` runs root this at the working path (``binding="workspace"``); a
-    Lane C per-binding handle (LC-3e tail) roots at its own bound sub-root, so a write path is
-    relative to *its own* root and the in-body authority check enforces that binding's clamped grant
-    — the in-process mirror of the confined runner's ``_ConfinedCarrierGitRepo`` second enforcement
-    layer (write refused unless ``authority == "readwrite"``, paths relative POSIX).
-    """
-
-    root: Path
-    authority: str
-    binding: str = "workspace"
-
-    def write(self, path: str, content: bytes, *, mode: int = 0o100644) -> _WorkspaceControlCarrierGitRepo:
-        _validate_workspace_relative_path(path, field_name="workspace repo write path")
-        if not isinstance(content, bytes):
-            raise TypeError("content must be bytes")
-        if self.authority != "readwrite":
-            raise PermissionError(f"GitRepoHandle.write is not permitted under authority={self.authority!r}")
-        if not isinstance(mode, int):
-            raise TypeError("mode must be an int")
-        target = self.root / PurePosixPath(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(content)
-        target.chmod(mode)
-        return self
-
-
-def _in_process_binding_carriers(
-    *,
-    working_path: str | Path,
-    binding_authorities: Sequence[ConfinedBindingAuthority],
-) -> dict[str, _WorkspaceControlCarrierGitRepo]:
-    """Build in-process per-binding carrier handles keyed by parameter name (Lane C, LC-3e tail).
-
-    The in-process analogue of the confined runner's ``_binding_handles``: each handle roots at its
-    own sub-root under the run working path, carries its own clamped authority, and refuses a write
-    under readonly authority — the second enforcement layer's semantics without a jail. A ``""``/``.``
-    root means the whole working path. Param collisions and non-relative roots fail closed, so a
-    malformed staging never injects ambiguous or escaped authority.
-    """
-    if not binding_authorities:
-        raise WorkspaceControlError("multi-binding in-process run requires at least one binding authority")
-    working = Path(working_path)
-    handles: dict[str, _WorkspaceControlCarrierGitRepo] = {}
-    for entry in binding_authorities:
-        if entry.param in handles:
-            raise WorkspaceControlError(f"binding parameter {entry.param!r} collides with another binding")
-        if entry.root in {"", os.curdir}:
-            root = working
-        else:
-            _validate_workspace_relative_path(entry.root, field_name="binding root")
-            root = working / PurePosixPath(entry.root)
-        handles[entry.param] = _WorkspaceControlCarrierGitRepo(
-            root=root, authority=entry.authority, binding=entry.binding
-        )
-    return handles
-
-
-def _validate_workspace_relative_path(path: str, *, field_name: str) -> None:
-    if not isinstance(path, str):
-        raise WorkspaceControlError(f"{field_name} must be a relative POSIX path")
-    parsed = PurePosixPath(path)
-    if path in {"", ".", ".."} or parsed.is_absolute() or any(part in {"", ".", ".."} for part in parsed.parts):
-        raise WorkspaceControlError(f"{field_name} must be a relative POSIX path")
-
-
-def _portable_runtime_result(value: object) -> object:
-    if isinstance(value, _WorkspaceControlCarrierGitRepo):
-        return {
-            "kind": "shepherd.workspace_control.carrier_git_repo_result.v1",
-            "binding": value.binding,
-            "authority": value.authority,
-        }
-    if isinstance(value, tuple):
-        return tuple(_portable_runtime_result(item) for item in value)
-    if isinstance(value, list):
-        return [_portable_runtime_result(item) for item in value]
-    if isinstance(value, dict):
-        return {str(key): _portable_runtime_result(item) for key, item in value.items()}
-    return value
 
 
 def _runtime_may_for_workspace_authority(decision: WorkspaceAuthorityDecision) -> str:
@@ -3652,14 +2717,14 @@ def _multi_binding_execution_descriptor(
 def _multi_binding_placement_decision(
     placement: WorkspaceRunPlacement, staging: _MultiBindingRunStaging
 ) -> _WorkspaceRunPlacementDecision:
-    """Resolve placement for a per-binding run — the W3 honesty rule generalized per binding.
+    """Resolve authority-compatible placement; the selected executor may require a stricter tier.
 
     ``placement="advisory"`` is REFUSED if ANY binding is read-only: an in-process device cannot
     enforce a ReadOnly grant at the syscall, so labelling such a run advisory would be dishonest.
-    ``placement="auto"`` resolves to the jail on a jail-capable host, and to advisory otherwise —
-    but advisory is only legal when no binding is read-only, else it fails closed. ``placement=
-    "jail"`` fails closed on a jail-less host (downstream, via ``launch_confined``), like the
-    single-binding path.
+    ``placement="auto"`` resolves provisionally to the jail on a jail-capable host, and to advisory
+    otherwise. A prepared Body then requires the jail at runtime-plan validation. Advisory is never
+    authority-compatible when a binding is read-only. ``placement="jail"`` fails closed if no
+    native jail is available at executor validation, like the single-binding path.
     """
     requested = _resolve_workspace_run_placement(placement)
     per_binding = staging.decision.repo_authority_by_binding()
@@ -3829,62 +2894,26 @@ def _validate_workspace_runtime_plan_for_placement(
     runtime_plan: WorkspaceRunRuntimePlan,
     placement_decision: _WorkspaceRunPlacementDecision,
 ) -> None:
-    if runtime_plan.provider_kind != "claude":
+    if runtime_plan.minimum_executor_kind == "in_process":
         return
+    owner = "prepared Body" if runtime_plan.provider_kind is None else "runtime provider 'claude'"
     if placement_decision.requested == "advisory":
-        raise RunStartError("runtime provider 'claude' requires placement='auto' or placement='jail'")
+        raise RunStartError(f"{owner} requires placement='auto' or placement='jail'")
     if not native_jail_available():
-        raise RunStartError("runtime provider 'claude' requires native jail support")
+        raise RunStartError(f"{owner} requires native jail support")
     if placement_decision.resolved != "jail":
-        raise RunStartError("runtime provider 'claude' requires native jail placement")
+        raise RunStartError(f"{owner} requires native jail placement")
 
 
-def _workspace_runtime_input_artifacts(
-    workspace: ShepherdWorkspace,
-    args: Mapping[str, object],
-) -> tuple[WorkspaceRuntimeInputArtifact, ...]:
-    return tuple(
-        _workspace_runtime_input_artifact(workspace, ref, index=index)
-        for index, ref in enumerate(iter_run_artifact_input_refs(args), start=1)
+def _completed_launch(running: RunRecord, executions: tuple[TaskExecutionRecord, ...]) -> RunRecord:
+    """Project exactly the launch evidence persisted with a successful execution."""
+    return replace(
+        running,
+        task_executions=executions,
+        launch_context=_terminal_launch_context_with_execution_evidence(running.launch_context),
+        enforcement=_run_enforcement_for_task_executions(executions, fallback=running.enforcement),
+        execution_evidence=_run_execution_evidence_for_task_executions(running.execution_evidence, executions),
     )
-
-
-def _workspace_runtime_input_artifact(
-    workspace: ShepherdWorkspace,
-    ref: RunArtifactInputRef,
-    *,
-    index: int,
-) -> WorkspaceRuntimeInputArtifact:
-    matches = [
-        output
-        for output in workspace.runs.outputs(run_ref=ref.run_ref, binding=ref.binding)
-        if output.output_id == ref.output_id
-    ]
-    if not matches:
-        raise WorkspaceControlError(f"run artifact input ref cannot resolve output {ref.output_id!r}")
-    output = matches[0]
-    data = output.read_file(ref.path)
-    if data is None:
-        raise WorkspaceControlError(f"run artifact input ref path is not present: {ref.path!r}")
-    label = _runtime_input_label(ref)
-    materialized_path = f"{CLAUDE_WORKSPACE_INPUT_DIR}/{index:02d}-{label}/{PurePosixPath(ref.path).as_posix()}"
-    return WorkspaceRuntimeInputArtifact(
-        source_run_ref=ref.run_ref,
-        source_output_id=ref.output_id,
-        source_output_name=ref.output_name,
-        source_binding=ref.binding,
-        source_path=ref.path,
-        materialized_path=materialized_path,
-        content=data[0],
-        label=ref.label,
-        content_digest=ref.content_digest,
-    )
-
-
-def _runtime_input_label(ref: RunArtifactInputRef) -> str:
-    raw = ref.label or ref.output_id
-    label = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "-" for ch in raw.lower()).strip("-")
-    return label[:48] or "artifact"
 
 
 def _terminal_launch_context_with_execution_evidence(
@@ -3988,28 +3017,18 @@ def _nucleus_output_citations_for_sealed_execution(
     workspace: ShepherdWorkspace,
     *,
     trace_ref: TraceRef,
-    sealed_execution: Any,
+    completion: RetainedCompletion,
 ) -> dict[str, RunOutputCitationRef]:
     from shepherd_dialect.workspace_control.output_publication import publish_run_output_descriptor
     from shepherd_dialect.workspace_control.outputs import run_output_publication_from_seal_handoff
 
     draft = run_output_publication_from_seal_handoff(
-        sealed_execution.handoff,
-        parent=sealed_execution.seal_result.parent,
+        completion.handoff,
+        parent=completion.parent,
         trace_ref=trace_ref,
     )
-    return {draft.output_name: publish_run_output_descriptor(workspace.trace_store_path, draft)}
-
-
-def _output_publication_error(exc: BaseException, *, sealed_execution: Any) -> JsonObject:
-    handoff = sealed_execution.handoff
     return {
-        "type": type(exc).__name__,
-        "message": str(exc),
-        "stage": "output_publication",
-        "phase": "run_output_descriptor",
-        "retained_custody_ref": handoff.handoff_ref,
-        "retained_output_world_oid": handoff.output_world_oid,
+        draft.output_name: publish_run_output_descriptor(workspace.trace_store_path, draft, verify_custody=workspace.mg)
     }
 
 
@@ -4073,7 +3092,7 @@ def _authority_terminalization_message_for(outcome: str, settlement: str, reason
     return f"authority {outcome} ({settlement}){reason}"
 
 
-def _pending_filesystem_authority_settlement_for_run(mg: Any, run_ref: str) -> Any | None:
+def _pending_filesystem_authority_settlement_for_run(mg: VcsCore, run_ref: str) -> Any | None:
     for pending in mg.authority_settlement_pending_records():
         if pending.get("transaction_kind", "filesystem_merge") != "filesystem_merge":
             continue
@@ -4087,7 +3106,7 @@ def _pending_filesystem_authority_settlement_for_run(mg: Any, run_ref: str) -> A
 
 
 def _authority_settlement_for_operation(
-    mg: Any,
+    mg: VcsCore,
     *,
     parent_scope: Any,
     settlement_operation_id: str,
@@ -4152,7 +3171,7 @@ def _runtime_operation_id_for_driver_result(driver_result: Any) -> str | None:
 
 
 def _retained_output_settlement_authority_provider(
-    mg: Any,
+    mg: VcsCore,
     output: Any,
     *,
     transaction_kind: str = "retained_output_selection",
@@ -4174,276 +3193,6 @@ def _retained_output_settlement_authority_provider(
         )
     except (TypeError, ValueError, MayProfileError) as exc:
         raise WorkspaceControlError(str(exc)) from exc
-
-
-def _task_source_signature_schema(source: _TaskSource) -> JsonObject:
-    if source.signature_schema is not None:
-        return dict(source.signature_schema)
-    if source.callable is None:
-        raise TaskRegistrationError(f"task source {source.import_path!r} has no signature metadata")
-    return _signature_schema(source.callable)
-
-
-def _signature_schema_from_ast(tree: ast.Module, *, module_name: str, qualname: str) -> JsonObject:
-    parts = qualname.split(".")
-    if not parts or any(not part for part in parts):
-        raise TaskRegistrationError(f"generated task entrypoint {module_name}:{qualname} is not valid")
-    if len(parts) != 1:
-        raise TaskRegistrationError(
-            f"generated task entrypoint {module_name}:{qualname} must be a top-level function or class"
-        )
-    entrypoint = next(
-        (
-            node
-            for node in tree.body
-            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) and node.name == parts[0]
-        ),
-        None,
-    )
-    if entrypoint is None:
-        raise TaskRegistrationError(f"generated task source {module_name}:{qualname} has no matching entrypoint")
-    if isinstance(entrypoint, ast.ClassDef):
-        init_node = next(
-            (node for node in entrypoint.body if isinstance(node, ast.FunctionDef) and node.name == "__init__"),
-            None,
-        )
-        if init_node is None:
-            return {"parameters": [], "return": entrypoint.name}
-        return _signature_schema_from_ast_arguments(
-            init_node.args,
-            returns=ast.Name(id=entrypoint.name),
-            drop_first=True,
-        )
-    return _signature_schema_from_ast_arguments(entrypoint.args, returns=entrypoint.returns, drop_first=False)
-
-
-def _signature_schema_from_ast_arguments(
-    args: ast.arguments,
-    *,
-    returns: ast.expr | None,
-    drop_first: bool,
-) -> JsonObject:
-    positional = [*args.posonlyargs, *args.args]
-    if drop_first and positional:
-        positional = positional[1:]
-    default_offset = len([*args.posonlyargs, *args.args]) - len(args.defaults)
-    default_by_name = {
-        arg.arg: default
-        for arg, default in zip([*args.posonlyargs, *args.args][default_offset:], args.defaults, strict=False)
-    }
-    parameters: list[JsonObject] = []
-    posonly_count = len(args.posonlyargs)
-    for index, arg in enumerate(positional):
-        default = default_by_name.get(arg.arg)
-        parameters.append(
-            _ast_parameter_schema(
-                arg,
-                kind="POSITIONAL_ONLY" if index < posonly_count else "POSITIONAL_OR_KEYWORD",
-                default=default,
-            )
-        )
-    if args.vararg is not None:
-        parameters.append(_ast_parameter_schema(args.vararg, kind="variadic positional", default=None))
-    for arg, default in zip(args.kwonlyargs, args.kw_defaults, strict=True):
-        parameters.append(_ast_parameter_schema(arg, kind="KEYWORD_ONLY", default=default))
-    if args.kwarg is not None:
-        parameters.append(_ast_parameter_schema(args.kwarg, kind="variadic keyword", default=None))
-    return {
-        "parameters": parameters,
-        "return": None if returns is None else ast.unparse(returns),
-    }
-
-
-def _ast_parameter_schema(arg: ast.arg, *, kind: str, default: ast.expr | None) -> JsonObject:
-    parameter_schema: JsonObject = {
-        "name": arg.arg,
-        "kind": kind,
-        "required": default is None,
-        "annotation": None if arg.annotation is None else ast.unparse(arg.annotation),
-        "default": None if default is None else ast.unparse(default),
-    }
-    try:
-        gitrepo_grant = compile_gitrepo_grant_from_ast_annotation(arg.annotation, parameter_name=arg.arg)
-    except AuthorityDeclarationError as exc:
-        raise TaskRegistrationError(str(exc)) from exc
-    if gitrepo_grant is not None:
-        parameter_schema["gitrepo_grant"] = gitrepo_grant.to_descriptor()
-        parameter_schema["gitrepo_grant_spelling"] = gitrepo_grant_spelling_from_ast(arg.annotation)
-    return parameter_schema
-
-
-def _signature_schema(task_body: Callable[..., Any]) -> JsonObject:
-    signature = inspect.signature(task_body)
-    try:
-        hints = get_type_hints(task_body, include_extras=True)
-    except Exception as exc:
-        unresolved_authority = [
-            name
-            for name, parameter in signature.parameters.items()
-            if raw_annotation_looks_like_authority(parameter.annotation)
-        ]
-        if raw_annotation_looks_like_authority(signature.return_annotation):
-            unresolved_authority.append("return")
-        if unresolved_authority:
-            names = ", ".join(unresolved_authority)
-            task_label = getattr(task_body, "__qualname__", repr(task_body))
-            raise TaskRegistrationError(f"could not resolve authority annotations for {task_label}: {names}") from exc
-        hints = {}
-    parameters: list[JsonObject] = []
-    for name, parameter in signature.parameters.items():
-        if parameter.kind in {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}:
-            kind = parameter.kind.description
-        else:
-            kind = parameter.kind.name
-        parameter_schema: JsonObject = {
-            "name": name,
-            "kind": kind,
-            "required": parameter.default is inspect.Signature.empty,
-            "annotation": _annotation_repr(parameter.annotation),
-            "default": None if parameter.default is inspect.Signature.empty else repr(parameter.default),
-        }
-        annotation = hints.get(name, parameter.annotation)
-        gitrepo_grant = _gitrepo_grant_from_annotation(annotation, parameter_name=name)
-        if gitrepo_grant is not None:
-            parameter_schema["gitrepo_grant"] = gitrepo_grant.to_descriptor()
-            parameter_schema["gitrepo_grant_spelling"] = gitrepo_grant_spelling(annotation)
-        parameters.append(parameter_schema)
-    return {
-        "parameters": parameters,
-        "return": _annotation_repr(signature.return_annotation),
-    }
-
-
-def _annotation_repr(annotation: object) -> str | None:
-    if annotation is inspect.Signature.empty:
-        return None
-    return getattr(annotation, "__qualname__", None) or getattr(annotation, "__name__", None) or repr(annotation)
-
-
-def _gitrepo_grant_from_annotation(annotation: object, *, parameter_name: str) -> Any | None:
-    try:
-        descriptor = compile_gitrepo_grant_from_annotation(annotation, parameter_name=parameter_name)
-    except AuthorityDeclarationError as exc:
-        raise TaskRegistrationError(str(exc)) from exc
-    return descriptor
-
-
-def _workspace_gitrepo_grant_from_signature(signature_schema: Mapping[str, object]) -> Any | None:
-    from shepherd_dialect.workspace_control.authority import GitRepoGrantDescriptor
-
-    raw_parameters = signature_schema.get("parameters")
-    if not isinstance(raw_parameters, list | tuple):
-        return None
-    grants = []
-    for raw_parameter in raw_parameters:
-        if not isinstance(raw_parameter, Mapping):
-            continue
-        raw_grant = raw_parameter.get("gitrepo_grant")
-        if raw_grant is not None:
-            grants.append(GitRepoGrantDescriptor.from_descriptor(raw_grant))
-    if not grants:
-        return None
-    if len(grants) != 1:
-        raise RunStartError("workspace-control GitRepo grant v0 supports exactly one repo grant")
-    return grants[0]
-
-
-def _workspace_gitrepo_grants_by_param(signature_schema: Mapping[str, object]) -> dict[str, Any]:
-    """Return every parameter's captured GitRepo grant, keyed by parameter name (Lane C, LC-3b).
-
-    Unlike :func:`_workspace_gitrepo_grant_from_signature` (the single-binding accessor, capped at
-    one grant), this returns the full per-parameter capture LC-3a enabled, for the multi-binding run
-    path. Keyed by the parameter name recorded in the signature schema.
-    """
-    from shepherd_dialect.workspace_control.authority import GitRepoGrantDescriptor
-
-    grants: dict[str, Any] = {}
-    raw_parameters = signature_schema.get("parameters")
-    if not isinstance(raw_parameters, list | tuple):
-        return grants
-    for raw_parameter in raw_parameters:
-        if not isinstance(raw_parameter, Mapping):
-            continue
-        raw_grant = raw_parameter.get("gitrepo_grant")
-        name = raw_parameter.get("name")
-        if raw_grant is not None and isinstance(name, str):
-            grants[name] = GitRepoGrantDescriptor.from_descriptor(raw_grant)
-    return grants
-
-
-def _single_gitrepo_grant_param(signature_schema: Mapping[str, object]) -> str:
-    grants = _workspace_gitrepo_grants_by_param(signature_schema)
-    if not grants:
-        raise RunStartError(
-            "workspace run requires a GitRepo handle parameter; annotate the workspace handle as "
-            "GitRepo or May[GitRepo, ...]"
-        )
-    if len(grants) != 1:
-        raise RunStartError(
-            "run(repo=...) requires exactly one GitRepo handle parameter; use bindings={...} for multi-handle tasks"
-        )
-    return next(iter(grants))
-
-
-def _single_binding_handle_authority(
-    *,
-    signature_schema: Mapping[str, object],
-    authority: str,
-) -> ConfinedBindingAuthority:
-    return ConfinedBindingAuthority(
-        param=_single_gitrepo_grant_param(signature_schema),
-        binding="workspace",
-        authority=authority,
-        root="",
-    )
-
-
-def _linked_call_handle_bindings(
-    signature_schema: Mapping[str, object],
-    *,
-    repo: Any,
-    kwargs: Mapping[str, Any],
-) -> dict[str, Any]:
-    grants = _workspace_gitrepo_grants_by_param(signature_schema)
-    if not grants:
-        return {}
-    if len(grants) != 1:
-        raise RunStartError("linked task calls currently require zero or one GitRepo handle parameter")
-    if repo is None:
-        raise RunStartError("linked task call requires an inherited GitRepo handle")
-    (param,) = grants
-    if param in kwargs:
-        raise WorkspaceControlError(f"binding parameter {param!r} collides with task arguments — refusing to inject")
-    return {param: repo}
-
-
-def _join_bindings_to_grants(
-    *,
-    binding_roots: Mapping[str, str],
-    grants_by_param: Mapping[str, Any],
-) -> list[tuple[str, str, Any]]:
-    """Join each named binding to its parameter's grant, failing closed on any orphan (Lane C, LC-3b).
-
-    The task signature and the ``bindings=`` map must correspond exactly, both fail-closed:
-    - a ``May[GitRepo, ...]`` parameter with no matching binding would run **ungranted**; and
-    - a binding with no matching granted parameter is **silent** authority.
-    Returns ``(binding_name, realpath_root, grant_descriptor)`` per binding, sorted, for the clamp.
-    """
-    binding_names = set(binding_roots)
-    granted_params = set(grants_by_param)
-    missing_binding = sorted(granted_params - binding_names)
-    if missing_binding:
-        raise WorkspaceControlError(
-            "these granted parameters have no matching binding (would run ungranted): "
-            f"{missing_binding}; pass each as bindings={{'<name>': handle}}"
-        )
-    ungranted_binding = sorted(binding_names - granted_params)
-    if ungranted_binding:
-        raise WorkspaceControlError(
-            "these bindings have no matching May[GitRepo, ...] parameter (silent authority): "
-            f"{ungranted_binding}; declare each parameter's grant in the task signature"
-        )
-    return [(name, binding_roots[name], grants_by_param[name]) for name in sorted(binding_names)]
 
 
 @dataclass(frozen=True)
@@ -4489,7 +3238,7 @@ def _relativize_bound_root(bound_root: str, *, workspace_path: str | Path) -> st
 
 def _stage_multi_binding_run(
     *,
-    signature_schema: Mapping[str, object],
+    contract: CompiledTaskContract | PreparedTaskContract,
     binding_roots: Mapping[str, str],
     task_default: str,
     requested_may: str | None,
@@ -4510,7 +3259,7 @@ def _stage_multi_binding_run(
     Called from the live multi-binding run-start path (``run(bindings=...)`` routes here); the
     LC-3-era fence has been removed. Also exercised directly by the LC-3 grant-capture tests.
     """
-    grants_by_param = _workspace_gitrepo_grants_by_param(signature_schema)
+    grants_by_param = _workspace_gitrepo_grants_by_param_contract(contract)
     joined = _join_bindings_to_grants(binding_roots=binding_roots, grants_by_param=grants_by_param)
     decision, binding_grants = resolve_per_binding_authority(
         task_default=task_default, requested_may=requested_may, joined=joined
@@ -4532,45 +3281,7 @@ def _stage_multi_binding_run(
     )
 
 
-def _confined_multi_binding_provider(
-    *,
-    artifact_payload: Mapping[str, object],
-    args: Mapping[str, Any],
-    binding_authorities: Sequence[ConfinedBindingAuthority],
-    launch_metadata: dict[str, object] | None = None,
-) -> ConfinedRootTaskProvider:
-    """Build the confined provider for a multi-binding run (Lane C, LC-3e/LC-3f).
-
-    Carries ``binding_authorities`` (one handle per named binding, injected by parameter name),
-    never ``repo_authority`` — reading a run-wide scalar on this path is exactly the S2 collapse the
-    tripwire forbids. ``ConfinedRootTaskProvider`` fails closed if both authority shapes are given.
-    """
-    return ConfinedRootTaskProvider(
-        artifact_payload=artifact_payload,
-        kwargs=dict(args),
-        binding_authorities=tuple(binding_authorities),
-        launch_metadata=launch_metadata,
-    )
-
-
-def _task_schema_digest(
-    *,
-    import_path: str,
-    signature_schema: Mapping[str, object],
-    may_default: str,
-    artifact_digest: str | None = None,
-) -> str:
-    return _canonical_digest(
-        {
-            "import_path": import_path,
-            "signature_schema": dict(signature_schema),
-            "may_default": may_default,
-            "artifact_digest": artifact_digest,
-        }
-    )
-
-
-def _selected_payload_with_head(mg: Any, binding: str) -> tuple[Mapping[str, object] | None, str | None]:
+def _selected_payload_with_head(mg: VcsCore, binding: str) -> tuple[Mapping[str, object] | None, str | None]:
     reader = getattr(mg, "read_selected_binding_revision_with_head", None)
     if callable(reader):
         selected = reader(binding)
@@ -4581,20 +3292,9 @@ def _selected_payload_with_head(mg: Any, binding: str) -> tuple[Mapping[str, obj
     return payload, None
 
 
-def _selected_task_ledger_payload_with_head(mg: Any) -> tuple[JsonObject, str | None]:
+def _selected_task_ledger_payload_with_head(mg: VcsCore) -> tuple[JsonObject, str | None]:
     payload, head = _selected_payload_with_head(mg, TASK_LEDGER_BINDING)
     return _task_ledger_payload(payload), head
-
-
-def _get_task_from_payload(payload: Mapping[str, object], task_ref: str) -> TaskDefinitionVersion | None:
-    task_id, requested_version = _split_task_ref(task_ref)
-    versions = _task_versions_for_payload(payload, task_id)
-    if requested_version is not None:
-        return next((version for version in versions if version.version == requested_version), None)
-    active = [version for version in versions if version.status == "active"]
-    if len(active) > 1:
-        raise ValueError(f"task {task_id!r} has multiple active versions")
-    return active[0] if active else None
 
 
 def _coerce_declared_dependencies(
@@ -4606,6 +3306,10 @@ def _coerce_declared_dependencies(
     for alias, raw in value.items():
         if not isinstance(alias, str) or not alias:
             raise TaskRegistrationError("declared dependency aliases must be non-empty strings")
+        if "." in alias:
+            raise TaskRegistrationError(
+                f"declared dependency alias {alias!r} must not contain '.'; it is the reserved alias-path separator"
+            )
         if isinstance(raw, DeclaredTaskDependency):
             dependency = raw
         elif isinstance(raw, str):
@@ -4624,372 +3328,10 @@ def _coerce_declared_dependencies(
     return out
 
 
-def _task_artifact_payload(
-    *,
-    source: _TaskSource,
-    declared_dependencies: Mapping[str, DeclaredTaskDependency],
-    source_identity: str | None,
-    produced_by_run: str | None,
-) -> JsonObject:
-    artifact_path = _module_artifact_path(source)
-    content_digest = _canonical_digest({"path": artifact_path, "content": source.source_text})
-    return {
-        "schema": TASK_ARTIFACT_SCHEMA,
-        "format": "python.package.v1",
-        "entrypoint": {
-            "module": source.module_name,
-            "qualname": source.qualname,
-        },
-        "files": [
-            {
-                "path": artifact_path,
-                "content_encoding": "utf-8",
-                "content": source.source_text,
-                "content_digest": content_digest,
-                "mode": "100644",
-            }
-        ],
-        "declared_dependencies": {
-            alias: dependency.to_json() for alias, dependency in sorted(declared_dependencies.items())
-        },
-        "requires_python": ">=3.11",
-        "metadata": {},
-        "provenance": {
-            "kind": "workspace_source" if source_identity is not None else source.provenance_kind,
-            "source_identity": source_identity,
-            "produced_by_run": produced_by_run,
-            "source_file": None if source.file_path is None else str(source.file_path),
-        },
-        "created_at": _utc_now(),
-    }
-
-
-def _module_artifact_path(source: _TaskSource) -> str:
-    if source.file_path is not None and source.file_path.name == "__init__.py":
-        path = f"{source.module_name.replace('.', '/')}/__init__.py"
-    else:
-        path = f"{source.module_name.replace('.', '/')}.py"
-    _validate_artifact_relative_path(path)
-    return path
-
-
-def _artifact_digest_from_payload(payload: Mapping[str, object]) -> str:
-    files = payload.get("files")
-    if not isinstance(files, list | tuple) or not files:
-        raise TaskRegistrationError("task artifact payload requires at least one file")
-    digest_payload = {
-        "schema": payload.get("schema"),
-        "format": payload.get("format"),
-        "entrypoint": payload.get("entrypoint"),
-        "files": [
-            {
-                "path": _required_artifact_file_str(file, "path"),
-                "content_encoding": _required_artifact_file_str(file, "content_encoding"),
-                "content": _required_artifact_file_str(file, "content"),
-                "content_digest": _required_artifact_file_str(file, "content_digest"),
-                "mode": _required_artifact_file_str(file, "mode"),
-            }
-            for file in files
-            if isinstance(file, Mapping)
-        ],
-        "declared_dependencies": payload.get("declared_dependencies", {}),
-        "requires_python": payload.get("requires_python"),
-        "metadata": payload.get("metadata", {}),
-    }
-    if len(digest_payload["files"]) != len(files):  # type: ignore[arg-type]
-        raise TaskRegistrationError("task artifact files must be objects")
-    return _canonical_digest(digest_payload)
-
-
-def _required_artifact_file_str(value: Mapping[str, object], field_name: str) -> str:
-    raw = value.get(field_name)
-    if not isinstance(raw, str) or not raw:
-        raise TaskRegistrationError(f"task artifact file {field_name} must be a non-empty string")
-    if field_name == "path":
-        _validate_artifact_relative_path(raw)
-    return raw
-
-
-def _read_task_artifact(mg: Any, ref: TaskArtifactRef) -> Mapping[str, object]:
-    if ref.binding != TASK_ARTIFACT_BINDING:
-        raise RunStartError(f"unsupported task artifact binding {ref.binding!r}")
-    reader = getattr(mg, "read_binding_revision", None)
-    if not callable(reader):
-        raise RunStartError("VcsCore.read_binding_revision is required for artifact-backed task execution")
-    payload = reader(
-        ref.binding,
-        ref.head,
-        store_id=ref.store_id,
-        resource_id=ref.resource_id,
-    )
-    if payload.get("schema") != TASK_ARTIFACT_SCHEMA:
-        raise RunStartError(f"task artifact expected schema {TASK_ARTIFACT_SCHEMA!r}, got {payload.get('schema')!r}")
-    artifact_digest = _artifact_digest_from_payload(payload)
-    if artifact_digest != ref.artifact_digest or payload.get("artifact_digest") != ref.artifact_digest:
-        raise RunStartError("task artifact digest does not match artifact ref")
-    return payload
-
-
-def _task_artifact_description(payload: Mapping[str, object]) -> JsonObject:
-    entrypoint = payload.get("entrypoint")
-    entrypoint_payload = dict(entrypoint) if isinstance(entrypoint, Mapping) else {}
-    module_name = entrypoint_payload.get("module")
-    qualname = entrypoint_payload.get("qualname")
-    source = _entrypoint_source_text(payload, module_name if isinstance(module_name, str) else None)
-    return {
-        "format": payload.get("format"),
-        "entrypoint": entrypoint_payload,
-        "files": [
-            {
-                "path": _required_artifact_file_str(file, "path"),
-                "mode": _required_artifact_file_str(file, "mode"),
-                "content_digest": _required_artifact_file_str(file, "content_digest"),
-            }
-            for file in _artifact_files(payload)
-        ],
-        "docstring": _entrypoint_docstring(source, qualname if isinstance(qualname, str) else None),
-        "source_excerpt": _source_excerpt(source),
-    }
-
-
-def _entrypoint_source_text(payload: Mapping[str, object], module_name: str | None) -> str | None:
-    if module_name is None:
-        return None
-    expected_path = f"{module_name.replace('.', '/')}.py"
-    init_path = f"{module_name.replace('.', '/')}/__init__.py"
-    for file in _artifact_files(payload):
-        path = _required_artifact_file_str(file, "path")
-        if path not in {expected_path, init_path}:
-            continue
-        if _required_artifact_file_str(file, "content_encoding") != "utf-8":
-            return None
-        return _required_artifact_file_str(file, "content")
-    return None
-
-
-def _entrypoint_docstring(source: str | None, qualname: str | None) -> str | None:
-    if source is None or qualname is None:
-        return None
-    try:
-        tree = ast.parse(source)
-    except SyntaxError:
-        return None
-    node: ast.AST | None = None
-    body: list[ast.stmt] = list(tree.body)
-    for part in qualname.split("."):
-        node = next(
-            (
-                candidate
-                for candidate in body
-                if isinstance(candidate, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef)
-                and candidate.name == part
-            ),
-            None,
-        )
-        if node is None:
-            return None
-        body = list(getattr(node, "body", ()))
-    return ast.get_docstring(node)
-
-
-def _source_excerpt(source: str | None, *, max_lines: int = 40) -> str | None:
-    if source is None:
-        return None
-    lines = source.strip().splitlines()
-    if len(lines) <= max_lines:
-        return "\n".join(lines)
-    return "\n".join([*lines[:max_lines], "..."])
-
-
-def _declared_dependencies_from_artifact(
-    mg: Any,
-    task: TaskDefinitionVersion,
-) -> Mapping[str, DeclaredTaskDependency]:
-    artifact_ref = _required_task_artifact_ref(task)
-    payload = _read_task_artifact(mg, artifact_ref)
-    raw_dependencies = payload.get("declared_dependencies", {})
-    if not isinstance(raw_dependencies, Mapping):
-        raise TaskRegistrationError("task artifact declared_dependencies must be an object")
-    dependencies: dict[str, DeclaredTaskDependency] = {}
-    for alias, raw_dependency in raw_dependencies.items():
-        if not isinstance(alias, str) or not alias:
-            raise TaskRegistrationError("task artifact declared dependency aliases must be non-empty strings")
-        if not isinstance(raw_dependency, Mapping):
-            raise TaskRegistrationError(f"task artifact declared dependency {alias!r} must be an object")
-        dependencies[alias] = DeclaredTaskDependency.from_json(raw_dependency)
-    if _declared_dependency_payload(dependencies) != _declared_dependency_payload(task.declared_dependencies):
-        raise TaskRegistrationError(
-            f"task {task.task_id}@{task.version} dependency cache disagrees with artifact metadata"
-        )
-    return dependencies
-
-
-def _declared_dependency_payload(
-    dependencies: Mapping[str, DeclaredTaskDependency],
-) -> dict[str, JsonObject]:
-    return {alias: dependency.to_json() for alias, dependency in sorted(dependencies.items())}
-
-
-@contextmanager
-def _loaded_task_callable(mg: Any, ref: TaskArtifactRef) -> Any:
-    payload = _read_task_artifact(mg, ref)
-    entrypoint = payload.get("entrypoint")
-    if not isinstance(entrypoint, Mapping):
-        raise RunStartError("task artifact entrypoint must be an object")
-    module_name = entrypoint.get("module")
-    qualname = entrypoint.get("qualname")
-    if not isinstance(module_name, str) or not module_name:
-        raise RunStartError("task artifact entrypoint.module must be a non-empty string")
-    if not isinstance(qualname, str) or not qualname:
-        raise RunStartError("task artifact entrypoint.qualname must be a non-empty string")
-    module_names = _module_chain(module_name)
-    prior_modules = {name: sys.modules.get(name) for name in module_names}
-    missing_modules = {name for name in module_names if name not in sys.modules}
-    prior_sys_path = list(sys.path)
-    source_parent = _artifact_source_parent(payload)
-    with tempfile.TemporaryDirectory(prefix="shepherd-task-artifact-") as root:
-        root_path = Path(root)
-        for raw_file in _artifact_files(payload):
-            path = _required_artifact_file_str(raw_file, "path")
-            content = _required_artifact_file_str(raw_file, "content")
-            if _required_artifact_file_str(raw_file, "content_encoding") != "utf-8":
-                raise RunStartError("only utf-8 task artifact files are supported")
-            destination = root_path / path
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_text(content, encoding="utf-8")
-        sys.path[:] = [root, *[_path for _path in prior_sys_path if not _is_same_path(_path, source_parent)]]
-        for name in module_names:
-            sys.modules.pop(name, None)
-        try:
-            module = importlib.import_module(module_name)
-            task_body = _resolve_qualname(module, qualname)
-            if not callable(task_body):
-                raise RunStartError(f"task artifact entrypoint {module_name}:{qualname} is not callable")
-            yield task_body
-        finally:
-            sys.path[:] = prior_sys_path
-            for name in module_names:
-                sys.modules.pop(name, None)
-            for name, module in prior_modules.items():
-                if name not in missing_modules:
-                    sys.modules[name] = module
-
-
-def _artifact_files(payload: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
-    raw_files = payload.get("files")
-    if not isinstance(raw_files, list | tuple):
-        raise RunStartError("task artifact files must be a list")
-    files: list[Mapping[str, object]] = []
-    for raw_file in raw_files:
-        if not isinstance(raw_file, Mapping):
-            raise RunStartError("task artifact file entries must be objects")
-        files.append(raw_file)
-    return tuple(files)
-
-
-def _artifact_source_parent(payload: Mapping[str, object]) -> Path | None:
-    provenance = payload.get("provenance")
-    if not isinstance(provenance, Mapping):
-        return None
-    source_file = provenance.get("source_file")
-    if not isinstance(source_file, str) or not source_file:
-        return None
-    return Path(source_file).resolve().parent
-
-
-def _is_same_path(path: str, other: Path | None) -> bool:
-    if other is None or not path:
-        return False
-    try:
-        return Path(path).resolve() == other
-    except OSError:
-        return False
-
-
-def _module_chain(module_name: str) -> tuple[str, ...]:
-    parts = module_name.split(".")
-    return tuple(".".join(parts[:index]) for index in range(1, len(parts) + 1))
-
-
-def _resolve_qualname(module: Any, qualname: str) -> Any:
-    value = module
-    for part in qualname.split("."):
-        if part == "<locals>":
-            raise RunStartError("task artifact entrypoint cannot reference a local function")
-        value = getattr(value, part)
-    return value
-
-
-def _validate_artifact_relative_path(path: str) -> None:
-    parsed = PurePosixPath(path)
-    if path in {"", ".", ".."} or parsed.is_absolute() or any(part in {"", ".", ".."} for part in parsed.parts):
-        raise TaskRegistrationError("task artifact file paths must be relative POSIX paths")
-
-
-def _task_dependencies_resolve(mg: Any, payload: Mapping[str, object], task: TaskDefinitionVersion) -> bool:
-    try:
-        _resolve_task_graph_from_payload(mg, payload, task)
-    except TaskRegistrationError:
-        return False
-    return True
-
-
-def _resolve_task_graph_from_payload(
-    mg: Any,
-    payload: Mapping[str, object],
-    root: TaskDefinitionVersion,
-) -> ResolvedTaskGraph:
-    if root.artifact_ref is None or root.artifact_digest is None:
-        raise TaskRegistrationError(f"task {root.task_id}@{root.version} has no artifact ref")
-    dependencies: dict[str, TaskDependencyLock] = {}
-    visiting: list[tuple[str, str]] = []
-
-    def visit(task: TaskDefinitionVersion, alias_prefix: str | None = None) -> None:
-        key = (task.task_id, task.version)
-        if key in visiting:
-            cycle = " -> ".join(f"{task_id}@{version}" for task_id, version in (*visiting, key))
-            raise TaskRegistrationError(f"task dependency cycle detected: {cycle}")
-        if task.status == "draft" and task is not root:
-            raise TaskRegistrationError(f"task dependency {task.task_id}@{task.version} is draft")
-        if task.artifact_ref is None or task.artifact_digest is None:
-            raise TaskRegistrationError(f"task {task.task_id}@{task.version} has no artifact ref")
-        visiting.append(key)
-        try:
-            for alias, dependency in _declared_dependencies_from_artifact(mg, task).items():
-                child = _resolve_dependency_selector(payload, dependency)
-                child_alias = alias if alias_prefix is None else f"{alias_prefix}.{alias}"
-                dependencies[child_alias] = TaskDependencyLock(
-                    alias=child_alias,
-                    task_id=child.task_id,
-                    selector=dependency.selector,
-                    version=child.version,
-                    artifact_ref=_required_task_artifact_ref(child),
-                    artifact_digest=child.artifact_digest or "",
-                    schema_digest=child.schema_digest,
-                    signature_schema=dict(child.signature_schema),
-                )
-                visit(child, child_alias)
-        finally:
-            visiting.pop()
-
-    visit(root)
-    return ResolvedTaskGraph(
-        root=TaskArtifactLock(
-            task_id=root.task_id,
-            version=root.version,
-            artifact_ref=root.artifact_ref,
-            artifact_digest=root.artifact_digest,
-            schema_digest=root.schema_digest,
-            signature_schema=dict(root.signature_schema),
-        ),
-        dependencies=dependencies,
-    )
-
-
 def _task_resolution_record(
     *,
     task_ref: str,
-    task: TaskDefinitionVersion,
+    task: PreparedTaskVersion,
     reason: str,
     task_ledger_head: str | None,
     parent_run_ref: str | None = None,
@@ -5006,7 +3348,7 @@ def _task_resolution_record(
         reason=reason,
         requested_ref=task_ref,
         task_ledger_head=task_ledger_head,
-        task_lock=_task_artifact_lock(task),
+        task_lock=task.lock,
         parent_run_ref=parent_run_ref,
         requester_task_id=requester_task_id,
         requester_task_version=requester_task_version,
@@ -5017,19 +3359,6 @@ def _task_resolution_record(
     )
 
 
-def _task_artifact_lock(task: TaskDefinitionVersion) -> TaskArtifactLock:
-    if task.artifact_ref is None or task.artifact_digest is None:
-        raise RunStartError(f"task {task.task_id}@{task.version} has no artifact ref")
-    return TaskArtifactLock(
-        task_id=task.task_id,
-        version=task.version,
-        artifact_ref=task.artifact_ref,
-        artifact_digest=task.artifact_digest,
-        schema_digest=task.schema_digest,
-        signature_schema=dict(task.signature_schema),
-    )
-
-
 def _default_resolution_reason(launch_surface: str) -> str:
     if launch_surface in {"cli", "sdk"}:
         return launch_surface
@@ -5037,19 +3366,17 @@ def _default_resolution_reason(launch_surface: str) -> str:
 
 
 def _started_task_execution_record(
-    executor: TaskExecutor,
-    request: TaskExecutionRequest,
+    executor: TaskExecutorDescriptor,
+    request: _TaskExecutionRecordRequest,
 ) -> TaskExecutionRecord:
     metadata: JsonObject = dict(request.metadata or {})
-    if request.alias_path is not None:
-        metadata["alias_path"] = request.alias_path
     return TaskExecutionRecord(
         execution_id=f"task-execution-{uuid.uuid4().hex[:12]}",
         run_ref=request.run_ref,
         executor_kind=executor.executor_kind,
         executor_id=executor.executor_id,
         executor_policy=executor.executor_policy,
-        call_kind=request.call_kind,
+        call_kind="root_run",
         status="started",
         task_lock=request.task_lock,
         started_at=_utc_now(),
@@ -5098,36 +3425,6 @@ def _run_execution_evidence_for_task_executions(
     return evidence
 
 
-def _required_task_artifact_ref(task: TaskDefinitionVersion) -> TaskArtifactRef:
-    if task.artifact_ref is None:
-        raise TaskRegistrationError(f"task {task.task_id}@{task.version} has no artifact ref")
-    return task.artifact_ref
-
-
-def _resolve_dependency_selector(
-    payload: Mapping[str, object],
-    dependency: DeclaredTaskDependency,
-) -> TaskDefinitionVersion:
-    versions = _task_versions_for_payload(payload, dependency.task_id)
-    if dependency.selector == "active":
-        active = [version for version in versions if version.status == "active"]
-        if len(active) > 1:
-            raise TaskRegistrationError(f"task dependency {dependency.task_id!r} has multiple active versions")
-        if not active:
-            raise TaskRegistrationError(f"task dependency {dependency.task_id!r} has no active version")
-        return active[0]
-    if dependency.selector.startswith("v"):
-        match = next((version for version in versions if version.version == dependency.selector), None)
-        if match is None:
-            raise TaskRegistrationError(
-                f"task dependency {dependency.task_id!r} has no version {dependency.selector!r}"
-            )
-        if match.status == "draft":
-            raise TaskRegistrationError(f"task dependency {dependency.task_id}@{dependency.selector} is draft")
-        return match
-    raise TaskRegistrationError(f"unsupported task dependency selector {dependency.selector!r}")
-
-
 def _canonical_digest(value: object) -> str:
     return canonical_digest(value)
 
@@ -5150,28 +3447,7 @@ def _run_ledger_payload(payload: Mapping[str, object] | None) -> JsonObject:
         raise RunStartError(str(exc)) from exc
 
 
-def _task_versions_for_payload(payload: Mapping[str, object], task_id: str) -> tuple[TaskDefinitionVersion, ...]:
-    tasks = payload.get("tasks", {})
-    if not isinstance(tasks, Mapping):
-        raise TaskRegistrationError("task ledger payload field 'tasks' must be an object")
-    raw_versions = tasks.get(task_id, ())
-    if not isinstance(raw_versions, list | tuple):
-        raise TaskRegistrationError(f"task ledger versions for {task_id!r} must be a list")
-    return tuple(TaskDefinitionVersion.from_json(raw) for raw in raw_versions if isinstance(raw, Mapping))
-
-
-def _split_task_ref(task_ref: str) -> tuple[str, str | None]:
-    if not isinstance(task_ref, str) or not task_ref:
-        raise ValueError("task_ref must be a non-empty string")
-    if "@" not in task_ref:
-        return task_ref, None
-    task_id, version = task_ref.rsplit("@", 1)
-    if not task_id or not version:
-        raise ValueError("task_ref must be shaped as task_id@version")
-    return task_id, version
-
-
-def _next_version(existing_versions: tuple[TaskDefinitionVersion, ...]) -> str:
+def _next_version(existing_versions: tuple[PreparedTaskVersion, ...]) -> str:
     max_version = 0
     for version in existing_versions:
         if version.version.startswith("v") and version.version[1:].isdigit():
@@ -5179,17 +3455,12 @@ def _next_version(existing_versions: tuple[TaskDefinitionVersion, ...]) -> str:
     return f"v{max_version + 1}"
 
 
-def _workspace_control_trace_ref(run_ref: str) -> TraceRef:
-    return TraceRef(
-        run_id=run_ref,
-        execution_id=execution_id_for(f"workspace-control:{run_ref}:create"),
-        frontier_id=f"frontier:workspace-control:{run_ref}:terminal",
-    )
-
-
 def _default_trace_store_path(workspace_path: Path | None) -> Path:
-    workspace = workspace_path if workspace_path is not None else Path.cwd()
-    return Path(workspace) / ".vcscore" / "shepherd" / "trace.sqlite"
+    from shepherd_dialect.host_bootstrap import workspace_repository
+
+    if workspace_path is None:
+        raise WorkspaceControlError("a detached workspace requires a verified trace location")
+    return workspace_repository(workspace_path) / "shepherd" / "trace.sqlite"
 
 
 def _utc_now() -> str:

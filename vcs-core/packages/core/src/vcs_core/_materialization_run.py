@@ -4,10 +4,21 @@ from __future__ import annotations
 
 import json
 import shutil
-import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from enum import Enum
 from pathlib import Path
 from typing import Final
+
+from vcs_core._posix_primitives import publish_bytes, sync_directory
+
+
+class MaterializationRunPhase(str, Enum):
+    INTENT_RECORDED = "intent_recorded"
+    INPUTS_PROTECTED = "inputs_protected"
+    EFFECTS_ATTEMPTED = "effects_attempted"
+    COMPLETION_PUBLISHED = "completion_published"
+    CLEANUP_COMPLETED = "cleanup_completed"
+
 
 _RUN_LEDGER_NAME = "materialization-run.json"
 _RUN_ARTIFACTS_DIR = "materialization-runs"
@@ -24,20 +35,16 @@ class MaterializationRun:
     planned_unit_ids: tuple[str, ...]
     completed_unit_ids: tuple[str, ...] = ()
     unit_state: dict[str, dict[str, object]] = field(default_factory=dict)
+    scalar_baseline_oid: str | None = None
+    scalar_target_oid: str | None = None
+    phase: MaterializationRunPhase = MaterializationRunPhase.INTENT_RECORDED
 
     def with_completed(self, unit_ids: tuple[str, ...]) -> MaterializationRun:
         completed = list(self.completed_unit_ids)
         for unit_id in unit_ids:
             if unit_id not in completed:
                 completed.append(unit_id)
-        return MaterializationRun(
-            session_id=self.session_id,
-            run_id=self.run_id,
-            timestamp=self.timestamp,
-            planned_unit_ids=self.planned_unit_ids,
-            completed_unit_ids=tuple(completed),
-            unit_state={key: dict(value) for key, value in self.unit_state.items()},
-        )
+        return replace(self, completed_unit_ids=tuple(completed))
 
 
 def _ledger_path(repo_path: str) -> Path:
@@ -60,17 +67,23 @@ def materialization_run_directory(repo_path: str, run_id: str) -> Path:
 
 
 def write_materialization_run(repo_path: str, run: MaterializationRun) -> None:
-    _ledger_path(repo_path).write_text(
+    path = _ledger_path(repo_path)
+    publish_bytes(
+        path,
         json.dumps(
             {
+                "schema_version": 3,
+                "phase": run.phase.value,
                 "session_id": run.session_id,
                 "run_id": run.run_id,
                 "timestamp": run.timestamp,
                 "planned_unit_ids": list(run.planned_unit_ids),
                 "completed_unit_ids": list(run.completed_unit_ids),
                 "unit_state": run.unit_state,
+                "scalar_baseline_oid": run.scalar_baseline_oid,
+                "scalar_target_oid": run.scalar_target_oid,
             }
-        )
+        ).encode("utf-8"),
     )
 
 
@@ -79,13 +92,44 @@ def read_materialization_run(repo_path: str) -> MaterializationRun | None:
     if not path.exists():
         return None
     data = json.loads(path.read_text())
+    if not isinstance(data, dict) or data.get("schema_version") != 3:
+        raise ValueError("Unsupported materialization run format; preserve and inspect old pre-1.0 recovery artifacts.")
+    for key in ("session_id", "run_id"):
+        if not isinstance(data.get(key), str) or not data[key]:
+            raise ValueError(f"Invalid materialization run field: {key}")
+    _validate_run_id(data["run_id"])
+    planned = data.get("planned_unit_ids")
+    completed = data.get("completed_unit_ids")
+    if (
+        not isinstance(planned, list)
+        or not isinstance(completed, list)
+        or not all(isinstance(value, str) and value for value in (*planned, *completed))
+        or len(set(planned)) != len(planned)
+        or not set(completed) <= set(planned)
+    ):
+        raise ValueError("Invalid materialization run unit identities.")
+    for key in ("scalar_baseline_oid", "scalar_target_oid"):
+        if data.get(key) is not None and not isinstance(data[key], str):
+            raise ValueError(f"Invalid materialization run field: {key}")
+    if not isinstance(data.get("timestamp"), (int, float)):
+        raise TypeError("Invalid materialization run timestamp.")
+    states = data.get("unit_state")
+    if (
+        not isinstance(states, dict)
+        or not set(states) <= set(planned)
+        or not all(isinstance(state, dict) for state in states.values())
+    ):
+        raise TypeError("Invalid materialization run unit state.")
     return MaterializationRun(
+        phase=MaterializationRunPhase(data.get("phase")),
         session_id=str(data["session_id"]),
         run_id=str(data["run_id"]),
-        timestamp=float(data.get("timestamp", time.time())),
-        planned_unit_ids=tuple(str(unit_id) for unit_id in data.get("planned_unit_ids", ())),
-        completed_unit_ids=tuple(str(unit_id) for unit_id in data.get("completed_unit_ids", ())),
-        unit_state={str(unit_id): dict(state) for unit_id, state in dict(data.get("unit_state", {})).items()},
+        timestamp=float(data["timestamp"]),
+        planned_unit_ids=tuple(planned),
+        completed_unit_ids=tuple(completed),
+        unit_state={str(unit_id): dict(state) for unit_id, state in dict(data["unit_state"]).items()},
+        scalar_baseline_oid=data["scalar_baseline_oid"],
+        scalar_target_oid=data["scalar_target_oid"],
     )
 
 
@@ -105,12 +149,14 @@ def clear_materialization_run(repo_path: str) -> None:
         run = read_materialization_run(repo_path)
     except (OSError, TypeError, ValueError, KeyError):
         corrupt_ledger = True
-    _ledger_path(repo_path).unlink(missing_ok=True)
     if run is None:
         if corrupt_ledger:
             _clear_materialization_artifacts(repo_path)
+        _ledger_path(repo_path).unlink(missing_ok=True)
         return
     _clear_materialization_run_artifacts(repo_path, run.run_id)
+    _ledger_path(repo_path).unlink(missing_ok=True)
+    sync_directory(Path(repo_path))
 
 
 def _clear_materialization_run_artifacts(repo_path: str, run_id: str) -> None:
@@ -124,8 +170,8 @@ def _clear_materialization_run_artifacts(repo_path: str, run_id: str) -> None:
         return
     if run_dir.is_symlink() or run_dir.is_file():
         run_dir.unlink(missing_ok=True)
-    else:
-        shutil.rmtree(run_dir, ignore_errors=True)
+    elif run_dir.exists():
+        shutil.rmtree(run_dir)
 
 
 def _clear_materialization_artifacts(repo_path: str) -> None:

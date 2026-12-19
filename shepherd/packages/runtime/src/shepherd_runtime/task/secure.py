@@ -1,4 +1,4 @@
-"""Public runtime secure-reconstruction engine owner paths."""
+"""Legacy class loading is disabled, including for explicitly allowed imports."""
 
 from __future__ import annotations
 

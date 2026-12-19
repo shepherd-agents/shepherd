@@ -120,7 +120,7 @@ class EffectMaterializationManager:
         if not self._scope.effect_materialization_is_root:
             raise RuntimeError("Can only materialize at root scope. Use scope.materialize() on the outermost scope.")
 
-        # Invariant: not discarded
+        # Materialization refuses a discarded scope.
         if self._scope.effect_materialization_is_discarded:
             raise ContainmentError("Cannot materialize discarded scope")
 

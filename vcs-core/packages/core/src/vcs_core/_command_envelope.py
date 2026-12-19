@@ -11,6 +11,8 @@ from vcs_core._execution_capability import NON_REVERSIBLE_RUN_FLAG
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
+    from vcs_core._workspace_files import WorkspaceFileInput
+
 
 class CommandEnvelopeError(VcsCoreError, ValueError):
     """Raised when framework-owned command controls are malformed."""
@@ -79,6 +81,10 @@ class CommandExecutionOptions:
     success_disposition: ExecutionSuccessDisposition = "merge"
     seal_output_binding: str = "workspace"
     authority_merge: AuthorityMergeControl | None = None
+    seal_owner: str | None = None
+    seal_checkout: WorkspaceFileInput | None = None
+    # Trusted host callback. Capture only bounded completion evidence, never task inputs or output bytes.
+    seal_evidence: Callable[[], dict[str, object]] | None = None
 
 
 def command_execution_options_from_mapping(options: Mapping[str, object] | None) -> CommandExecutionOptions:
@@ -114,6 +120,26 @@ def validate_command_execution_options(options: CommandExecutionOptions) -> None
         )
     if type(options.seal_output_binding) is not str or not options.seal_output_binding:
         raise CommandEnvelopeError("Command execution option 'seal_output_binding' must be a non-empty string.")
+    if options.seal_owner is not None and (
+        options.success_disposition != "seal" or not isinstance(options.seal_owner, str) or not options.seal_owner
+    ):
+        raise CommandEnvelopeError("Only a seal may carry a nonempty execution owner.")
+    if options.seal_evidence is not None and (
+        not options.seal_owner or options.seal_output_binding != "workspace" or not callable(options.seal_evidence)
+    ):
+        raise CommandEnvelopeError("Only an owned workspace seal may carry a completion evidence callback.")
+    if options.seal_checkout is not None:
+        from vcs_core._workspace_files import WorkspaceFileInput
+
+        checkout = options.seal_checkout
+        if (
+            not options.seal_owner
+            or options.seal_output_binding != "workspace"
+            or not isinstance(checkout, WorkspaceFileInput)
+            or not checkout.writable
+            or checkout.local is None
+        ):
+            raise CommandEnvelopeError("Only an owned workspace seal may carry a local checkout observation.")
     if options.authority_merge is not None and not isinstance(options.authority_merge, AuthorityMergeControl):
         raise CommandEnvelopeError("Command execution option 'authority_merge' must be AuthorityMergeControl or None.")
     if options.success_disposition == "authority_merge":

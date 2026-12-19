@@ -33,9 +33,7 @@ from shepherd_dialect.workspace_control.ledger_contracts import (
     RUN_LEDGER_BINDING,
     RUN_LEDGER_SCHEMA,
     TASK_ARTIFACT_BINDING,
-    TASK_ARTIFACT_SCHEMA,
     TASK_LEDGER_BINDING,
-    TASK_LEDGER_SCHEMA,
 )
 
 TASK_LEDGER_STORE_ID = "store_shepherd_tasks"
@@ -81,7 +79,7 @@ class ShepherdTaskLedgerDriver(BaseSubstrateDriver):
     binding: str = TASK_LEDGER_BINDING
     role: str = TASK_LEDGER_ROLE
     driver_id: str = TASK_LEDGER_DRIVER_ID
-    driver_version: str = "v1"
+    driver_version: str = "v2"
     materialization_class: str = "external"
     lifecycle_class: str = "evidence"
 
@@ -100,12 +98,16 @@ class ShepherdTaskLedgerDriver(BaseSubstrateDriver):
     def prepare(self, context: DriverContext, request: IngressRequest) -> DriverIngressResult:
         match request:
             case CommandRequest(command="publish", params=params):
+                from shepherd_dialect.workspace_control.prepared_retention import validate_retained_ledger
+                from shepherd_dialect.workspace_control.prepared_task_records import LEDGER_SCHEMA
+
+                validate_retained_ledger(params.get("payload"))
                 return _prepare_ledger_publish(
                     context=context,
                     driver_id=self.driver_id,
                     semantic_op="task-ledger-publish",
                     materialization_class=self.materialization_class,
-                    expected_schema=TASK_LEDGER_SCHEMA,
+                    expected_schema=LEDGER_SCHEMA,
                     params=params,
                     ingress_kind=request.ingress_kind,
                 )
@@ -119,13 +121,13 @@ class ShepherdTaskLedgerDriver(BaseSubstrateDriver):
 
 @dataclass(frozen=True)
 class ShepherdTaskArtifactDriver(BaseSubstrateDriver):
-    """Selectable JSON store for immutable Shepherd task artifacts."""
+    """Selectable structured store for immutable artifact records and raw image bytes."""
 
     store_id: str = TASK_ARTIFACT_STORE_ID
     binding: str = TASK_ARTIFACT_BINDING
     role: str = TASK_ARTIFACT_ROLE
     driver_id: str = TASK_ARTIFACT_DRIVER_ID
-    driver_version: str = "v1"
+    driver_version: str = "v3"
     materialization_class: str = "external"
     lifecycle_class: str = "evidence"
 
@@ -143,14 +145,21 @@ class ShepherdTaskArtifactDriver(BaseSubstrateDriver):
     def prepare(self, context: DriverContext, request: IngressRequest) -> DriverIngressResult:
         match request:
             case CommandRequest(command="put", params=params):
+                from shepherd_dialect.workspace_control.prepared_task_records import (
+                    ARTIFACT_ENVELOPE_SCHEMA,
+                    validate_artifact_envelope,
+                )
+
+                validate_artifact_envelope(params.get("payload"))
                 return _prepare_ledger_publish(
                     context=context,
                     driver_id=self.driver_id,
                     semantic_op="task-artifact-put",
                     materialization_class=self.materialization_class,
-                    expected_schema=TASK_ARTIFACT_SCHEMA,
+                    expected_schema=ARTIFACT_ENVELOPE_SCHEMA,
                     params=params,
                     ingress_kind=request.ingress_kind,
+                    structured=True,
                 )
             case CommandRequest(command=other_cmd):
                 raise ValueError(f"unsupported task-artifact command: {other_cmd!r}")
@@ -263,12 +272,22 @@ def _artifact_driver_schema(
         driver_id=driver_id,
         driver_version=driver_version,
         capabilities=capabilities,
+        storage_profile=RevisionStorageProfile(
+            shape="keyed-json-tree", authority_role="authority", growth_bound="unbounded"
+        ),
         commands={
             "put": CommandSpec(
                 description="Publish one immutable task artifact payload.",
                 projectable=False,
                 params={
                     "payload": ParamSpec(type="object", description="canonical task artifact payload"),
+                    "content": ParamSpec(
+                        type="object?",
+                        description="captured artifact manifests and bounded raw image bytes",
+                        projectable=False,
+                        has_default=True,
+                        default=None,
+                    ),
                     "expected_head": ParamSpec(
                         type="str?",
                         description="selected artifact-log head this put was based on",
@@ -295,6 +314,7 @@ def _prepare_ledger_publish(
     params: Mapping[str, Any],
     ingress_kind: str,
     content_required: bool = False,
+    structured: bool = False,
 ) -> DriverIngressResult:
     require_ledger_write_authority(params.get("authority"))
     _validate_expected_head(context.base_heads, params.get("expected_head"))
@@ -306,6 +326,8 @@ def _prepare_ledger_publish(
         raise TypeError("run-ledger publish requires KeyedJsonTreeDraft parameter 'content'")
     if content is not None and not isinstance(content, KeyedJsonTreeDraft):
         raise TypeError("ledger publish content must be a KeyedJsonTreeDraft when present")
+    if structured and content is None:
+        content = KeyedJsonTreeDraft(payload, context.base_heads[0] if context.base_heads else None, ())
     return _json_state_ingress_result(
         context=context,
         driver_id=driver_id,

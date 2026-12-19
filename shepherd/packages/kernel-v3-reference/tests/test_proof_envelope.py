@@ -189,3 +189,22 @@ def test_semantic_extension_requires_whitelisted_theorem_ids() -> None:
             trace_ref=TRACE_REF,
             theorem_ids=("not_a_checked_theorem",),
         )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"profile": "unknown", "strength": None}, "ProofEnvelope.strength must be a string"),
+        ({"profile": "unknown", "evidence_id": 3}, "ProofEnvelope.evidence_id must be a string or None"),
+        ({"strength": "unknown", "theorem_ids": [3]}, "ProofEnvelope.theorem_ids entries must be strings"),
+        ({"profile": "unknown", "validator": None}, "ProofEnvelope.validator must be a string"),
+    ],
+)
+def test_json_field_errors_precede_enum_coercion(overrides: dict[str, object], message: str) -> None:
+    payload = runtime_only_envelope().to_json()
+    payload.update(overrides)
+
+    with pytest.raises(ProofEnvelopeError) as caught:
+        proof_envelope_from_json(payload)
+
+    assert str(caught.value) == message

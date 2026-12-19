@@ -234,7 +234,7 @@ def run_authority_context_for_multi_binding_decision(
     settlement_profile_name = "ReadWrite" if can_mutate else "ReadOnly"
     settlement_decision = resolve_workspace_authority_decision(task_default=settlement_profile_name, requested=None)
     base = run_authority_context_for_decision(settlement_decision)
-    per_binding_authority = {
+    per_binding_authority: dict[str, object] = {
         name: {"authority": per_binding[name], "root": per_binding_roots[name]} for name in sorted(per_binding)
     }
     return replace(base, per_binding_authority=per_binding_authority)

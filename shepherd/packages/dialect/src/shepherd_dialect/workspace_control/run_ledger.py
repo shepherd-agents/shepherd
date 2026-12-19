@@ -12,9 +12,9 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from vcs_core.spi import KeyedJsonPut, KeyedJsonTreeDraft
 
@@ -32,7 +32,12 @@ from shepherd_dialect.workspace_control.ledger_contracts import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from vcs_core import RecordedCommandOutcome
     from vcs_core.keyed_json_tree import KeyedJsonTreeStore
+    from vcs_core.runtime_api import VcsCore
+    from vcs_core.spi import RawFilePut
 
     from shepherd_dialect.workspace_control.schemas import RunRecord, RunSummary
 
@@ -44,6 +49,16 @@ _FLOW_RUNS = FLOW_RUNS
 _AUXILIARY_STORES = (_RUN_ARGS, _FLOWS, _FLOW_RUNS)
 
 
+class _SelectedJsonEntryReader(Protocol):
+    def __call__(self, binding: str, path: str, /, *, scope: Any = None) -> dict[str, object] | None: ...
+
+
+def _selected_json_entry_reader(mg: VcsCore) -> _SelectedJsonEntryReader | None:
+    # The VcsCore reader's result is typed; doubles may omit the method for legacy reads.
+    reader: _SelectedJsonEntryReader | None = getattr(mg, "read_selected_binding_json_entry", None)
+    return reader if callable(reader) else None
+
+
 class RunLedgerPublishError(ValueError):
     """Raised when the selected run ledger cannot publish a revision."""
 
@@ -52,6 +67,109 @@ def canonical_digest(value: object) -> str:
     """Return the canonical JSON SHA-256 digest used by workspace-control ledgers."""
     encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode()
     return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
+
+
+def seal_owner_key(run_ref: str, resolution_id: str) -> str:
+    """Bind one retained execution to the durable root resolution before sealing."""
+    return canonical_digest(["shepherd.seal.v1", run_ref, resolution_id])
+
+
+def resolve_run_seal(mg: VcsCore, run_ref: str, *, cancel: bool) -> JsonObject:
+    """Inspect one interrupted run, or discard its abandoned child and close exactly that row."""
+    from vcs_core.runtime_api import resolve_interrupted_seal, verify_unstarted_fork
+
+    from shepherd_dialect.workspace_control.schemas import RunTerminalization
+
+    current = RunLedgerStore(mg).get(run_ref)
+    if current is None or current.run_ref != run_ref or len(current.task_resolutions) != 1:
+        raise ValueError("Use the full run ID of a single interrupted root execution.")
+    if current.status == "cancelled" and current.error and current.error.get("type") == "InterruptedSeal":
+        return {"run_ref": run_ref, "status": current.status, "seal": current.error["seal"]}
+    if current.status != "running" or current.parent_run_ref or current.outputs or current.pending_effects:
+        raise ValueError("Only a running root execution without output or pending effects can be repaired.")
+    key = seal_owner_key(run_ref, current.task_resolutions[0].resolution_id)
+    checkpoint = current.task_resolutions[0].metadata.get("fork_checkpoint")
+    if isinstance(checkpoint, str) and verify_unstarted_fork(mg, key=key, checkpoint=checkpoint):
+        return _resolve_staged_writer(mg, current, cancel=cancel)
+    seal = resolve_interrupted_seal(mg, key=key, cancel=cancel)
+    if cancel:
+
+        def terminal(row: RunRecord) -> RunRecord:
+            if row != current or not seal.discarded:
+                raise RunLedgerPublishError("Run or child disposition changed during repair.")
+            return replace(
+                row,
+                status="cancelled",
+                finished_at=utc_now(),
+                operation_refs=replace(row.operation_refs, runtime_operation=seal.runtime_operation),
+                terminalization=RunTerminalization(
+                    body_status="completed", world_disposition="discarded", output_publication_status="not_applicable"
+                ),
+                error={
+                    "stage": "authority_terminalization",
+                    "type": "InterruptedSeal",
+                    "message": "Cancelled during seal recovery.",
+                    "seal": asdict(seal),
+                },
+            )
+
+        _update_run_record_impl(mg, run_ref, terminal, missing_message="Run disappeared during repair.")
+    return {"run_ref": run_ref, "status": "cancelled" if cancel else "running", "seal": asdict(seal)}
+
+
+def verified_arguments(mg: VcsCore, current: RunRecord) -> Mapping[str, object]:
+    """Resolve the exact admitted input, independently of the latest run."""
+    args = RunLedgerStore(mg).get_args(current.args_ref) if current.args_ref else None
+    if not args or canonical_digest(args.get("payload")) != current.args_digest:
+        raise RunLedgerPublishError("run argument identity changed")
+    _validate_run_args_record(current, args)
+    return args
+
+
+def verified_staging(mg: VcsCore, current: RunRecord, args: Mapping[str, object]) -> bytes:
+    """Verify the staged input is still bound to the exact writer being closed."""
+    from vcs_core.spi import RawFilePut
+
+    from shepherd_dialect.workspace_control.text_edits import MAX_TEXT_BYTES, staging_path
+
+    path = staging_path(current.run_ref)
+    with mg.read_binding_snapshot((RUN_LEDGER_BINDING,), retain=False) as snapshot:
+        data = snapshot.read_raw_entry(RUN_LEDGER_BINDING, "data/" + path, maximum=MAX_TEXT_BYTES)
+    _validated_staging(current, args, RawFilePut(path, data), existing=False)
+    return data
+
+
+def _resolve_staged_writer(mg: VcsCore, current: RunRecord, *, cancel: bool) -> JsonObject:
+    """Cancel only a proven pre-fork owner whose exact staged bytes still exist."""
+    from shepherd_dialect.workspace_control.schemas import RunTerminalization
+
+    if current.task_executions or current.operation_refs.runtime_operation:
+        raise RunLedgerPublishError("unexpected execution evidence for staged input")
+    run_ref = current.run_ref
+    verified_staging(mg, current, verified_arguments(mg, current))
+    seal = {"phase": "before_fork", "scope_ref": None, "discarded": False}
+    if cancel:
+
+        def terminal(row: RunRecord) -> RunRecord:
+            if row != current:
+                raise RunLedgerPublishError("staging owner changed during repair")
+            return replace(
+                row,
+                status="cancelled",
+                finished_at=utc_now(),
+                terminalization=RunTerminalization(
+                    body_status="stopped", world_disposition="none", output_publication_status="not_applicable"
+                ),
+                error={
+                    "stage": "before_fork",
+                    "type": "InterruptedSeal",
+                    "message": "Cancelled a staged proposal before execution.",
+                    "seal": seal,
+                },
+            )
+
+        _update_run_record_impl(mg, run_ref, terminal, missing_message="Run disappeared during repair.")
+    return {"run_ref": run_ref, "status": "cancelled" if cancel else "running", "seal": seal}
 
 
 def utc_now() -> str:
@@ -67,7 +185,7 @@ class RunLedgerStore:
     mutating a whole compatibility payload.
     """
 
-    def __init__(self, mg: Any, *, scope: Any = None) -> None:
+    def __init__(self, mg: VcsCore, *, scope: Any = None) -> None:
         self._mg = mg
         self._scope = scope
 
@@ -84,6 +202,8 @@ class RunLedgerStore:
 
         raw = _read_run_record_json(self._mg, run_ref, scope=self._scope)
         if raw is not None:
+            if raw.get("run_ref") != run_ref:
+                raise ValueError(f"run ledger record disagrees with exact key {run_ref!r}")
             return RunRecord.from_json(raw)
         _manifest, _head, legacy_payload = selected_run_ledger_manifest_with_head(self._mg, scope=self._scope)
         raw = _legacy_run_json(legacy_payload, run_ref)
@@ -137,6 +257,7 @@ class RunLedgerStore:
         *,
         args_payload: Mapping[str, object] | None = None,
         flow_run_payload: Mapping[str, object] | None = None,
+        staged_file: RawFilePut | None = None,
     ) -> str:
         """Append or replace one current run record."""
         return _publish_run_record_impl(
@@ -145,6 +266,7 @@ class RunLedgerStore:
             scope=self._write_scope(),
             args_payload=args_payload,
             flow_run_payload=flow_run_payload,
+            staged_file=staged_file,
         )
 
     def append_resolution(self, run_ref: str, resolution: Any) -> str:
@@ -238,28 +360,75 @@ class RunLedgerStore:
 
 
 def publish_run_record(
-    mg: Any,
+    mg: VcsCore,
     record: RunRecord,
     *,
     scope: Any = None,
     args_payload: Mapping[str, object] | None = None,
     flow_run_payload: Mapping[str, object] | None = None,
+    staged_file: RawFilePut | None = None,
 ) -> str:
     """Append or replace one run record in the selected ``shepherd.runs`` ledger."""
     return RunLedgerStore(mg, scope=scope).put_current(
         record,
         args_payload=args_payload,
         flow_run_payload=flow_run_payload,
+        staged_file=staged_file,
     )
 
 
+def _staging_deletes(record: RunRecord, previous: Mapping[str, object] | None) -> tuple[str, ...]:
+    """Release exactly the previous running writer's binary key with terminal publication."""
+    if not previous or previous.get("status") != "running" or record.status in {"running", "pending"}:
+        return ()
+    evidence = previous.get("execution_evidence")
+    if not isinstance(evidence, dict):
+        return ()
+    executor = evidence.get("execution_descriptor")
+    if not isinstance(executor, dict) or executor.get("provider") != "static":
+        return ()
+    from shepherd_dialect.workspace_control.text_edits import staging_path
+
+    if previous.get("run_ref") != record.run_ref or previous.get("args_digest") != record.args_digest:
+        raise RunLedgerPublishError("cannot release another run's staged input")
+    return (staging_path(record.run_ref),)
+
+
+def _validated_staging(
+    record: RunRecord, args: Mapping[str, object] | None, staged: RawFilePut | None, *, existing: bool
+) -> tuple[RawFilePut, ...]:
+    """A staged put can only accompany its new running row and checked descriptor."""
+    if staged is None:
+        return ()
+    from shepherd_dialect.workspace_control.text_edits import CONTENT_SCHEMA, MAX_TEXT_BYTES, staging_path
+
+    payload = args.get("payload") if args else None
+    content = payload.get("content") if isinstance(payload, dict) else None
+    executor = record.execution_evidence.execution_descriptor
+    if (
+        existing
+        or record.status != "running"
+        or not executor
+        or executor.get("provider") != "static"
+        or staged.path != staging_path(record.run_ref)
+        or len(staged.data) > MAX_TEXT_BYTES
+        or not isinstance(content, dict)
+        or content.get("schema") != CONTENT_SCHEMA
+        or content.get("byte_length") != len(staged.data)
+        or content.get("content_digest") != staged.digest
+    ):
+        raise RunLedgerPublishError("staged input disagrees with the new running writer")
+    return (staged,)
+
+
 def _publish_run_record_impl(
-    mg: Any,
+    mg: VcsCore,
     record: RunRecord,
     *,
     scope: Any,
     args_payload: Mapping[str, object] | None = None,
     flow_run_payload: Mapping[str, object] | None = None,
+    staged_file: RawFilePut | None = None,
 ) -> str:
     target_scope = scope
     manifest, expected_head, legacy_payload = selected_run_ledger_manifest_with_head(mg, scope=target_scope)
@@ -280,19 +449,42 @@ def _publish_run_record_impl(
     if existing is None and not _legacy_has_run(legacy_payload, record.run_ref):
         record_count += 1
     manifest = _run_ledger_manifest(record_count=record_count, latest_run_ref=record.run_ref)
-    content = KeyedJsonTreeDraft(manifest=manifest, base_head=expected_head, puts=tuple(puts))
+    content = KeyedJsonTreeDraft(
+        manifest=manifest,
+        base_head=expected_head,
+        puts=tuple(puts),
+        raw_puts=_validated_staging(record, args_payload, staged_file, existing=existing is not None),
+        deletes=_staging_deletes(record, existing),
+    )
     outcome = _exec_publish(mg, target_scope, payload=manifest, content=content, expected_head=expected_head)
     if not outcome.oids:
         raise RunLedgerPublishError("run-ledger publish produced no revision oid")
     return outcome.oids[0]
 
 
-def publish_record(mg: Any, record: RunRecord, *, scope: Any = None) -> str:
+def publish_record(mg: VcsCore, record: RunRecord, *, scope: Any = None) -> str:
     """Append or replace one run record in the selected ``shepherd.runs`` ledger."""
     return publish_run_record(mg, record, scope=scope)
 
 
-def publish_terminal_run_record(mg: Any, record: RunRecord, *, scope: Any = None) -> RunRecord:
+def complete_interrupted_run(mg: VcsCore, expected: RunRecord, terminal: RunRecord) -> RunRecord:
+    """Atomically close this running row and its staging entry without moving @latest."""
+
+    def finish(row: RunRecord) -> RunRecord:
+        if (
+            row != expected
+            or row.run_ref != terminal.run_ref
+            or row.status != "running"
+            or terminal.status != "retained"
+        ):
+            raise RunLedgerPublishError("run changed during retained output recovery")
+        return terminal
+
+    _update_run_record_impl(mg, expected.run_ref, finish, missing_message="Run disappeared during repair.")
+    return terminal
+
+
+def publish_terminal_run_record(mg: VcsCore, record: RunRecord, *, scope: Any = None) -> RunRecord:
     """Publish a terminal row without adding a self-referential finish revision."""
     target_scope = mg.ground if scope is None else scope
     record = merge_current_run_state(mg, record, scope=target_scope)
@@ -300,33 +492,33 @@ def publish_terminal_run_record(mg: Any, record: RunRecord, *, scope: Any = None
     return record
 
 
-def publish_terminal(mg: Any, record: RunRecord, *, scope: Any = None) -> RunRecord:
+def publish_terminal(mg: VcsCore, record: RunRecord, *, scope: Any = None) -> RunRecord:
     """Publish a terminal run record through the shared run-ledger service."""
     return publish_terminal_run_record(mg, record, scope=scope)
 
 
-def publish_flow_record(mg: Any, flow: Mapping[str, object], *, scope: Any = None) -> str:
+def publish_flow_record(mg: VcsCore, flow: Mapping[str, object], *, scope: Any = None) -> str:
     """Append or replace one workflow metadata record in the selected run ledger."""
     flow_id = _required_payload_id(flow, "flow_id")
     return RunLedgerStore(mg, scope=scope).put_flow(flow_id, flow)
 
 
-def publish_flow_run_record(mg: Any, flow_run: Mapping[str, object], *, scope: Any = None) -> str:
+def publish_flow_run_record(mg: VcsCore, flow_run: Mapping[str, object], *, scope: Any = None) -> str:
     """Append or replace one workflow/run edge record in the selected run ledger."""
     return RunLedgerStore(mg, scope=scope).put_flow_run(_required_payload_id(flow_run, "run_ref"), flow_run)
 
 
-def append_resolution(mg: Any, run_ref: str, resolution: Any, *, scope: Any = None) -> str:
+def append_resolution(mg: VcsCore, run_ref: str, resolution: Any, *, scope: Any = None) -> str:
     """Append one task-resolution record to an existing run row."""
     return RunLedgerStore(mg, scope=scope).append_resolution(run_ref, resolution)
 
 
-def append_execution(mg: Any, run_ref: str, execution: Any, *, scope: Any = None) -> str:
+def append_execution(mg: VcsCore, run_ref: str, execution: Any, *, scope: Any = None) -> str:
     """Append one task-execution record to an existing run row."""
     return RunLedgerStore(mg, scope=scope).append_execution(run_ref, execution)
 
 
-def merge_current_run_state(mg: Any, record: RunRecord, *, scope: Any = None) -> RunRecord:
+def merge_current_run_state(mg: VcsCore, record: RunRecord, *, scope: Any = None) -> RunRecord:
     """Preserve append-only child records already accumulated on an existing row."""
     current = RunLedgerStore(mg, scope=scope).get(record.run_ref)
     if current is None:
@@ -340,7 +532,7 @@ def merge_current_run_state(mg: Any, record: RunRecord, *, scope: Any = None) ->
 
 
 def _update_run_record_impl(
-    mg: Any,
+    mg: VcsCore,
     run_ref: str,
     update: Any,
     *,
@@ -363,7 +555,9 @@ def _update_run_record_impl(
         record_count=_manifest_count(manifest, legacy_payload=legacy_payload),
         latest_run_ref=_manifest_latest(manifest),
     )
-    content = KeyedJsonTreeDraft(manifest=manifest, base_head=expected_head, puts=tuple(puts))
+    content = KeyedJsonTreeDraft(
+        manifest=manifest, base_head=expected_head, puts=tuple(puts), deletes=_staging_deletes(record, raw)
+    )
     outcome = _exec_publish(mg, target_scope, payload=manifest, content=content, expected_head=expected_head)
     if not outcome.oids:
         raise RunLedgerPublishError("run-ledger publish produced no revision oid")
@@ -371,13 +565,13 @@ def _update_run_record_impl(
 
 
 def _exec_publish(
-    mg: Any,
+    mg: VcsCore,
     scope: Any,
     *,
     payload: JsonObject,
     content: KeyedJsonTreeDraft,
     expected_head: str | None,
-) -> Any:
+) -> RecordedCommandOutcome:
     return mg.exec(
         RUN_LEDGER_BINDING,
         "publish",
@@ -390,7 +584,7 @@ def _exec_publish(
 
 
 def _publish_auxiliary_record_impl(
-    mg: Any,
+    mg: VcsCore,
     store: KeyedJsonTreeStore,
     key: str,
     payload: Mapping[str, object],
@@ -422,24 +616,24 @@ def _upsert_put(puts: list[KeyedJsonPut], item: KeyedJsonPut) -> None:
     puts.append(item)
 
 
-def _read_run_record_json(mg: Any, run_ref: str, *, scope: Any = None) -> dict[str, object] | None:
+def _read_run_record_json(mg: VcsCore, run_ref: str, *, scope: Any = None) -> dict[str, object] | None:
     return _read_json_record(mg, _RUN_RECORDS, run_ref, scope=scope)
 
 
 def _read_json_record(
-    mg: Any,
+    mg: VcsCore,
     store: KeyedJsonTreeStore,
     key: str,
     *,
     scope: Any = None,
 ) -> dict[str, object] | None:
-    reader = getattr(mg, "read_selected_binding_json_entry", None)
+    reader = _selected_json_entry_reader(mg)
     if not callable(reader):
         return None
     return reader(RUN_LEDGER_BINDING, store.entry_path_for_key(key), scope=scope)
 
 
-def _list_json_records(mg: Any, store: KeyedJsonTreeStore, *, scope: Any = None) -> tuple[dict[str, object], ...]:
+def _list_json_records(mg: VcsCore, store: KeyedJsonTreeStore, *, scope: Any = None) -> tuple[dict[str, object], ...]:
     reader = getattr(mg, "read_selected_binding_json_entries", None)
     if not callable(reader):
         return ()
@@ -460,7 +654,7 @@ def _legacy_puts(legacy_payload: Mapping[str, object] | None) -> list[KeyedJsonP
         return []
     payload = run_ledger_payload(legacy_payload)
     puts: list[KeyedJsonPut] = []
-    for raw in payload.get("runs", []):
+    for raw in _run_ledger_runs(payload):
         if isinstance(raw, Mapping):
             _upsert_put(puts, _put(_RUN_RECORDS, _required_payload_id(raw, "run_ref"), raw))
     for raw in _legacy_map_values(payload, "args"):
@@ -543,7 +737,7 @@ def _legacy_has_run(legacy_payload: Mapping[str, object] | None, run_ref: str) -
 def _legacy_run_json(legacy_payload: Mapping[str, object] | None, run_ref: str) -> dict[str, object] | None:
     if legacy_payload is None:
         return None
-    for raw in run_ledger_payload(legacy_payload).get("runs", []):
+    for raw in _run_ledger_runs(run_ledger_payload(legacy_payload)):
         if isinstance(raw, Mapping) and raw.get("run_ref") == run_ref:
             return dict(raw)
     return None
@@ -574,7 +768,7 @@ def _run_ledger_manifest_from_payload(payload: Mapping[str, object]) -> JsonObje
 
 def _manifest_count(manifest: Mapping[str, object], *, legacy_payload: Mapping[str, object] | None) -> int:
     if legacy_payload is not None:
-        return len(run_ledger_payload(legacy_payload)["runs"])
+        return len(_run_ledger_runs(run_ledger_payload(legacy_payload)))
     raw = manifest.get("record_count", 0)
     if not isinstance(raw, int) or raw < 0:
         raise RunLedgerPublishError("run ledger manifest record_count must be a non-negative integer")
@@ -639,7 +833,7 @@ def _merge_by_attr(left: tuple[Any, ...], right: tuple[Any, ...], attr: str) -> 
     return merged
 
 
-def selected_run_ledger_payload_with_head(mg: Any, *, scope: Any = None) -> tuple[JsonObject, str | None]:
+def selected_run_ledger_payload_with_head(mg: VcsCore, *, scope: Any = None) -> tuple[JsonObject, str | None]:
     """Read the selected run-ledger payload plus the selected-head identity."""
     manifest, head, legacy_payload = selected_run_ledger_manifest_with_head(mg, scope=scope)
     if legacy_payload is not None:
@@ -653,7 +847,7 @@ def selected_run_ledger_payload_with_head(mg: Any, *, scope: Any = None) -> tupl
 
 
 def selected_run_ledger_manifest_with_head(
-    mg: Any,
+    mg: VcsCore,
     *,
     scope: Any = None,
 ) -> tuple[JsonObject, str | None, Mapping[str, object] | None]:
@@ -668,7 +862,7 @@ def selected_run_ledger_manifest_with_head(
             return _run_ledger_manifest_from_payload(selected.payload), selected.head, None
         return (
             _run_ledger_manifest(
-                record_count=len(run_ledger_payload(selected.payload)["runs"]),
+                record_count=len(_run_ledger_runs(run_ledger_payload(selected.payload))),
                 latest_run_ref=_latest_run_ref_from_payload(run_ledger_payload(selected.payload)),
             ),
             selected.head,
@@ -683,12 +877,20 @@ def selected_run_ledger_manifest_with_head(
     normalized = run_ledger_payload(payload)
     return (
         _run_ledger_manifest(
-            record_count=len(normalized["runs"]),
+            record_count=len(_run_ledger_runs(normalized)),
             latest_run_ref=_latest_run_ref_from_payload(normalized),
         ),
         head,
         payload,
     )
+
+
+def _run_ledger_runs(payload: Mapping[str, object]) -> Sequence[object]:
+    """Read the runs shape using the ledger normalizer's existing validation."""
+    runs = payload.get("runs", [])
+    if not isinstance(runs, list | tuple):
+        raise RunLedgerPublishError("run ledger payload field 'runs' must be a list")
+    return runs
 
 
 def run_ledger_payload(payload: Mapping[str, object] | None) -> JsonObject:
@@ -704,9 +906,7 @@ def run_ledger_payload(payload: Mapping[str, object] | None) -> JsonObject:
         normalized_manifest.setdefault("flows", {})
         normalized_manifest.setdefault("flow_runs", {})
         return normalized_manifest
-    runs = payload.get("runs", [])
-    if not isinstance(runs, list | tuple):
-        raise RunLedgerPublishError("run ledger payload field 'runs' must be a list")
+    runs = _run_ledger_runs(payload)
     normalized = dict(payload)
     normalized["schema"] = RUN_LEDGER_SCHEMA
     normalized["runs"] = list(runs)

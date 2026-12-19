@@ -1,7 +1,10 @@
-"""Optional live Claude workspace-control quickstart.
+"""Ask Claude to propose an edit to README.md.
 
-Run from an initialized Shepherd workspace on a jail-capable host:
-    sp doctor claude
+This makes a live request. Start with a fresh project containing README.md.
+On macOS ARM64 with CPython 3.12 and the signed-in Claude CLI, run
+
+    shepherd init
+    shepherd doctor claude
     python claude_readme.py
 """
 
@@ -14,14 +17,18 @@ import sys
 import shepherd as sp
 
 
-# A bodyless task: the docstring is the contract Claude fulfils under the jail.
-@sp.task
+@sp.agent
 def update_readme(repo: sp.GitRepo, goal: str, output_path: str = "README.md") -> None:
     """Use Claude to make the README clearer for a first-time developer.
 
     Keep the edit small. Preserve existing factual claims. Write the proposed
     README to output_path inside the retained workspace output.
     """
+
+
+def register_task(workspace: sp.ShepherdWorkspace) -> sp.WorkspaceTask:
+    """Register the declaration without invoking the provider."""
+    return workspace.tasks.register(update_readme)
 
 
 def _live_ready() -> tuple[bool, str]:
@@ -31,7 +38,6 @@ def _live_ready() -> tuple[bool, str]:
         return False, "`claude` is not on PATH"
     auth = claude_auth_status()
     if not auth.ok:
-        # Honest about an expired/absent login instead of launching a doomed run.
         return False, auth.detail
     try:
         from shepherd_dialect import native_jail_available
@@ -50,26 +56,25 @@ def main() -> None:
         return
 
     with sp.open(".") as workspace:
-        workspace.tasks.register(update_readme)
-        run = workspace.run(
-            update_readme,
+        task = register_task(workspace)
+        run = task.run(
             repo=workspace.git_repo(),
             goal="tighten the quickstart section",
             placement="jail",
             runtime={"provider": "claude"},
         )
-        output = run.output()
-        changeset = output.changeset()
         sys.stdout.write(
             json.dumps(
                 {
+                    "workspace_id": workspace.ref.id,
+                    "workspace_path": str(workspace.workspace_path),
                     "run_ref": run.run_ref,
                     "status": run.status,
-                    "changed_paths": list(changeset.changed_paths),
-                    "state": output.state,
+                    "changed_paths": list(run.changed_paths),
+                    "state": run.output_state,
                     "next": [
-                        "sp run changeset --latest",
-                        f"sp run select {run.run_ref}",
+                        f"shepherd run changeset {run.run_ref}",
+                        f"shepherd run select {run.run_ref}",
                     ],
                 },
                 indent=2,

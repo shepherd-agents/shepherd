@@ -14,9 +14,11 @@ admission is enforced by the VcsCore coordinator.
 
 from __future__ import annotations
 
+import tempfile
+
 import pygit2
 import pytest
-from hypothesis import settings
+from hypothesis import HealthCheck, settings
 from hypothesis.stateful import (
     RuleBasedStateMachine,
     initialize,
@@ -42,13 +44,12 @@ class VcsCoreStateMachine(RuleBasedStateMachine):
         self.scope_stack: list[tuple[ScopeInfo, str]] = []
         self.observed_oids: set[str] = set()
         self._name_counter: int = 0
+        self._scratch: tempfile.TemporaryDirectory[str] | None = None
 
     @initialize()
     def init_store(self) -> None:
-        import tempfile
-
-        self._tmpdir = tempfile.mkdtemp()
-        repo_path = self._tmpdir + "/.vcscore"
+        self._scratch = tempfile.TemporaryDirectory(prefix="vcscore-stateful-")
+        repo_path = self._scratch.name + "/.vcscore"
         self.store = Store(repo_path)
         root_oid = self.store.create_root_commit()
         self.observed_oids.add(root_oid)
@@ -59,6 +60,12 @@ class VcsCoreStateMachine(RuleBasedStateMachine):
             creation_oid="",
         )
         self.scope_stack = [(ground, "")]
+
+    def teardown(self) -> None:
+        """Release the repository and scratch owned by this generated example."""
+        self.store = None
+        if self._scratch is not None:
+            self._scratch.cleanup()
 
     def _next_name(self) -> str:
         self._name_counter += 1
@@ -174,8 +181,10 @@ class VcsCoreStateMachine(RuleBasedStateMachine):
 
 
 TestStandard = VcsCoreStateMachine.TestCase
-TestStandard.settings = settings(max_examples=200, stateful_step_count=30)
+# These stateful rules interleave real Git/filesystem I/O with generation. Host/coverage
+# speed is not an input-strategy defect; retain every example, step and invariant check.
+TestStandard.settings = settings(max_examples=200, stateful_step_count=30, suppress_health_check=[HealthCheck.too_slow])
 
 
 class TestStress(VcsCoreStateMachine.TestCase):  # type: ignore[misc]
-    settings = settings(max_examples=50, stateful_step_count=80)
+    settings = settings(max_examples=50, stateful_step_count=80, suppress_health_check=[HealthCheck.too_slow])

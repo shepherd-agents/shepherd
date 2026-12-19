@@ -7,9 +7,9 @@ from typing import TYPE_CHECKING, Any
 import pygit2
 
 from vcs_core._errors import InvalidRepositoryStateError
+from vcs_core._publication_ownership import publication_owned
 from vcs_core._pygit2_helpers import require_commit
 from vcs_core._query_inventory import (
-    OPEN_OPERATION_JOURNAL_INDEX_CORRUPT,
     OPERATION_JOURNAL_CHAIN_INVALID,
     OPERATION_JOURNAL_IDENTITY_MISMATCH,
     OPERATION_JOURNAL_MISSING_REF,
@@ -38,14 +38,12 @@ from vcs_core._world_operation_journal import (
 from vcs_core._world_refs import (
     operation_journal_family_prefix,
     operation_journal_ref,
-    world_open_operation_journal_index_ref,
 )
 from vcs_core._world_types import load_canonical_json
 
 if TYPE_CHECKING:
     from vcs_core._world_storage_manager import WorldStorageManager
 
-OPEN_OPERATION_JOURNAL_INDEX_KIND = "open_operation_journal_index"
 
 _JOURNAL_REF_PREFIX = "refs/vcscore/ops"
 
@@ -83,76 +81,14 @@ def probe_operation_journal(repo: pygit2.Repository, operation_id: str, *, famil
     )
 
 
+@publication_owned
 def admission_operation_journal_items(manager: WorldStorageManager) -> tuple[InventoryItem, ...]:
-    """Bounded open-journal admission inventory: read the durable index, probe ONLY those refs.
+    """Read-only complete open-journal observation under publication ownership.
 
-    The admission tier's ``operation_journal`` source. With the index present this NEVER enumerates
-    the operation-journal ref namespace — one blob read for the open-ref set, then O(open) direct
-    ref probes. Three cases:
-
-    * **present** → probe only the indexed open refs (bounded, no namespace scan);
-    * **missing** → a cold-start/post-corrupt fallback scan. Admission is STRICTLY READ-ONLY (it
-      runs on every runtime gate, including read-only execs), so it does NOT rebuild here — the
-      index self-heals on the next co-write (open/close folds it from authority) or via recovery;
-    * **corrupt** → a single fail-closed *blocking* fact — admission must not probe an unreadable
-      accelerator nor silently fall back to a scan that would mask the corruption.
+    Enumerate actual open records; never repair during admission.
+    Callers admitting new work must hold ownership through their journal opening.
     """
-    repo = manager.world_store.repo
-    try:
-        open_refs = manager.read_open_operation_journal_index()
-    except InvalidRepositoryStateError as exc:
-        store_id = manager.world_store.world_store_id
-        return (
-            _open_operation_journal_index_corrupt_item(
-                store_id=store_id, ref=world_open_operation_journal_index_ref(store_id), detail=str(exc)
-            ),
-        )
-    if open_refs is None:
-        return probe_operation_journals(repo, family="open")  # cold-start / post-corrupt fallback scan (read-only)
-    return tuple(probe_operation_journal_ref(repo, ref, expected_family="open") for ref in sorted(open_refs))
-
-
-def _open_operation_journal_index_corrupt_item(*, store_id: str, ref: str, detail: str) -> InventoryItem:
-    """The fail-closed BLOCKING admission fact for a corrupt open-journal accelerator.
-
-    Declares ``disposition="blocking"`` (Part C), so ``_derive_blockers`` blocks ordinary mutating
-    readiness on it, while targeted ``vcscore.recover`` can rebuild it (the issue code is in
-    ``_RECOVERABLE_ISSUES`` and the item is a recovery target). Distinct from the lease index, whose
-    corruption is non-blocking ``diagnostic`` because that index is a superset GC-protection set, not
-    an exact mutation gate.
-    """
-    item_id = f"{OPEN_OPERATION_JOURNAL_INDEX_KIND}:{store_id}"
-    issue = InventoryIssue(
-        id=issue_id(item_id, OPEN_OPERATION_JOURNAL_INDEX_CORRUPT),
-        code=OPEN_OPERATION_JOURNAL_INDEX_CORRUPT,
-        message=f"open-operation-journal accelerator is corrupt: {detail}",
-        subject_id=item_id,
-        locator=ref,
-        recovery_hint=(
-            "Rebuild the open-operation-journal accelerator via targeted recovery; "
-            "the authoritative open operation-journal refs are unaffected."
-        ),
-    )
-    return InventoryItem(
-        id=item_id,
-        domain="operation_journal",
-        kind=OPEN_OPERATION_JOURNAL_INDEX_KIND,
-        locator=ref,
-        source_kind="git_ref",
-        source_store="coordinator",
-        health=present_invalid(
-            primary_issue="corrupt",
-            issue_codes=(OPEN_OPERATION_JOURNAL_INDEX_CORRUPT,),
-            lifecycle="recoverable",
-            authority_role="projection",
-            status="present_corrupt",
-        ),
-        role=("journal", "recovery", "blocker"),
-        fields={"store_id": store_id},
-        source_identity={"ref": ref},
-        issues=(issue,),
-        disposition="blocking",  # gates ordinary mutation; targeted vcscore.recover is exempted to rebuild
-    )
+    return probe_operation_journals(manager.world_store.repo, family="open")
 
 
 def probe_operation_journal_ref(

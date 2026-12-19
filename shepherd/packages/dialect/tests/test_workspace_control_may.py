@@ -11,6 +11,7 @@ import pytest
 from shepherd_runtime.nucleus import GitRepo
 from vcs_core.runtime_api import AuthzMatchView
 
+from shepherd_dialect.workspace_control._authority_decision import decide_gitrepo_authority_request
 from shepherd_dialect.workspace_control.authority import (
     GitRepoAuthorityDecisionPolicy,
     GitRepoGrant,
@@ -24,7 +25,6 @@ from shepherd_dialect.workspace_control.authority import (
     _allow_path_prefix_grants,
     build_gitrepo_field_authority_surface,
     clamp_gitrepo_grants,
-    decide_gitrepo_authority_request,
     gitrepo_authority_surface_for_grant,
     gitrepo_grant_descriptor_from_may_annotation,
 )

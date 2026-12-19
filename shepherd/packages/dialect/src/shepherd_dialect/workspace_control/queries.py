@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from shepherd_dialect.trace import RunTrace
 from shepherd_dialect.workspace_control.ledger_contracts import (
@@ -15,19 +15,23 @@ from shepherd_dialect.workspace_control.ledger_contracts import (
     RUN_LEDGER_STORAGE_SHAPE,
     RUN_RECORDS,
     TASK_ARTIFACT_BINDING,  # noqa: F401
-    TASK_ARTIFACT_SCHEMA,  # noqa: F401
     TASK_LEDGER_BINDING,
-    TASK_LEDGER_SCHEMA,
 )
 from shepherd_dialect.workspace_control.outputs import DescriptorResolver, RunOutputResolver
+from shepherd_dialect.workspace_control.prepared_task_records import (
+    ARTIFACT_ENVELOPE_SCHEMA,
+    LEDGER_SCHEMA,
+    PreparedTaskLock,
+    PreparedTaskVersion,
+    validate_ledger,
+)
 from shepherd_dialect.workspace_control.run_ledger import RunLedgerStore
 from shepherd_dialect.workspace_control.schemas import (
-    ResolvedTask,
     RunOutputCitationRef,
     RunRecord,
     RunSummary,
-    TaskDefinitionVersion,
     TaskSummary,
+    TaskVersionStatus,
     run_workspace_output_world_oid,
 )
 
@@ -39,6 +43,11 @@ _RUN_RECORDS = RUN_RECORDS
 _RUN_ARGS = RUN_ARGS
 _FLOWS = FLOWS
 _FLOW_RUNS = FLOW_RUNS
+# The task ledger and artifact record each have exactly one live epoch. These public names
+# carry it; there is no second constant for a superseded epoch to disagree with. Old persisted
+# payloads fail closed on the schema check rather than being reinterpreted.
+TASK_LEDGER_SCHEMA = LEDGER_SCHEMA
+TASK_ARTIFACT_SCHEMA = ARTIFACT_ENVELOPE_SCHEMA
 
 
 class TraceNotMaterializedError(RuntimeError):
@@ -83,11 +92,20 @@ def list_tasks(
             continue
         if prefix is not None and not version.task_id.startswith(prefix):
             continue
-        summaries.append(version.summary())
+        summaries.append(
+            TaskSummary(
+                task_id=version.task_id,
+                version=version.version,
+                status=cast("TaskVersionStatus", version.status),
+                import_path=version.import_path,
+                kind=version.kind,
+                task_revision_digest=version.task_revision_digest,
+            )
+        )
     return tuple(summaries)
 
 
-def get_task(mg: Any, task_ref: str, *, scope: Any = None) -> TaskDefinitionVersion | None:
+def get_task(mg: Any, task_ref: str, *, scope: Any = None) -> PreparedTaskVersion | None:
     """Resolve one task ref to a task version."""
     task_id, version = _split_task_ref(task_ref)
     candidates = [item for item in _task_versions(read_task_ledger_payload(mg, scope=scope)) if item.task_id == task_id]
@@ -99,10 +117,10 @@ def get_task(mg: Any, task_ref: str, *, scope: Any = None) -> TaskDefinitionVers
     return active[0] if active else None
 
 
-def resolve_task(mg: Any, task_ref: str, *, scope: Any = None) -> ResolvedTask | None:
+def resolve_task(mg: Any, task_ref: str, *, scope: Any = None) -> PreparedTaskLock | None:
     """Return a transportable task snapshot for execution."""
     task = get_task(mg, task_ref, scope=scope)
-    return None if task is None else task.resolved()
+    return None if task is None else task.lock
 
 
 def list_runs(
@@ -190,7 +208,9 @@ def _trace_record(
             )
         return None
     payload = mg.read_trace_revision(record.operation_refs.trace_head)
-    return None if payload is None else RunTrace(payload)
+    if payload is None:
+        raise TraceNotMaterializedError(f"run {record.run_ref!r} cites a missing trace revision")
+    return RunTrace(payload)
 
 
 def run_vcscore_projection_for_exact_run(mg: Any, run_ref: str, *, scope: Any = None) -> Mapping[str, object] | None:
@@ -426,14 +446,15 @@ def _records_for_exact_run(
     return () if record is None else (record,)
 
 
-def _task_versions(payload: Mapping[str, object] | None) -> tuple[TaskDefinitionVersion, ...]:
+def _task_versions(payload: Mapping[str, object] | None) -> tuple[PreparedTaskVersion, ...]:
     if payload is None:
         return ()
-    _require_schema(payload, TASK_LEDGER_SCHEMA)
-    raw_tasks = payload.get("tasks", {})
+    retained = validate_ledger(payload)
+    _require_schema(retained, LEDGER_SCHEMA)
+    raw_tasks = retained.get("tasks", {})
     if not isinstance(raw_tasks, Mapping):
         raise TypeError("task ledger payload field 'tasks' must be an object")
-    versions: list[TaskDefinitionVersion] = []
+    versions: list[PreparedTaskVersion] = []
     for task_id, raw_versions in raw_tasks.items():
         if not isinstance(task_id, str) or not task_id:
             raise ValueError("task ledger keys must be non-empty task ids")
@@ -442,7 +463,7 @@ def _task_versions(payload: Mapping[str, object] | None) -> tuple[TaskDefinition
         for raw in raw_versions:
             if not isinstance(raw, Mapping):
                 raise TypeError(f"task ledger version for {task_id!r} must be an object")
-            version = TaskDefinitionVersion.from_json(raw)
+            version = PreparedTaskVersion.from_json(raw)
             if version.task_id != task_id:
                 raise ValueError(f"task ledger key {task_id!r} disagrees with version task_id {version.task_id!r}")
             versions.append(version)

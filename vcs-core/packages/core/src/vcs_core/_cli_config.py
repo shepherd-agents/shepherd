@@ -8,6 +8,8 @@ from pathlib import Path
 
 import click
 
+from vcs_core._project_storage import repository_path
+
 
 @click.group("config")
 def config_group() -> None:
@@ -77,7 +79,7 @@ def _layer_path(layer: str) -> Path:
     if layer == "user":
         return Path.home() / ".config" / "vcs-core" / "config.toml"
     if layer == "repo":
-        return Path(".vcscore") / "config.toml"
+        return repository_path(Path.cwd()) / "config.toml"
     return Path("vcscore.toml")
 
 

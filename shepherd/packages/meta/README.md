@@ -1,125 +1,38 @@
-# Shepherd
+# Shepherd Python API
 
-Effect-based framework for building AI agents with multi-provider support.
-
-This package is the public facade for the Shepherd workspace. The top-level
-`shepherd` module exposes the first-run surface: offline function-form tasks,
-workspace-control handles, retained outputs, and explicit run inspection.
-
-## Installation
-
-The current pre-launch package set is installed from a checkout. Published PyPI
-names are a release gate because parts of the internal dependency closure are
-not safely namespaced yet.
+This directory contains the `shepherd` import package and the `shepherd` and
+`sp` commands. Install the bundled distribution in a fresh virtual environment.
 
 ```bash
-python -m venv .venv
-. .venv/bin/activate
-pip install -r requirements-dev.txt
+python -m pip install shepherd-ai
+shepherd demo write offline-task > local.py
+python local.py
 ```
 
-## Five-Minute Quickstart
+A local task runs trusted Python with your privileges. It needs no provider
+credentials or managed workspace. This early alpha requires fresh projects.
+Preserve older workspace stores and ordinary files separately.
 
-Use `import shepherd as sp` and the `sp` CLI:
+## Managed workspaces
 
-```bash
-mkdir /tmp/shepherd-quickstart
-cd /tmp/shepherd-quickstart
-sp init
-sp demo write quickstart > quickstart_demo.py
-python quickstart_demo.py
-sp run list
-sp run show --latest
-sp run trace --latest --events
-```
+Check the [platform requirements](../../../docs/shepherd/roadmap.md) first.
+Follow the [quickstart](../../../docs/shepherd/start/index.md#prepare-a-workspace)
+to initialize a project and inspect edits before installing a Python worker.
 
-The deterministic demo registers a provider-owned task, runs it through the
-workspace-control world channel, inspects the retained output, and releases it
-explicitly.
+- `sp.open(".")` opens the initialized project root. Save `ws.ref.id` with
+  `run.run_ref` and compare the workspace ID before using `ws.runs[run_id]`.
+- `ws.edit(path, text)` and `ws.edit(path, sp.FROM_CHECKOUT)` create a retained
+  proposal without a provider or a prepared Python worker.
+- Register explicit source with `workspace.tasks.register_source(...)` or
+  provide a unique import path to `workspace.tasks.register(...)`.
+- Start a retained run with `task.run(repo=ws.git_repo(), ...)`. Inspect
+  `run.changed_paths` and `run.read_text(path)` before deciding.
+- [Select, apply, release or discard](../../../docs/shepherd/concepts/runs.md)
+  once. Selection and application advance the managed workspace. Use
+  `vcs-core push --dry-run` to preview a separate checkout update.
 
-The offline task nucleus is still available for pure Python examples:
-
-```python
-from dataclasses import dataclass
-
-import shepherd as sp
-
-
-@dataclass(frozen=True)
-class DemoModel:
-    name: str = "offline-demo"
-
-
-@sp.task
-def draft_release_note(component: str, change: str) -> str:
-    return f"{component}: {change}"
-
-
-sp.workspace(model=DemoModel(), root=".")
-print(draft_release_note("world channel", "retained outputs are inspectable"))
-```
-
-For a configured jail-capable host, check the optional live lane:
-
-```bash
-sp doctor claude
-sp demo write claude-readme > claude_readme.py
-python claude_readme.py
-```
-
-That lane uses `runtime={"provider": "claude"}`, the local `claude` CLI,
-`ANTHROPIC_API_KEY`, and native jail placement. It does not reuse a desktop
-login.
-
-See [the guide quickstart](../../docs/guides/quickstart.md) for the full
-first-run walkthrough and [`examples/quickstart`](../../../examples/quickstart)
-for checked-in executable examples.
-
-## Public API Shape
-
-- `workspace(model=..., root=...)` installs the ambient offline task workspace.
-- `open(cwd=".")` opens an initialized workspace-control repository.
-- Function-form `@task` defines local structured work.
-- `WorkspaceTask`/`ShepherdWorkspace.run(...)` run provider-owned tasks against
-  selected `GitRepo` values.
-- `RunOutput.changeset()` and `select` / `release` / `discard` expose explicit
-  retained-output settlement.
-- `shepherd.effects` is a narrow submodule for `Ask`, `Tell`, and
-  `Resumption` base classes.
-- Advanced scope, provider, context, workflow, device, export, and domain APIs
-  stay under owner modules such as `shepherd_runtime.scope`,
-  `shepherd_providers`, `shepherd_contexts`, and `shepherd.pipeline`.
-
-## Offline And Test Usage
-
-Use `examples/quickstart/offline_task.py` when you want to exercise task
-plumbing without a live provider or `.vcscore` workspace.
-
-## Docs
-
-Current first-run docs:
-
-- [Quickstart](../../docs/guides/quickstart.md)
-- [Core Concepts](../../docs/guides/core-concepts.md)
-- [`syntax_nucleus.py`](../../examples/tutorials/syntax_nucleus.py)
-- [Project Status](../../docs/status.md)
-
-The broader guide tree still contains migration reference material for legacy
-class-form tasks, global scope helpers, devices, pipelines, and examples. Those
-pages are useful while the owner-path migrations continue, but they are not the
-day-1 public facade route.
-
-## Package Structure
-
-The top-level facade imports only the callable-spine names. Broader owner
-packages remain importable from their owner paths when installed directly or via
-the relevant extras:
-
-- `shepherd_runtime` - scope, task execution, devices, steps, and lifecycle.
-- `shepherd_providers` - optional provider implementations.
-- `shepherd_contexts` - optional stateful contexts such as sessions and
-  workspaces.
-- `shepherd_export` - trajectory export and import.
+See the [examples](../../../examples/README.md) for the deterministic static
+provider, a jailed Python task and the optional Claude workflow.
 
 ## Development
 

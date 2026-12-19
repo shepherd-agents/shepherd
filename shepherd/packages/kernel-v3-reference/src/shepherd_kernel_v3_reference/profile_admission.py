@@ -288,7 +288,7 @@ def _admit_handler_body(body: Computation, path: _Path) -> None:
                 "terminate in Return(...) after the Resume binding",
                 path,
             )
-    # n_abort == 1
+    # Here the handler has exactly one abort operation.
     elif not _terminates_in_abort(body):
         raise _reject(
             "Abort-shape handler body has computation after Abort",

@@ -46,7 +46,7 @@ def test_command_argv_is_the_s1_shape(tmp_path) -> None:
     assert argv[3] == "90"
     env_block = argv[argv.index("/usr/bin/env") : argv.index("/somewhere/claude")]
     scratch = str(tmp_path / ".claude-scratch")
-    for var in ("HOME", "CLAUDE_CONFIG_DIR", "TMPDIR"):
+    for var in ("HOME", "CLAUDE_CONFIG_DIR", "TMPDIR", "CLAUDE_CODE_TMPDIR"):
         assert any(a.startswith(f"{var}={scratch}") for a in env_block), f"{var} must redirect into the scratch"
     assert "DISABLE_AUTOUPDATER=1" in env_block
     body = argv[argv.index("/somewhere/claude") :]
@@ -154,6 +154,9 @@ def test_headless_argv_is_uncapped_by_default(tmp_path) -> None:
     """No ``max_turns`` set → no ``--max-turns`` flag; the budget alarm is the bound."""
     argv = ClaudeHeadlessProvider(prompt="do the thing").command_argv(tmp_path, "/somewhere/claude")
     assert "--max-turns" not in argv
+    scratch = tmp_path / ".claude-scratch" / "tmp"
+    assert f"CLAUDE_CODE_TMPDIR={scratch}" in argv
+    assert f"TMPDIR={scratch}" in argv
     # The wall-clock alarm still rides the argv as the always-on guardrail.
     assert argv[0] == "/usr/bin/perl"
     assert argv[3] == "240"
@@ -552,6 +555,7 @@ def test_read_host_login_records_source_trail_without_secrets(tmp_path, monkeypa
     """The real reader returns a `(source_class, status)` trail — no paths, no bytes —
     and continues past a missing configured source to the default file."""
     _clear_claude_auth_env(monkeypatch)
+    monkeypatch.setattr(providers_module.sys, "platform", "linux")
     cfg = tmp_path / "cfgdir"
     cfg.mkdir()
     home = tmp_path / "home"
@@ -570,6 +574,65 @@ def test_read_host_login_records_source_trail_without_secrets(tmp_path, monkeypa
     assert str(cfg) not in flat
     assert str(home) not in flat
     assert "expiresAt" not in flat
+
+
+@pytest.mark.parametrize("keychain", ["fresh", "expired", "missing", "denied", "timeout"])
+def test_expired_default_login_uses_fresh_keychain_or_preserves_expiry(tmp_path, monkeypatch, keychain) -> None:
+    """A real browser-login refresh must survive a stale default file without hiding lookup failures."""
+    _clear_claude_auth_env(monkeypatch)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(providers_module.sys, "platform", "darwin")
+    monkeypatch.setattr(providers_module.time, "time", lambda: 10)
+    monkeypatch.setattr(providers_module.Path, "home", classmethod(lambda cls: tmp_path))
+    (tmp_path / ".claude").mkdir()
+    stale = b'{"claudeAiOauth":{"expiresAt":1}}'
+    fresh = b'{"claudeAiOauth":{"expiresAt":20000}}'
+    (tmp_path / ".claude/.credentials.json").write_bytes(stale)
+
+    def lookup(command, **kwargs):
+        assert command == ["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"]
+        assert kwargs["timeout"] == 10
+        if keychain == "timeout":
+            raise subprocess.TimeoutExpired(command, 10)
+        code = {"fresh": 0, "expired": 0, "missing": 44, "denied": 1}[keychain]
+        return subprocess.CompletedProcess(command, code, stdout=fresh if keychain == "fresh" else stale)
+
+    monkeypatch.setattr(providers_module.subprocess, "run", lookup)
+    resolution = providers_module._resolve_claude_auth_diagnostic()
+    assert resolution.blob == (fresh if keychain == "fresh" else stale)
+    assert resolution.source == ("macos_keychain" if keychain == "fresh" else "default_config")
+    assert providers_module.claude_auth_status().ok is (keychain == "fresh")
+    assert resolution.attempts[0] == ("default_config", "default_config_expired")
+    assert str(tmp_path) not in repr(resolution.attempts)
+    assert "expiresAt" not in repr(resolution.attempts)
+
+
+@pytest.mark.parametrize("source", ["configured_config", "default_config"])
+def test_explicit_or_current_login_never_queries_keychain(tmp_path, monkeypatch, source) -> None:
+    _clear_claude_auth_env(monkeypatch)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(providers_module.sys, "platform", "darwin")
+    monkeypatch.setattr(providers_module.time, "time", lambda: 10)
+    monkeypatch.setattr(providers_module.Path, "home", classmethod(lambda cls: tmp_path))
+    config = tmp_path / ".claude"
+    config.mkdir()
+    blob = b'{"claudeAiOauth":{"expiresAt":20000}}'
+    if source == "configured_config":
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config))
+        blob = b'{"claudeAiOauth":{"expiresAt":1}}'
+    (config / ".credentials.json").write_bytes(blob)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("unexpected keychain lookup")
+
+    monkeypatch.setattr(providers_module.subprocess, "run", forbidden)
+    resolution = providers_module._resolve_claude_auth_diagnostic()
+    assert resolution.source == source
+    assert resolution.blob == blob
+
+
+def test_keychain_not_found_is_not_a_credential_source() -> None:
+    assert _HostLoginLookup(None, (("macos_keychain", "keychain_not_found"),)).source is None
 
 
 def test_probe_claude_auth_reports_not_logged_in(monkeypatch) -> None:
@@ -626,3 +689,76 @@ def test_providers_import_no_sdk_and_no_legacy_reach() -> None:
     )
     out = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True)
     assert out.stdout.strip() == "none"
+
+
+def test_headless_shell_uses_only_owned_scratch_and_records_command_digest(tmp_path, monkeypatch):
+    """A keyless CLI double creates the UID-scoped shell snapshot and returns a Bash event."""
+    import hashlib
+    import json
+    import os
+    import subprocess
+    from types import SimpleNamespace
+
+    _clear_claude_auth_env(monkeypatch)
+    monkeypatch.setenv("SHEPHERD_ALLOW_KEYLESS_CLAUDE", "1")
+    monkeypatch.setenv("SHEPHERD_NO_CREDENTIAL_SEEDING", "1")
+    monkeypatch.setenv("CLAUDE_CODE_TMPDIR", str(tmp_path / "outside"))
+    cli = tmp_path / "claude"
+    command = "/bin/sh ./check.sh"
+    transcript = [
+        {
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "call",
+                        "name": "Bash",
+                        "input": {"command": command, "description": "private description"},
+                    }
+                ]
+            },
+        },
+        {
+            "type": "user",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "call",
+                        "content": "passed",
+                    }
+                ]
+            },
+        },
+        {"type": "result", "is_error": False, "result": "done"},
+    ]
+    cli.write_text(
+        '#!/bin/sh\nset -eu\ntest "$CLAUDE_CODE_TMPDIR" = "$TMPDIR"\n'
+        'mkdir -p "$CLAUDE_CODE_TMPDIR/claude-$(id -u)/project"\n'
+        "cat <<'RESULT'\n" + "\n".join(map(json.dumps, transcript)) + "\nRESULT\n"
+    )
+    cli.chmod(0o700)
+    monkeypatch.setattr(providers_module.shutil, "which", lambda cmd: str(cli) if cmd == "claude" else None)
+    confinement = object()
+
+    class FakeExecution:
+        working_path = str(tmp_path)
+        identity = SimpleNamespace(scope_instance_id="own", scope_name="test")
+
+        def launch_confined(self, argv, spec):
+            assert spec is confinement
+            result = subprocess.run(argv, cwd=tmp_path, capture_output=True, text=True, check=True)
+            snapshots = tmp_path / ".claude-scratch" / "tmp" / f"claude-{os.getuid()}" / "project"
+            assert snapshots.is_dir()
+            return result
+
+    result = ClaudeHeadlessProvider(prompt="check").execute(
+        None, None, None, {}, execution=FakeExecution(), confinement=confinement
+    )
+    assert not (tmp_path / ".claude-scratch").exists()
+    assert not (tmp_path / "outside").exists()
+    (event,) = [item for item in result.provider_events if item.kind == "tool.call.started"]
+    assert event.payload["command_digest"] == "sha256:" + hashlib.sha256(command.encode()).hexdigest()
+    assert command not in repr(event.payload)
+    assert "private description" not in repr(event.payload)

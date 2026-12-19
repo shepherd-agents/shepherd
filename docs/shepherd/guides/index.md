@@ -2,29 +2,19 @@
 
 > Page status: release-ready
 > Source state: shipped-source
-> Applies to: Shepherd v0.3.0
-> Owner: @docs-system-owner (TBD)
-> Validation: scripts/check_shepherd_docs.py
+> Applies to: Shepherd v0.4.0
+> Owner: Shepherd maintainers
+> Validation: docs/_system/scripts/check_shepherd_docs.py
 
-*How-to guide. New to Shepherd? Start with the quickstart. For exact APIs, see the reference.*
+*How-to guide. Choose a workflow for your host.*
 
-Guides are **task recipes**: each does one named job and keeps one shape —
-job, prerequisites, steps, expected result, and what to do when it fails.
-They assume you have already met Shepherd (start with the
-[quickstart](../start/index.md) if not).
+- [Bring your own editor](../start/index.md#bring-your-own-editor) to review a
+  caller-supplied edit on any supported host.
+- [Declare instructions](../concepts/tasks.md#declare-instructions) for an agent
+  without launching a provider.
+- [Grant a task repository access](grant-repo-access.md) gives a jailed task
+  a read-only documentation root and a writable code root. Inspect the
+  changeset for one binding and select the whole proposal.
 
-Available now, running on the shipped 0.3.0 release:
-
-- [Grant a task repository access](grant-repo-access.md) — per-repository
-  read-only / read-write grants declared in the signature, enforced at the OS
-  under a jailed placement, with per-binding changesets and explicit
-  settlement.
-
-This list is deliberately short. Several earlier guides taught the ambient
-model-call surface (`with sp.workspace(model=...): task(...)`), which has not
-shipped; they were pulled from the published site until the surface they
-teach runs on the release, and they will return with it. What ships today
-versus what is still ahead is mapped on
-[Roadmap](../roadmap.md).
-
-- [Check a paper’s citations](check-citations.md): evidence-linked bibliography checking.
+New to Shepherd? [Run the quickstart](../start/index.md) first. For the four
+settlement actions and checkout recovery, see [Runs](../concepts/runs.md).

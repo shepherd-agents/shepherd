@@ -4,22 +4,10 @@ Generic execution contexts for the Shepherd framework.
 
 ## Installation
 
-```bash
-pip install shepherd-contexts
-```
-
-For optional dependencies:
-
-```bash
-# Git workspace support
-pip install shepherd-contexts[workspace]
-
-# Database support
-pip install shepherd-contexts[database]
-
-# All optional dependencies
-pip install shepherd-contexts[all]
-```
+The public [`shepherd-ai` distribution](../../../README.md#installation)
+includes `shepherd_contexts`. Component names on PyPI may refer to unrelated
+projects. The examples below assume a [source checkout](../../../CONTRIBUTING.md)
+with the required dependencies.
 
 ## Available Contexts
 

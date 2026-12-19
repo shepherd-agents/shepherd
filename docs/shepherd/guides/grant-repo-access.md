@@ -1,81 +1,94 @@
-# Grant a task write access to a repository
+# Grant a task repository access
 
 > Page status: release-ready
-> Source state: shipped-source
-> Applies to: Shepherd v0.3.0
-> Owner: @docs-system-owner (TBD)
-> Validation: shepherd/packages/dialect/tests/test_lane_c_acceptance_gate.py
+> Source state: checked-example
+> Applies to: Shepherd v0.4.0
+> Owner: Shepherd maintainers
+> Validation: docs/_src/shepherd/quickstart/test_world_hero.py
 
-*How-to guide. New to Shepherd? Start with the quickstart. For exact APIs, see the reference.*
+*How-to guide. Give a jailed Python task one writable directory and one read-only directory.*
 
-**Job.** Give a task read-write access to one bound repository and read-only
-access to another, so a violation is refused by the operating system — not
-caught by convention. This is the per-binding signature-grant surface
-(the mental model, including the bare `repo: GitRepo` writable shorthand, is
-in [Permissions](../concepts/permissions.md)).
+## Prepare two directories
 
-## 1. Declare the grants in the signature
+Use a virtual environment outside the new project with `shepherd-ai` installed.
+This example requires Git, CPython 3.11–3.14 and a
+[host that can run the worker](../roadmap.md#host-requirements).
+On Apple Silicon, the jail uses Seatbelt. On glibc Linux ARM64, run as an
+unprivileged user with no active capabilities and Landlock ABI 7 or later.
 
-Each parameter carries a grant. `docs` may be read but not written; `backend`
-is a writable root:
+Install the verified interpreter once. For an offline installation, use
+`shepherd runtime install --archive PATH` with the pinned archive for your host.
 
-```python
-from shepherd import task, May, GitRepo, ReadOnly, ReadWrite
-
-@task
-def apply_documented_fix(
-    docs:    May[GitRepo, ReadOnly],   # read-only: writes refused at the OS
-    backend: May[GitRepo, ReadWrite],  # writable root
-    issue:   str,
-) -> None: ...
+```bash
+shepherd runtime install
+mkdir project && cd project
+mkdir docs backend
+echo '# project' > docs/guide.md
+echo '# project' > backend/app.py
 ```
 
-Reading the signature *is* reading the permission surface. `shepherd task show
-apply_documented_fix` renders it expanded (`docs read-only / backend read-write`).
+## Write the task
 
-## 2. Bind the repositories by name
+Save this file as `tasks.py`. The worker reads the title in the documentation
+and writes a new file under the backend root. Paths in the function are
+relative to their respective directories.
 
-Bound roots must be **disjoint** — Shepherd refuses overlapping or nested binds
-at bind time, so every managed path belongs to exactly one binding:
-
-```python
-docs    = ws.bind(root="docs/",    name="docs")     # returns a GitRepo value
-backend = ws.bind(root="backend/", name="backend")
+```python title="tasks.py"
+--8<-- "quickstart/tasks.py:body"
 ```
 
-## 3. Run on a jailed placement
+A `TaskRepo` reads and writes **bytes**. The `May[TaskRepo, ReadOnly]` annotation
+limits the first parameter to reads. The bare `TaskRepo` permits writes.
+Keep the implementation in this single source file. The worker has CPython
+3.12.13, its standard library and the Shepherd task types. It does not have
+your project's other modules or the third-party packages in your virtual
+environment. Use syntax and imports the worker supports.
 
-Pass the bound repositories by name, and choose a jailed [placement](../concepts/placements.md)
-so the grants are enforced by the OS rather than merely recorded:
+## Register and run the task
 
-```python
-run = ws.run(
-    apply_documented_fix,
-    bindings={"docs": docs, "backend": backend},
-    issue="#142",
-    placement="jail",          # writable roots compiled from the grants; Seatbelt/Landlock
-)
+Save the calling script separately as `grants.py`. It binds two disjoint
+directories and supplies the handles by parameter name.
+
+```python title="grants.py"
+--8<-- "quickstart/grants.py:grants"
 ```
 
-A write to `docs/` — or to any managed path not covered by a `ReadWrite` grant —
-is refused at the syscall, before the last undo point. On a jail-less host,
-`placement="jail"` fails closed rather than downgrading silently.
+Initialize **after saving both files**. Check that the worker can start, then
+run the script. Explicit file registration works even with Python's isolated
+mode (`-I`).
 
-## 4. Inspect and settle
-
-Review what the run produced per binding, then settle its retained output once:
-
-```python
-cs = run.changeset(name="backend")   # a read-only view of one binding's delta
-print(cs.changed_paths)
-ws.select(run.output())              # keep it; or ws.release(...) / ws.discard(...)
+```bash
+shepherd init --adopt worktree
+shepherd doctor python
+python -I grants.py
+shepherd task show tasks.fix
 ```
 
-Settlement is **consume-once**: after one of `select` / `apply` / `release` /
-`discard` records its outcome, the others refuse for that output.
+The task description starts with `docs read-only / backend read-write`.
+Duplicate names and overlapping roots are refused. Seatbelt or Landlock
+enforces writable roots for this [placement](../concepts/placements.md).
 
-!!! note "Scope (0.3.0)"
-    Grants are whole-profile per binding (a bound repository is entirely
-    writable or entirely read-only). Enforcement is executed on both macOS
-    Seatbelt and Linux Landlock. Sub-root / `where(path=…)` grants are not
-    part of this cut.
+## Check the result
+
+The script prints a run ID followed by the enforcement mode, the changes for
+the backend binding and the proposed file contents.
+
+```text
+jail
+('backend/candidate.py',)
+# project fix for #142
+```
+
+The binding filter changes what you inspect. Selection accepts the **whole**
+proposal once. Replace `RUN_ID` with the ID printed by the script.
+
+```bash
+shepherd run changeset RUN_ID --read backend/candidate.py
+shepherd run select RUN_ID
+vcs-core push --dry-run
+```
+
+The managed workspace now includes the new file. Your checkout still lacks
+`backend/candidate.py`. The preview reports one operation. When ready, run
+`vcs-core push` to write the file locally. See [Runs](../concepts/runs.md)
+for checkout and recovery.

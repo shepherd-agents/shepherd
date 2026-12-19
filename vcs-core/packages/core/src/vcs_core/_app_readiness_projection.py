@@ -147,7 +147,7 @@ def _recovery_blocker(item: InventoryItem, issue: InventoryIssue | None) -> AppB
                 kind="dirty_push",
                 subject=subject,
                 detail=f"Dirty push state from session {subject!r} requires recovery before mutation.",
-                hint="Run `vcs-core recover-materialization --mode repair` before mutating or materializing.",
+                hint="Inspect the original push with `vcs-core status` before choosing a recovery action.",
             )
         case "materialization_run":
             subject = _field_str(item, "run_id") or item.locator or item.id
@@ -157,7 +157,7 @@ def _recovery_blocker(item: InventoryItem, issue: InventoryIssue | None) -> AppB
                 kind="materialization_recovery",
                 subject=subject,
                 detail=f"Materialization run {subject!r} requires verification or cleanup before mutation.",
-                hint="Run `vcs-core recover-materialization --mode verify`, `repair`, or `force`.",
+                hint="Inspect the original operation with `vcs-core status`. Preserve its recovery evidence.",
             )
     assert_never(kind)
 

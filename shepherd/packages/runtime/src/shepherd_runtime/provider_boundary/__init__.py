@@ -50,7 +50,7 @@ from shepherd_runtime.provider_boundary.tools import (
 
 __all__ = [
     "BypassInterposition",
-    # D6: InterpositionRecorder
+    # D6 records interposition.
     "InterpositionRecorder",
     "ModelRequest",
     "ModelResponse",
@@ -58,7 +58,7 @@ __all__ = [
     "ProviderInterposition",
     # D5: payload schemas
     "ProviderMessage",
-    # D2: ProviderRuntime + TraceWriter
+    # D2 owns provider runtime and trace writing.
     "ProviderRuntime",
     "ProviderSettings",
     "RecorderLifecycleError",
@@ -68,7 +68,7 @@ __all__ = [
     "StubToolHandler",
     "StubTraceWriter",
     "ToolCallRecord",
-    # D3: ToolHandler
+    # D3 owns tool handling.
     "ToolHandler",
     "ToolHandlerEntry",
     "ToolHandlerNotFoundError",

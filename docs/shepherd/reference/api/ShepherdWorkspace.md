@@ -2,18 +2,17 @@
 
 > Page status: scaffold
 > Source state: generated
-> Applies to: Shepherd v0.3.0
-> Owner: @docs-system-owner (TBD)
+> Applies to: Shepherd v0.4.0
+> Owner: Shepherd maintainers
 > Validation: scripts/gen_shepherd_api_inventory.py --check
 
 *Reference. Exact, generated facts. The mental model lives in concepts, recipes in guides.*
 
 <span class="api-kind">handle-surface (runtime-resolved)</span>
 
-`shepherd.ShepherdWorkspace` is part of the workspace-handle surface: it is
-resolved lazily at runtime because its implementation imports the
-substrate engine, which the offline docs build does not load.
+The public facade resolves `shepherd.ShepherdWorkspace` on demand.
+The offline build records its source without loading the workspace runtime.
 
 - Runtime source: `shepherd_dialect.workspace_control.ShepherdWorkspace`
-- Usage and semantics: [Permissions](../../concepts/permissions.md)
-  and the run/output/settlement examples in the guides.
+- See [Tasks](../../concepts/tasks.md), [Permissions](../../concepts/permissions.md)
+  and [Runs](../../concepts/runs.md) for examples.

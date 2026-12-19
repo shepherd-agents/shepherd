@@ -32,21 +32,27 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
+import threading
 import time
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import pygit2
 
+from vcs_core._errors import InvalidRepositoryStateError, UnsupportedOverlayEntryError
 from vcs_core._pygit2_helpers import (
     lookup_path,
     require_object,
     require_tree,
-    topological_commits,
+    tree_entry_filemode,
     tree_entry_id,
 )
 from vcs_core.types import FileChange, WorkspaceChange, normalize_git_filemode
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 _logger = logging.getLogger(__name__)
 
@@ -183,6 +189,29 @@ def _unpack_change(change: WorkspaceChange) -> tuple[str, bytes | None, int]:
     return path, content, mode
 
 
+def validate_file_transitions(parent_tree: pygit2.Tree | None, changes: Sequence[WorkspaceChange]) -> None:
+    """Reject type replacements before recording any prefix of a child diff.
+
+    Copy carriers report both sides of a replacement. A native overlay can
+    report only the new side, so also check its ancestors in the input tree.
+    """
+    targets = {change[0]: change[1] is not None for change in changes}
+    for path, present in targets.items():
+        parts = path.split("/")
+        for index in range(1, len(parts)):
+            ancestor = "/".join(parts[:index])
+            if ancestor in targets:
+                kind = "directory-to-file" if targets[ancestor] else "file-to-directory"
+                raise UnsupportedOverlayEntryError(path=ancestor, kind=kind)
+            if parent_tree is not None and tree_entry_filemode(parent_tree, ancestor) not in (
+                None,
+                pygit2.GIT_FILEMODE_TREE,
+            ):
+                raise UnsupportedOverlayEntryError(path=ancestor, kind="file-to-directory")
+        if present and parent_tree is not None and tree_entry_filemode(parent_tree, path) == pygit2.GIT_FILEMODE_TREE:
+            raise UnsupportedOverlayEntryError(path=path, kind="directory-to-file")
+
+
 def build_tree(
     repo: pygit2.Repository,
     parent_tree_oid: pygit2.Oid | None,
@@ -197,6 +226,14 @@ def build_tree(
 
     Complexity: O(changed files), not O(total files).
     """
+    parent_tree = require_tree(repo, parent_tree_oid, context="build_tree parent tree") if parent_tree_oid else None
+    validate_file_transitions(parent_tree, changes)
+    return _write_tree(repo, parent_tree, changes)
+
+
+def _write_tree(
+    repo: pygit2.Repository, parent_tree: pygit2.Tree | None, changes: Sequence[WorkspaceChange]
+) -> pygit2.Oid:
     nested: dict[str, list[WorkspaceChange]] = defaultdict(list)
     flat: list[tuple[str, bytes | None, int]] = []
 
@@ -211,7 +248,6 @@ def build_tree(
         else:
             flat.append((path, content, mode))
 
-    parent_tree = require_tree(repo, parent_tree_oid, context="build_tree parent tree") if parent_tree_oid else None
     tb = repo.TreeBuilder(parent_tree) if parent_tree is not None else repo.TreeBuilder()
 
     for path, content, mode in flat:
@@ -231,7 +267,8 @@ def build_tree(
         existing_oid = None
         if parent_tree:
             existing_oid = tree_entry_id(parent_tree, dirname)
-        sub_tree_oid = build_tree(repo, existing_oid, sub_changes)
+        existing = require_tree(repo, existing_oid, context="build_tree parent tree") if existing_oid else None
+        sub_tree_oid = _write_tree(repo, existing, sub_changes)
         insert_tree_entry(repo, tb, dirname, sub_tree_oid, pygit2.GIT_FILEMODE_TREE)
 
     # Downstream consumers (insert_tree_entry on this OID, create_commit_with_recovery)
@@ -267,18 +304,30 @@ def create_signature(scope_name: str = "init") -> pygit2.Signature:
     return pygit2.Signature("vcscore", f"vcscore@{scope_name}", int(time.time()), 0)
 
 
+def causal_interval(
+    repo: pygit2.Repository,
+    ancestor: pygit2.Commit,
+    descendant: pygit2.Commit,
+) -> tuple[pygit2.Commit, ...]:
+    """All commits in target ^baseline, with each parent before its children."""
+    from vcs_core._errors import InvalidRepositoryStateError
+
+    if ancestor.id == descendant.id:
+        return ()
+    if not repo.descendant_of(descendant.id, ancestor.id):
+        raise InvalidRepositoryStateError("Materialized baseline is not reachable from the selected target.")
+    walk = repo.walk(descendant.id, cast("Any", pygit2.GIT_SORT_TOPOLOGICAL | pygit2.GIT_SORT_REVERSE))
+    walk.hide(ancestor.id)
+    return tuple(walk)
+
+
 def count_between(
     repo: pygit2.Repository,
     ancestor: pygit2.Commit,
     descendant: pygit2.Commit,
 ) -> int:
-    """Count commits between ancestor and descendant (exclusive of ancestor)."""
-    count = 0
-    for commit in topological_commits(repo, descendant.id):
-        if commit.id == ancestor.id:
-            break
-        count += 1
-    return count
+    """Count the same complete interval consumed by planning and verification."""
+    return len(causal_interval(repo, ancestor, descendant))
 
 
 def diff_workspace_trees(
@@ -334,3 +383,64 @@ def read_effect_json(
         return cast("dict[str, Any]", json.loads(meta_blob.data.decode()))
     except (KeyError, json.JSONDecodeError):
         return {}
+
+
+_REPO_MUTATION_LOCKS_GUARD = threading.Lock()
+_REPO_MUTATION_LOCKS: dict[str, threading.RLock] = {}
+
+
+def repo_mutation_lock(repo_path: str) -> threading.RLock:
+    """Serialize in-process mutation across all handles of the same repository."""
+    canonical_path = os.path.realpath(os.path.abspath(repo_path))
+    with _REPO_MUTATION_LOCKS_GUARD:
+        lock = _REPO_MUTATION_LOCKS.get(canonical_path)
+        if lock is None:
+            lock = threading.RLock()
+            _REPO_MUTATION_LOCKS[canonical_path] = lock
+        return lock
+
+
+def ensure_alternates(repo: pygit2.Repository, repo_path: Path, source_repo_path: Path) -> pygit2.Repository:
+    """Configure ``objects/info/alternates`` so ``repo`` can read source ODB.
+
+    libgit2 caches the alternates list at first object access, so this function
+    writes the alternates entry idempotently and returns a freshly-opened
+    repository handle that will discover the new alternate on its next ODB
+    lookup. The original ``repo`` handle remains valid for the caller's
+    bookkeeping but should not be used for object reads that depend on the
+    alternate.
+    """
+    source_objects = (source_repo_path / "objects").resolve()
+    if not source_objects.is_dir():
+        raise InvalidRepositoryStateError(
+            f"shared object repo does not contain an objects directory: {source_repo_path}"
+        )
+    alternates_path = Path(repo.path) / "objects" / "info" / "alternates"
+    alternates_path.parent.mkdir(parents=True, exist_ok=True)
+    desired_line = str(source_objects)
+    existing_lines: list[str] = []
+    if alternates_path.exists():
+        existing_lines = [
+            line.strip() for line in alternates_path.read_text(encoding="utf-8").splitlines() if line.strip()
+        ]
+        if desired_line in existing_lines:
+            return repo
+    new_lines = [*existing_lines, desired_line]
+    alternates_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    # Re-open so libgit2 discovers the new alternate entry on its next lookup.
+    return pygit2.Repository(str(repo_path))
+
+
+def open_existing_bare(repo_path: str) -> pygit2.Repository:
+    """Require an existing bare repository without initializing it."""
+    if not os.path.exists(repo_path):  # noqa: PTH110
+        raise FileNotFoundError(f"{repo_path} is not a vcs-core repository. Run `vcs-core init` first.")
+    try:
+        repo = pygit2.Repository(repo_path)
+    except (pygit2.GitError, KeyError, ValueError) as exc:
+        raise InvalidRepositoryStateError(
+            f"{repo_path} is not an initialized vcs-core repository. Run `vcs-core init` first."
+        ) from exc
+    if not repo.is_bare:
+        raise InvalidRepositoryStateError(f"{repo_path} is not a bare vcs-core repository. Run `vcs-core init` first.")
+    return repo

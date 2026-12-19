@@ -21,7 +21,7 @@ rejected per D6 to avoid silent breakage on rename.
 from __future__ import annotations
 
 import inspect
-from typing import TYPE_CHECKING, Literal, get_origin, get_type_hints
+from typing import TYPE_CHECKING, Any, Literal, get_origin, get_type_hints
 
 from shepherd_runtime.effects.resumption import Resumption
 
@@ -38,7 +38,7 @@ class HandlerSignatureError(TypeError):
     """The handler callable's signature does not match a supported shape."""
 
 
-def detect_handler_shape(fn: Callable) -> HandlerShape:
+def detect_handler_shape(fn: Callable[..., Any]) -> HandlerShape:
     """Inspect ``fn`` and return its handler-body shape.
 
     Raises ``HandlerSignatureError`` for any other signature.

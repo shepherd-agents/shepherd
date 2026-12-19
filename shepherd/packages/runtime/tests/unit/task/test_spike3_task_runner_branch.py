@@ -1,55 +1,52 @@
-"""Spike 3: task_runner Programmatic Branch.
-
-Validates that a task class can be reconstructed from source, instantiated
-with suppressed auto-execution, have contexts attached, and produce correct
-outputs via direct execute() call.
-
-Reference: design/SPIKES-programmatic-device-execution.md (Spike 3)
-"""
+"""Local declared classes preserve lifecycle, context and output behavior without source loading."""
 
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
 import pytest
+from pydantic import BaseModel
+from shepherd_runtime.step.api import step
 from shepherd_runtime.task._mixin import TaskMixin, _async_execute_mode, _async_mode
+from shepherd_runtime.task.authoring import Context, Input, Output, task
 from shepherd_runtime.task.reconstruction import ReconstructionError, reconstruct_task_class
 
 if TYPE_CHECKING:
     from shepherd_runtime.task.metadata import TaskMetadata
 
 # ---------------------------------------------------------------------------
-# Helpers: minimal task sources for reconstruction
+# Helpers: local task declarations
 # ---------------------------------------------------------------------------
 
-MINIMAL_SYNC_TASK_SOURCE = '''\
+
 @task
 class Greeter(BaseModel):
     """Greets a user."""
+
     name: Input(str)
     greeting: Output(str) = ""
 
     def execute(self):
         self.greeting = f"Hello, {self.name}!"
-'''
 
-MINIMAL_ASYNC_TASK_SOURCE = '''\
+
 @task
 class AsyncGreeter(BaseModel):
     """Greets a user asynchronously."""
+
     name: Input(str)
     greeting: Output(str) = ""
 
     async def execute(self):
         self.greeting = f"Hello, {self.name}!"
-'''
 
-TASK_WITH_CONTEXT_SOURCE = '''\
+
 @task
 class ContextTask(BaseModel):
     """A task that uses a context."""
+
     name: Input(str)
     workspace: Context(Any)
     result: Output(str) = ""
@@ -57,14 +54,12 @@ class ContextTask(BaseModel):
     def execute(self):
         ws = self.workspace
         self.result = f"path={getattr(ws, 'path', 'none')}, name={self.name}"
-'''
 
-TASK_WITH_STEP_SOURCE = '''\
-from shepherd_runtime.step.api import step
 
 @task
 class StepTask(BaseModel):
     """A task that uses a @step method."""
+
     query: Input(str)
     answer: Output(str) = ""
 
@@ -76,7 +71,7 @@ class StepTask(BaseModel):
     def execute(self):
         result = self.think(self.query)
         self.answer = result
-'''
+
 
 SYNTAX_ERROR_SOURCE = """\
 @task
@@ -114,7 +109,7 @@ class TestContextVarSuppression:
     @pytest.mark.spike
     def test_async_mode_suppresses_auto_execution(self):
         """With _async_mode=True, model_validate() should NOT trigger execute()."""
-        cls = reconstruct_task_class(MINIMAL_SYNC_TASK_SOURCE, validate=False)
+        cls = Greeter
 
         token = _async_mode.set(True)
         try:
@@ -133,7 +128,7 @@ class TestContextVarSuppression:
         """
         from shepherd_core.errors import ScopeNotConfiguredError
 
-        cls = reconstruct_task_class(MINIMAL_SYNC_TASK_SOURCE, validate=False)
+        cls = Greeter
 
         # Without suppression, auto-execute fires and needs a scope
         with pytest.raises(ScopeNotConfiguredError):
@@ -145,13 +140,13 @@ class TestContextVarSuppression:
 # =========================================================================
 
 
-class TestSetattrOnReconstructedInstances:
+class TestSetattrOnDeclaredInstances:
     """Validate that setattr works for context attachment on reconstructed tasks."""
 
     @pytest.mark.spike
     def test_setattr_attaches_mock_context(self):
         """setattr on a reconstructed instance should work for context fields."""
-        cls = reconstruct_task_class(TASK_WITH_CONTEXT_SOURCE, validate=False)
+        cls = ContextTask
 
         token = _async_mode.set(True)
         try:
@@ -174,7 +169,7 @@ class TestSetattrOnReconstructedInstances:
     @pytest.mark.spike
     def test_setattr_with_typed_context_field(self):
         """setattr should not trigger Pydantic validation that rejects the mock."""
-        cls = reconstruct_task_class(TASK_WITH_CONTEXT_SOURCE, validate=False)
+        cls = ContextTask
 
         token = _async_mode.set(True)
         try:
@@ -263,7 +258,7 @@ class TestContextReconstructionFromState:
         """Attach a reconstructed WorkspaceRef to a task instance via setattr."""
         from shepherd_contexts.workspace.ref import WorkspaceRef, WorkspaceState
 
-        cls = reconstruct_task_class(TASK_WITH_CONTEXT_SOURCE, validate=False)
+        cls = ContextTask
 
         token = _async_mode.set(True)
         try:
@@ -300,17 +295,17 @@ class TestContextReconstructionFromState:
 # =========================================================================
 
 
-class TestReconstructedClassCompleteness:
-    """Verify reconstructed class has TaskMixin, _task_meta, _task_source, execute()."""
+class TestLocalClassCompleteness:
+    """Verify local class has TaskMixin, _task_meta, _task_source, execute()."""
 
     @pytest.mark.spike
     def test_taskmixin_in_mro(self):
-        cls = reconstruct_task_class(MINIMAL_SYNC_TASK_SOURCE, validate=False)
+        cls = Greeter
         assert TaskMixin in cls.__mro__
 
     @pytest.mark.spike
     def test_task_meta_has_correct_fields(self):
-        cls = reconstruct_task_class(MINIMAL_SYNC_TASK_SOURCE, validate=False)
+        cls = Greeter
         meta: TaskMetadata = cls._task_meta
 
         assert "name" in meta.inputs
@@ -331,20 +326,20 @@ class TestReconstructedClassCompleteness:
 
     @pytest.mark.spike
     def test_task_meta_has_contexts(self):
-        cls = reconstruct_task_class(TASK_WITH_CONTEXT_SOURCE, validate=False)
+        cls = ContextTask
         meta: TaskMetadata = cls._task_meta
         assert "workspace" in meta.contexts
 
     @pytest.mark.spike
     def test_task_source_is_populated(self):
-        cls = reconstruct_task_class(MINIMAL_SYNC_TASK_SOURCE, validate=False)
+        cls = Greeter
         assert hasattr(cls, "_task_source")
         assert cls._task_source is not None
         assert "Greeter" in cls._task_source
 
     @pytest.mark.spike
     def test_execute_is_callable(self):
-        cls = reconstruct_task_class(MINIMAL_SYNC_TASK_SOURCE, validate=False)
+        cls = Greeter
         assert callable(getattr(cls, "execute", None))
 
 
@@ -359,7 +354,7 @@ class TestDirectExecuteCall:
     @pytest.mark.spike
     def test_sync_execute_sets_outputs(self):
         """Sync execute() sets output fields correctly."""
-        cls = reconstruct_task_class(MINIMAL_SYNC_TASK_SOURCE, validate=False)
+        cls = Greeter
 
         token = _async_mode.set(True)
         try:
@@ -375,7 +370,7 @@ class TestDirectExecuteCall:
     @pytest.mark.asyncio
     async def test_async_execute_sets_outputs(self):
         """Async execute() sets output fields when _async_execute_mode is set."""
-        cls = reconstruct_task_class(MINIMAL_ASYNC_TASK_SOURCE, validate=False)
+        cls = AsyncGreeter
 
         token = _async_mode.set(True)
         try:
@@ -396,11 +391,7 @@ class TestDirectExecuteCall:
     @pytest.mark.spike
     def test_step_method_raises_runtime_error(self):
         """@step in execute() should raise RuntimeError about task scope."""
-        cls = reconstruct_task_class(
-            TASK_WITH_STEP_SOURCE,
-            imports=["from shepherd_runtime.step.api import step"],
-            validate=False,
-        )
+        cls = StepTask
 
         token = _async_mode.set(True)
         try:
@@ -417,41 +408,13 @@ class TestDirectExecuteCall:
 # =========================================================================
 
 
-class TestFailureModes:
-    """Validate error contracts for reconstruction failures."""
-
-    @pytest.mark.spike
-    def test_syntax_error_source(self):
-        with pytest.raises(ReconstructionError) as exc_info:
-            reconstruct_task_class(SYNTAX_ERROR_SOURCE, validate=False)
-        assert exc_info.value.error_type == "SYNTAX_ERROR"
-
-    @pytest.mark.spike
-    def test_missing_import_source(self):
-        with pytest.raises(ReconstructionError) as exc_info:
-            reconstruct_task_class(MISSING_IMPORT_SOURCE, validate=False)
-        assert exc_info.value.error_type == "IMPORT_ERROR"
-
-    @pytest.mark.spike
-    def test_module_level_symbol_raises_name_error(self):
-        """Reference to undefined module-level symbol raises ReconstructionError."""
-        cls = reconstruct_task_class(MODULE_LEVEL_SYMBOL_SOURCE, validate=False)
-
-        token = _async_mode.set(True)
-        try:
-            instance = cls.model_validate({"name": "test"})
-        finally:
-            _async_mode.reset(token)
-
-        # The NameError happens at execute() time, not reconstruction time,
-        # because UNDEFINED_SYMBOL is inside a method body.
-        with pytest.raises(NameError, match="UNDEFINED_SYMBOL"):
-            instance.execute()
-
-
-# =========================================================================
-# Synthetic output.json structure test
-# =========================================================================
+@pytest.mark.parametrize("source", [SYNTAX_ERROR_SOURCE, MISSING_IMPORT_SOURCE, MODULE_LEVEL_SYMBOL_SOURCE])
+@pytest.mark.parametrize("validate", [False, True])
+def test_direct_class_loading_is_disabled(source, validate):
+    with pytest.raises(ReconstructionError) as error:
+        reconstruct_task_class(source, validate=validate)
+    assert error.value.error_type == "CLASS_RECONSTRUCTION_DISABLED"
+    assert error.value.recoverable is False
 
 
 class TestSyntheticOutputStructure:
@@ -461,7 +424,7 @@ class TestSyntheticOutputStructure:
     def test_output_json_has_task_outputs_in_metadata(self):
         """task_outputs must be nested inside result.metadata for ContainerDevice parsing."""
         # Simulate the container producing output
-        cls = reconstruct_task_class(MINIMAL_SYNC_TASK_SOURCE, validate=False)
+        cls = Greeter
 
         token = _async_mode.set(True)
         try:

@@ -356,17 +356,17 @@ class TestEffectReplay:
         assert ws_after.pending_changesets[0] is changeset
 
 
-class TestFileManifestIdentity:
-    """Regression pins for the C2 fix (tz-aware, comparison-exempt created_at)."""
+def test_capture_time_is_observation_only(tmp_path):
+    """Rescanning identical content preserves equality and hash across clock changes."""
+    from dataclasses import replace
+    from datetime import UTC, timedelta
 
-    def test_file_manifest_equality_ignores_created_at(self):
-        """Two manifests of identical file state are equal despite distinct timestamps."""
-        entries = (FileEntry(path="f.txt", size_bytes=10, mtime_ns=1, content_hash="x" * 64),)
-        m1 = FileManifest(entries=entries)  # default_factory timestamps differ per-instance
-        m2 = FileManifest(entries=entries)
-        assert m1 == m2
-        assert hash(m1) == hash(m2)
+    from shepherd_contexts.simple_workspace.manifest import FileManifest
 
-    def test_file_manifest_created_at_is_tz_aware(self):
-        m = FileManifest(entries=())
-        assert m.created_at.tzinfo is not None
+    (tmp_path / "file").write_text("stable")
+    first = FileManifest.from_directory(tmp_path, compute_hashes=True)
+    later = replace(first, created_at=first.created_at + timedelta(days=1))
+    assert first.created_at.tzinfo is UTC
+    assert first == later
+    assert hash(first) == hash(later)
+    assert first != replace(first, entries=())

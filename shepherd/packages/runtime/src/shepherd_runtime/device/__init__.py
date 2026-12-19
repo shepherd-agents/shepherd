@@ -35,16 +35,17 @@ which checks for device availability, isolation level, and source
 availability before delegating to the device.
 
 If ``_task_source`` is ``None`` (e.g., dynamically generated classes where
-``inspect.getsource()`` fails), the task falls back to in-process execution.
+``inspect.getsource()`` fails), isolated execution refuses before entering the local pipeline.
 """
 
 from __future__ import annotations
 
 import contextlib
 import logging
+from builtins import BaseExceptionGroup
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .container import (
     ContainerDevice,
@@ -175,8 +176,10 @@ def list_devices() -> list[str]:
 # =============================================================================
 
 
+# Custom registered devices accept heterogeneous constructor options; the registry
+# does not prescribe a single keyword schema for those extension points.
 @contextmanager
-def Device(name: str, **kwargs) -> Iterator[DeviceProtocol]:  # type: ignore[no-untyped-def]
+def Device(name: str, **kwargs: Any) -> Iterator[DeviceProtocol]:
     """Context manager for setting the active device.
 
     Sets the device for the duration of the context. All scope operations
@@ -274,8 +277,12 @@ def Device(name: str, **kwargs) -> Iterator[DeviceProtocol]:  # type: ignore[no-
 
     token = _current_device.set(device)
     name_token = _current_device_name.set(name)
+    body_error: BaseException | None = None
     try:
         yield device
+    except BaseException as exc:
+        body_error = exc
+        raise
     finally:
         _current_device.reset(token)
         _current_device_name.reset(name_token)
@@ -287,25 +294,31 @@ def Device(name: str, **kwargs) -> Iterator[DeviceProtocol]:  # type: ignore[no-
             sandboxes_created = set(sandbox_tracker._sandboxes.keys()) - sandboxes_before
             if sandboxes_created:
                 logger.debug(f"Cleaning up {len(sandboxes_created)} container sandbox(es) on Device context exit")
-            for sandbox_id in list(sandboxes_created):
+            failures: list[BaseException] = []
+            for sandbox_id in sorted(sandboxes_created):
                 sandbox = sandbox_tracker._sandboxes.get(sandbox_id)
-                if sandbox is not None:
-                    try:
-                        # ContainerSandbox uses cleanup(), others may use discard()
-                        if hasattr(sandbox, "cleanup"):
-                            sandbox.cleanup()
-                        elif hasattr(sandbox, "discard"):
-                            sandbox.discard()
-                        logger.debug(f"Cleaned up sandbox {sandbox_id}")
-                    except Exception as e:  # noqa: BLE001
-                        logger.warning(f"Sandbox cleanup failed for {sandbox_id}: {e}")
-                    finally:
-                        # Always remove from tracking, even if cleanup failed
-                        # This prevents memory leaks from accumulating tracking references
-                        sandbox_tracker._sandboxes.pop(sandbox_id, None)
+                if sandbox is None:
+                    continue
+                try:
+                    if hasattr(sandbox, "cleanup"):
+                        sandbox.cleanup()
+                    else:
+                        sandbox.discard()
+                except Exception as exc:  # noqa: BLE001 - report all failures after trying each owner
+                    exc.add_note(f"Sandbox {sandbox_id} remains tracked for cleanup")
+                    failures.append(exc)
+                else:
+                    if sandbox_tracker._sandboxes.get(sandbox_id) is sandbox:
+                        del sandbox_tracker._sandboxes[sandbox_id]
+            if failures:
+                if body_error is not None:
+                    failures.insert(0, body_error)
+                if len(failures) == 1:
+                    raise failures[0]
+                raise BaseExceptionGroup("Device context cleanup failed", failures)
 
 
-def _create_device_with_options(name: str, **kwargs) -> DeviceProtocol:  # type: ignore[no-untyped-def]
+def _create_device_with_options(name: str, **kwargs: Any) -> DeviceProtocol:
     """Create a device instance with custom options.
 
     Args:

@@ -40,6 +40,7 @@ from .conftest import requires_podman
 # =============================================================================
 
 
+@pytest.mark.container
 class TestComputeProjectFolder:
     """Tests for _compute_project_folder() method."""
 
@@ -78,6 +79,7 @@ class TestComputeProjectFolder:
         assert result == "-Users-alice-project"
 
 
+@pytest.mark.container
 class TestCreateSessionSymlink:
     """Tests for _create_session_symlink() method."""
 
@@ -177,6 +179,7 @@ class TestCreateSessionSymlink:
         )
 
 
+@pytest.mark.container
 class TestMergeSessionOverlay:
     """Tests for _merge_session_overlay() method."""
 
@@ -324,8 +327,9 @@ class TestValidateSessionResumable:
         result = _validate_session_resumable(None, "/some/cwd")
         assert result is None
 
-    def test_returns_session_id_when_transcript_exists(self, tmp_path: Path) -> None:
+    def test_returns_session_id_when_transcript_exists(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Returns session_id when transcript file exists."""
+        monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
         session_id = "test-session-123"
 
         # Create the expected transcript file
@@ -766,6 +770,7 @@ class TestSessionMergeSemanticsDocumentation:
 # =============================================================================
 
 
+@pytest.mark.container
 class TestSessionResumptionEndToEndFlow:
     """End-to-end test for complete session resumption flow.
 

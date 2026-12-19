@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Literal, cast, get_args
 
@@ -34,6 +36,16 @@ JSON_PAYLOAD_CODEC_ID = "vcscore.json"
 JSON_PAYLOAD_CODEC_VERSION = "v1"
 JSON_PAYLOAD_AUTHORITY_MODE: PayloadAuthorityMode = "coordinator-native"
 JSON_PAYLOAD_CANONICAL_MANIFEST: dict[str, object] = {"payload_format": "canonical-json-v1"}
+
+
+# Exact-content memo for the entry order and digest of large set-ordered plans. Each key is
+# the canonical digest of the plan's unsorted digest payload, so equal keys mean equal plan
+# content and therefore the same canonical order and digest. This caches a pure function of
+# the record's own values: no verification verdict, store state or authority is retained.
+_PLAN_ORDER_MIN_ENTRIES = 64
+_PLAN_ORDER_LIMIT = 64
+_plan_orders: OrderedDict[str, tuple[tuple[int, ...], str]] = OrderedDict()
+_plan_orders_lock = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -563,16 +575,14 @@ class PreparedRevisionPlan:
     git_tree_oid: str | None = None
 
     def revision_plan_digest(self) -> str:
-        return canonical_digest(self._digest_payload())
+        return self._digest_parts()[1]
 
     def _digest_payload(self) -> dict[str, object]:
-        if self.entry_ordering == "set":
-            entries: list[object] = _sorted_json(self.entries)
-        elif self.entry_ordering == "sequence":
-            entries = list(self.entries)
-        else:
-            raise ValueError(f"unsupported revision plan entry ordering: {self.entry_ordering!r}")
-        return {
+        return self._digest_parts()[0]
+
+    def _digest_parts(self) -> tuple[dict[str, object], str]:
+        """Return the canonical digest payload and its digest, ordering entries once per content."""
+        header: dict[str, object] = {
             "schema": PREPARED_REVISION_PLAN_SCHEMA,
             "binding": self.binding,
             "store_id": self.store_id,
@@ -582,15 +592,37 @@ class PreparedRevisionPlan:
             "content_digest": self.content_digest,
             "materialization_class": self.materialization_class,
             "entry_ordering": self.entry_ordering,
-            "entries": entries,
         }
+        if self.entry_ordering == "sequence":
+            payload = {**header, "entries": list(self.entries)}
+            return payload, canonical_digest(payload)
+        if self.entry_ordering != "set":
+            raise ValueError(f"unsupported revision plan entry ordering: {self.entry_ordering!r}")
+        if len(self.entries) < _PLAN_ORDER_MIN_ENTRIES:
+            payload = {**header, "entries": _sorted_json(self.entries)}
+            return payload, canonical_digest(payload)
+        # One canonical encoding of the unsorted content replaces one encoding and hash per
+        # entry. Sorting indices is stable exactly as sorting the entries themselves is.
+        key = canonical_digest({**header, "entries": list(self.entries)})
+        with _plan_orders_lock:
+            cached = _plan_orders.get(key)
+            if cached is not None:
+                _plan_orders.move_to_end(key)
+        if cached is not None:
+            order, digest = cached
+            return {**header, "entries": [self.entries[index] for index in order]}, digest
+        order = tuple(sorted(range(len(self.entries)), key=lambda index: canonical_digest(self.entries[index])))
+        payload = {**header, "entries": [self.entries[index] for index in order]}
+        digest = canonical_digest(payload)
+        with _plan_orders_lock:
+            _plan_orders[key] = (order, digest)
+            while len(_plan_orders) > _PLAN_ORDER_LIMIT:
+                _plan_orders.popitem(last=False)
+        return payload, digest
 
     def to_json(self) -> dict[str, object]:
-        return {
-            **self._digest_payload(),
-            "git_tree_oid": self.git_tree_oid,
-            "revision_plan_digest": self.revision_plan_digest(),
-        }
+        payload, digest = self._digest_parts()
+        return {**payload, "git_tree_oid": self.git_tree_oid, "revision_plan_digest": digest}
 
     @classmethod
     def from_json(cls, value: dict[str, object]) -> PreparedRevisionPlan:

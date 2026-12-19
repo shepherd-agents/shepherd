@@ -23,10 +23,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from shepherd_dialect.workspace_control.schemas import (
-    RunExecutionEvidence,
-    _validate_execution_enforcement_policy,
-)
+from shepherd_dialect.workspace_control._launch_policy import _validate_execution_enforcement_policy
+from shepherd_dialect.workspace_control.schemas import RunExecutionEvidence
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping

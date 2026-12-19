@@ -6,12 +6,14 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from shepherd2.trace_store import SQLiteTraceStore
+from support.prepared_records import task_lock
 
 import shepherd_dialect.trace as trace_module
 from shepherd_dialect import CHILD_LAUNCH_REFUSED, CHILD_RUN_COMPLETED, CHILD_VALUE_COMPLETED, nucleus, task, workspace
 from shepherd_dialect.nucleus import Failed, Finished, reset_workspace_for_tests
 from shepherd_dialect.workspace_control import (
     ShepherdWorkspace,
+    WorkspaceControlError,
     outputs_for_run,
     read_run_ledger_payload,
     run_vcscore_projection,
@@ -30,8 +32,6 @@ from shepherd_dialect.workspace_control.schemas import (
     RunRecord,
     RunRetainedCustody,
     RunTerminalization,
-    TaskArtifactLock,
-    TaskArtifactRef,
     TaskExecutionRecord,
     TaskResolutionRecord,
 )
@@ -210,6 +210,7 @@ def test_workspace_control_resolves_nucleus_produced_retained_output(
     try:
         (output,) = facade.runs.outputs(run_ref=run.ref.id)
         changeset = facade.runs.changeset(run.ref.id)
+        assert changeset.stat().changed_paths == ("candidate.txt",)
     finally:
         facade.close()
 
@@ -217,7 +218,8 @@ def test_workspace_control_resolves_nucleus_produced_retained_output(
     assert output.state == "unconsumed"
     assert output.changed_paths == ("candidate.txt",)
     assert changeset.output_id == output.output_id
-    assert changeset.stat().changed_paths == ("candidate.txt",)
+    with pytest.raises(WorkspaceControlError, match="closed"):
+        changeset.stat()
 
 
 def test_internal_nucleus_seal_mode_failure_publishes_no_output(
@@ -552,12 +554,12 @@ def test_readonly_parent_refuses_defaulted_permissive_child_before_body(tmp_path
 
 def test_terminal_publish_preserves_append_streams(tmp_path) -> None:
     ws = workspace(model=object(), root=str(tmp_path))
-    lock = _task_lock()
+    lock = task_lock("tests.child")
     running = RunRecord(
         run_ref="run-append-streams",
         task_id="tests.parent",
         task_version="v1",
-        task_schema_digest="sha256:task",
+        task_revision_digest="sha256:task",
         args_digest="sha256:args",
         may_profile="Permissive",
         provider="shepherd.test",
@@ -604,7 +606,7 @@ def test_terminal_publish_preserves_append_streams(tmp_path) -> None:
             run_ref=running.run_ref,
             task_id=running.task_id,
             task_version=running.task_version,
-            task_schema_digest=running.task_schema_digest,
+            task_revision_digest=running.task_revision_digest,
             args_digest=running.args_digest,
             may_profile=running.may_profile,
             provider=running.provider,
@@ -635,20 +637,3 @@ def test_terminal_publish_preserves_append_streams(tmp_path) -> None:
         "execution-root",
     ]
     assert [resolution.resolution_id for resolution in terminal.task_resolutions] == ["resolution-child"]
-
-
-def _task_lock() -> TaskArtifactLock:
-    artifact_ref = TaskArtifactRef(
-        binding="shepherd.tasks.artifacts",
-        store_id="shepherd.workspace_control.task_artifacts",
-        resource_id="task_artifacts",
-        head="artifact-head",
-        artifact_digest="sha256:artifact",
-    )
-    return TaskArtifactLock(
-        task_id="tests.child",
-        version="v1",
-        artifact_ref=artifact_ref,
-        artifact_digest=artifact_ref.artifact_digest,
-        schema_digest="sha256:schema",
-    )

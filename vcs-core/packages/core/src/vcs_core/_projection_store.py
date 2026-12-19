@@ -438,11 +438,14 @@ def publish_scope_registry_snapshot(
     expected_source_digest: str,
     source_refs: tuple[ScopeRegistrySourceRef, ...],
     entries: tuple[ScopeRegistryEntry, ...],
+    fork_session: str | None = None,
 ) -> bool:
     if scope_registry_digest(source_refs) != expected_source_digest:
         msg = "Scope registry source digest does not match the provided frontier."
         raise ValueError(msg)
-    commit_oid = _write_scope_registry_snapshot(repo, source_refs=source_refs, entries=entries)
+    commit_oid = _write_scope_registry_snapshot(
+        repo, source_refs=source_refs, entries=entries, fork_session=fork_session
+    )
     current_head_oid = scope_registry_current_head(repo)
     if current_head_oid != expected_head_oid:
         return False
@@ -557,11 +560,13 @@ def _write_scope_registry_snapshot(
     *,
     source_refs: tuple[ScopeRegistrySourceRef, ...],
     entries: tuple[ScopeRegistryEntry, ...],
+    fork_session: str | None = None,
 ) -> pygit2.Oid:
     source_digest = scope_registry_digest(source_refs)
     manifest = {
         "family": SCOPE_REGISTRY_FAMILY,
         "version": SCOPE_REGISTRY_VERSION,
+        "fork_session": fork_session,
         "built_at": time.time(),
         "completeness": "complete",
         "source": [{"ref": item.ref, "tip_oid": item.tip_oid} for item in source_refs],
@@ -796,4 +801,28 @@ def _carrier_kind_for_ref(ref: str) -> ProjectionCarrierKind | None:
         return "archived_operation_ref"
     if ref.startswith("refs/vcscore/archive/") and not ref.startswith("refs/vcscore/archive/ground-reset-"):
         return "discarded_world_ref"
+    return None
+
+
+def first_registry_fork_session(repo: pygit2.Repository, *, after: str, head: str) -> str | None:
+    """Prove the first transition after a staging checkpoint was another session's fork.
+
+    The projection has a single-parent commit chain. Refuse gaps, unrelated
+    histories, non-fork transitions and old manifests with no positive identity.
+    """
+    commit = require_commit(repo, pygit2.Oid(hex=head), context="current scope registry")
+    while len(commit.parent_ids) == 1:
+        parent = commit.parent_ids[0]
+        if str(parent) == after:
+            manifest = _read_json_blob(repo, commit.tree, "meta/projection.json")
+            if (
+                not isinstance(manifest, dict)
+                or manifest.get("family") != SCOPE_REGISTRY_FAMILY
+                or manifest.get("version") != SCOPE_REGISTRY_VERSION
+                or manifest.get("completeness") != "complete"
+            ):
+                return None
+            session = manifest.get("fork_session")
+            return session if isinstance(session, str) and session else None
+        commit = require_commit(repo, parent, context="prior scope registry")
     return None

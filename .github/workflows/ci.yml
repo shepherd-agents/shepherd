@@ -12,145 +12,126 @@ concurrency:
 permissions:
   contents: read
 
+# Use the full frozen environment throughout each source job. A later package
+# command must not prune another package or silently update the lock.
+env:
+  UV_PYTHON: '3.12'
+  UV_NO_SYNC: '1'
+
 jobs:
   lint:
     name: Lint (ruff)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          enable-cache: true
-      - run: uv sync --all-packages --all-groups --all-extras
-      - name: Ruff lint
-        run: uv run ruff check .
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: '0.11.7'
+          enable-cache: false
+      - run: uv sync --frozen --all-packages --all-groups --all-extras
+      - run: make lock-check
+      - run: uv run ruff check .
+      - run: uv run ruff check scripts/public_evidence.py scripts/test_public_evidence.py
 
   gates:
     name: Gates (fast guards)
-    # Fast, platform-independent guard tests. No workspace carrier or jail is
-    # needed, so these run on ubuntu-latest. Package-scoped guards run with
-    # `uv run --directory <pkg>` because the `shepherd2/` project directory
-    # shadows the installed `shepherd2` package under pytest's root-dir import.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          enable-cache: true
-      - run: uv sync --all-packages --all-groups --all-extras
-      - name: Import-boundary guards
-        run: >
-          uv run pytest -q
-          shepherd/integration-tests/test_import_boundaries.py
-          shepherd/packages/kernel-v3-reference/tests/test_import_boundaries.py
-      - name: Citation-checker package regressions (offline)
-        run: |
-          make test-citation-checker
-          uv run pytest integration-tests/test_bundled_distribution.py -q
-      - name: Boundary + run-path guards
-        # Previously documented-deferred: these failed against live public source
-        # until the 0.2.0 export landed the WS-A boundary-seam and run-path
-        # executor fixes. Now gated so the next regression is caught at the PR.
-        run: >
-          uv run pytest -q
-          integration-tests/test_run_path_guard.py
-          integration-tests/test_d2_boundary.py
-          integration-tests/test_shepherd_vcscore_import_boundaries.py
-      - name: Skeleton / import guards (shepherd2)
-        run: >
-          uv run --directory shepherd2 pytest -q
-          tests/test_import_boundaries.py
-          tests/test_skeleton_imports.py
-      - name: Fenced-run-start guard (dialect)
-        # Only the carrier-free fail-closed guards run here; the `workspace_smoke`
-        # canaries in this file build a real clonefile carrier (macOS-only) and
-        # belong on the carrier-capable lane, not this platform-independent job.
-        run: >
-          uv run --directory shepherd/packages/dialect pytest -q
-          -m "not workspace_smoke"
-          tests/test_workspace_control_fenced_run_start.py
-      - name: Grant-vocabulary guard (dialect)
-        # Asserts the durable May/grant vocabulary constants; safe here since the
-        # 0.2.0 export shipped the constants it reads.
-        run: >
-          uv run --directory shepherd/packages/dialect pytest -q
-          tests/test_workspace_control_vocabulary.py
-      - name: Kernel-v3 conformance + goldens
-        run: >
-          uv run --directory shepherd/packages/kernel-v3-reference pytest -q
-      - name: Type check vcs-core (mypy src/, strict; platform-pinned in pyproject)
-        # vcs-core ships in the wheel; this gate keeps its strict-typecheck state
-        # from regressing. Green as of the controller-extraction refactor that
-        # cleared the prior mypy errors.
-        run: make typecheck-vcs-core
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: '0.11.7'
+          enable-cache: false
+      - run: uv sync --frozen --all-packages --all-groups --all-extras
+      - run: make test-portable
+      - run: uv run pytest -q -ra integration-tests/test_bundled_distribution.py
+      - run: uv run pytest -q packaging/shepherd-ai/test_qualification.py
+      - run: make typecheck-vcs-core
+      - run: make release-evidence-beat0
 
   test:
     name: Tests (macOS · clonefile carrier)
-    # The default workspace carrier is APFS clonefile, so the substrate +
-    # quickstart tests run green on macOS today. TODO: add an ubuntu-latest lane
-    # once the portable "copy" carrier lands (or install fuse-overlayfs and pass
-    # `--backend fuse`).
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          enable-cache: true
-      - run: uv sync --all-packages --all-groups --all-extras
-      - name: Deterministic spine (baseline)
-        run: make baseline
-      - name: Quickstart integration test
-        run: uv run pytest integration-tests/test_quickstart_core.py -q
-      - name: Release evidence — Lane C jail gate (executed, not skipped)
-        # Runs the per-binding grant acceptance gate (A1-A7) to a JUnit report,
-        # then scripts/check_executed_evidence.py fails the job unless all 10
-        # gate ids were collected AND passed with the 7 jailed legs skip-free —
-        # a runner that cannot establish the Seatbelt jail reads as RED here,
-        # never as silent green. This is the same sentinel the 0.2.0 release
-        # evidence packet cites, so packet and CI assert one mechanism.
-        #
-        # Known low-frequency flake in this lane: the run-ledger publish
-        # pack-entry race (maintainers: internal register ISS-001) —
-        # load/order-sensitive, observed ~1-in-7 under narrowed mixed selections
-        # on `test_a5_all_writable_advisory_run_records_advisory`; a diagnostic
-        # trap exists for it. On its first occurrence here, open a public issue
-        # from ISS-001 and link it in this comment; until then a red on that leg
-        # is re-runnable. Do NOT wrap these legs in a retry: a retry on enforcement
-        # evidence converts a loud failure into silent flakiness, which is
-        # exactly what this sentinel exists to prevent.
-        #
-        # Test-infra note: if a parallel (-n) pytest lane is ever added to this
-        # workflow, give it a per-invocation --basetemp so the shared
-        # pytest-of-$USER tmp janitor cannot race live siblings (ISS-004).
-        run: make release-evidence-lane-c
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: '0.11.7'
+          enable-cache: false
+      - run: uv sync --frozen --all-packages --all-groups --all-extras
+      - name: Provision the pinned interpreter in a fresh directory
+        run: |
+          echo "SHEPHERD_INTERPRETER_LAYERS=$RUNNER_TEMP/layers" >> "$GITHUB_ENV"
+          SHEPHERD_INTERPRETER_LAYERS="$RUNNER_TEMP/layers" uv run --no-sync shepherd runtime install
+      - run: make baseline
+      - run: make release-evidence-quickstart
+      - run: make release-evidence-lane-c
+      - run: make release-evidence-native-apply
+      - name: Preserve native JUnit reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: native-${{ runner.os }}-${{ runner.arch }}-${{ github.run_attempt }}
+          path: tmp/release-evidence/*/results.xml
+          if-no-files-found: error
 
-      - name: Beat-0 safety sentinel (fence + refusal + W0; offline, skip-forbidden)
-        # 19 offline legs guarding the 0.3.0 safety bar: the two-stack fabrication
-        # fence (parity-tested), the ambient world-access refusal (both call
-        # spellings, both nuclei), and the W0 correctness fixes. No jail, no
-        # credentials — must be green on every PR, including community PRs.
-        # Same no-retry discipline as the lane-c step above.
-        run: make release-evidence-beat0
+  linux:
+    uses: ./.github/workflows/lane-c-linux-probe.yml
 
   deep-tests:
     name: Deep tests (merge to main · macOS)
-    # Merge-only heavy lane: the suites verified on the 0.2.0 assembly host,
-    # kept off the per-PR path for budget. macOS runner because that is the
-    # platform these suites are exercised on (the vcs-core containment tests
-    # and the dialect carrier canaries are Darwin-shaped; an ubuntu leg can be
-    # added once verified there).
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          enable-cache: true
-      - run: uv sync --all-packages --all-groups --all-extras
-      - name: vcs-core unit + contract suites
-        run: >
-          uv run pytest -q
-          vcs-core/packages/core/tests/unit
-          vcs-core/packages/core/tests/contract
-      - name: Dialect suite (workspace-control + Lane C)
-        run: uv run --directory shepherd/packages/dialect pytest -q
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: '0.11.7'
+          enable-cache: false
+      - run: uv sync --frozen --all-packages --all-groups --all-extras
+      - name: Provision the pinned interpreter in a fresh directory
+        run: |
+          echo "SHEPHERD_INTERPRETER_LAYERS=$RUNNER_TEMP/layers" >> "$GITHUB_ENV"
+          SHEPHERD_INTERPRETER_LAYERS="$RUNNER_TEMP/layers" uv run --no-sync shepherd runtime install
+      - name: vcs-core unit and contract suites
+        run: uv run pytest -q -ra vcs-core/packages/core/tests/unit vcs-core/packages/core/tests/contract
+      - name: Dialect suite
+        run: uv run --directory shepherd/packages/dialect pytest -q -ra
+
+  installed:
+    name: Installed distributions on ${{ matrix.os }} Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
+        python: ['3.11', '3.12', '3.13', '3.14']
+    env:
+      UV_NO_SYNC: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: '0.11.7'
+          enable-cache: false
+      - name: Verify native architecture and exclusive directory moves on runner filesystems
+        run: uv run --no-project --python 3.12 python -I packaging/shepherd-ai/qualify.py filesystems
+      - name: Build and verify both archives
+        run: |
+          test ! -e dist
+          uv run --no-project --python 3.12 python -I packaging/shepherd-ai/build.py
+          uv run --no-project --python 3.12 python -I packaging/shepherd-ai/handoff.py inspect
+      - name: Run clean consumers and restore both archive installations
+        env:
+          TEST_PYTHON: ${{ matrix.python }}
+        run: bash packaging/shepherd-ai/qualify.sh dist "$TEST_PYTHON"

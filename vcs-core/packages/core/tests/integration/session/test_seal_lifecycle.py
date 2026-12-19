@@ -2871,15 +2871,12 @@ def test_apply_retained_output_refuses_when_candidate_delta_overlaps_parent(
     workspace: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Sequential retained siblings accumulate: child B (forked after A sealed)
-    # inherits A's change, so after selecting A the candidate delta overlaps the
-    # parent delta. `apply` must fail closed at the D2 gate (a genuinely disjoint
-    # three-way merge needs isolated/parallel candidates — see spike
-    # 260706-apply-three-way-settlement S3 and the unit tests below).
+    # Both retained siblings edit the same path from one basis. After selecting A,
+    # B's candidate delta overlaps the parent delta and apply must fail closed at D2.
     monkeypatch.setenv("VCS_CORE_NESTED_OPERATIONS", "1")
     mg = _make_mg(workspace)
     try:
-        parent, child_a, child_b = _seed_two_disjoint_children(mg, a_path="a.txt", b_path="b.txt")
+        parent, child_a, child_b = _seed_two_disjoint_children(mg, a_path="a.txt", b_path="a.txt")
         mg.select_retained_output(child_a.name, parent=parent)
 
         with pytest.raises(InvalidRepositoryStateError, match="changes overlap"):

@@ -59,7 +59,7 @@ class StreamWriter:
     def effect_count(self) -> int:
         return self._effect_count
 
-    def open(self) -> StreamWriter:
+    def open(self) -> Self:
         if self._file is not None:
             raise RuntimeError("Stream already open")
 

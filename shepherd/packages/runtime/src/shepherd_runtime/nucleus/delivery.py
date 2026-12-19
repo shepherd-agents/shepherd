@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Sequence  # noqa: TC003 - runtime get_typ
 from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
-from typing import TYPE_CHECKING, Any, TypeVar, get_args, get_origin
+from typing import TYPE_CHECKING, Any, TypeVar, cast, get_args, get_origin
 from uuid import uuid4
 
 from shepherd_core.errors import StepOutputError
@@ -360,7 +360,8 @@ async def _deliver_async(
 
     try:
         if is_tuple_result:
-            value = parse_tuple_output(structured, get_args(result_type), context.task_name)
+            # The tuple parser coerces each component to result_type, the requested generic T.
+            value = cast("T", parse_tuple_output(structured, get_args(result_type), context.task_name))
         else:
             value = coerce_output_value(
                 structured[SINGLE_OUTPUT_KEY],

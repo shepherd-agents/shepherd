@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, cast
 import pygit2
 
 from vcs_core._errors import InvalidRepositoryStateError
+from vcs_core._publication_ownership import publication_writer_fds
 from vcs_core._pygit2_helpers import require_commit, require_tree
 from vcs_core._transition_kernel_records import (
     CandidateCommitRecord,
@@ -532,11 +533,7 @@ class WorldStore:
         return tuple(pin_refs)
 
     def _publish_ref_unchecked(self, ref: str, new_oid: str, expected_oid: str | None) -> bool:
-        """Unchecked compare-and-swap primitive for world authority refs.
-
-        Callers must validate closure retention, write retained refs, and record
-        retention receipts before using this low-level ref update.
-        """
+        """CAS a world ref after the caller establishes retention under publication ownership."""
         if not pygit2.reference_is_valid_name(ref):
             raise InvalidRepositoryStateError(f"invalid world ref name: {ref!r}")
         _validated_commit_oid(self._repo, new_oid, context="world ref target")
@@ -545,17 +542,20 @@ class WorldStore:
         )
         cmd = ["git", "update-ref", ref, new_oid, expected_oid or ""]
         try:
-            result = subprocess.run(cmd, cwd=self._repo.path, capture_output=True, check=False, text=True)
+            result = subprocess.run(
+                cmd, pass_fds=publication_writer_fds(), cwd=self._repo.path, capture_output=True, check=False, text=True
+            )
         except OSError as exc:
             raise InvalidRepositoryStateError(f"failed to update world ref {ref!r}: {exc}") from exc
         if result.returncode == 0:
             return True
 
         current_target = _current_ref_target(self._repo, ref)
-        if expected_target is None:
-            if current_target is not None:
-                return False
-        elif current_target != str(expected_target):
+        if current_target == new_oid:
+            raise InvalidRepositoryStateError(
+                "world ref selects the attempted target after Git failure; outcome uncertain"
+            )
+        if current_target != (str(expected_target) if expected_target is not None else None):
             return False
 
         detail = (result.stderr or result.stdout or "git update-ref failed").strip()

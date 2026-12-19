@@ -1,45 +1,39 @@
-# Examples
+# Shepherd examples
 
-This directory contains tested examples for the current public Shepherd surfaces.
+Start with the [installation guide](../README.md#installation) and an activated
+virtual environment. Use fresh projects for this early alpha. Keep older
+workspaces and their stores intact.
 
-Run examples from the repository root with `uv run python...`. The examples are
-small executable programs, not framework APIs; integration tests keep them from
-drifting as the pre-launch surface changes.
+## Local task
 
-## Five-Minute Quickstart
+[offline_task.py](quickstart/offline_task.py) runs trusted Python with your own
+privileges, without a provider, workspace setup or runtime download. From the
+repository root, run `python examples/quickstart/offline_task.py`.
 
-- [`quickstart/offline_task.py`](quickstart/offline_task.py)
-- [`quickstart/world_channel.py`](quickstart/world_channel.py)
-- [`quickstart/claude_readme.py`](quickstart/claude_readme.py)
+## Managed workspace
 
-The quickstart examples use the public `import shepherd as sp` facade and the
-`sp` CLI. `offline_task.py` is pure Python. `world_channel.py` runs from an
-initialized workspace created with `sp init`. `claude_readme.py` is optional and
-skips unless `sp doctor claude` is green.
+Follow the [quickstart](../docs/shepherd/start/index.md) with Git and CPython
+3.11 through 3.14. Save the first script in a fresh project before running
+`shepherd init` and `shepherd doctor`.
 
-## Paper Citation Checker
+- [world_channel.py](quickstart/world_channel.py) uses `ws.edit` and leaves a
+  note pending. Save both printed IDs to review the same run on restart.
+- [continue_after_apply.py](workspace-handles/continue_after_apply.py) creates
+  its own temporary project. It selects one proposal, applies disjoint edits
+  from another, then continues in a fresh process before writing the checkout.
+  Use `--prepared` after installing the optional worker to exercise jailed tasks.
+- [Workspace handles](workspace-handles/README.md) covers choosing among
+  proposals, retrying and inspecting a retained output.
 
-- [`citation-checker/`](citation-checker/README.md)
+## Optional live examples
 
-Run `python check_paper.py /path/to/paper.pdf` from the repository root after
-installing the example dependencies. One Shepherd task extracts common ACL,
-ICLR, ICML, and NeurIPS bibliographies and checks them with jailed headless
-Opus, bounded follow-up searches, and retained evidence-linked reports.
+[agent_task.py](quickstart/agent_task.py) and
+[claude_readme.py](quickstart/claude_readme.py) can make paid requests.
+Review the code and [Claude setup](../README.md#delegate-to-claude)
+first. `shepherd doctor claude` checks readiness locally. Adding `--probe`
+makes a live request.
 
-## Workspace Handles
+## Notebooks
 
-- [`workspace-handles/best_of_n.py`](workspace-handles/best_of_n.py)
-- [`workspace-handles/retry_until_acceptable.py`](workspace-handles/retry_until_acceptable.py)
-
-These demonstrate the current workspace-only floor: selected `GitRepo`
-values, `WorkspaceTask.run(...)`, retained `RunOutput` inspection, authority
-read-model inspection, and explicit `select` / `release` / `discard`
-settlement.
-
-## Visual Artifact Notebooks
-
-- [`notebooks/visual_artifact/`](notebooks/visual_artifact/)
-
-These notebooks demonstrate Shepherd workspace control, VcsCore retained-output
-custody, artifact refs, flow traces, and explicit settlement through a fully
-offline visual-artifact workflow.
+[Visual artifact notebooks](notebooks/visual_artifact/README.md) explore
+retained outputs, artifacts, traces and settlement in a checkout.

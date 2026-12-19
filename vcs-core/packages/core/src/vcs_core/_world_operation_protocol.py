@@ -8,7 +8,7 @@ from vcs_core._errors import InvalidRepositoryStateError
 from vcs_core._transition_kernel_records import CandidateCommitRecord, CandidateOutcomeRecord
 from vcs_core._world_operation_builder import FinalizedWorldOperation, PreparedWorldOperation
 from vcs_core._world_publication_plan import PublicationPlan
-from vcs_core._world_types import CandidateRevision, OperationFinalRecord, WorldSnapshot
+from vcs_core._world_types import CandidateRevision, OperationFinalRecord, WorldSnapshot, canonical_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -51,6 +51,26 @@ _FINALIZED_REPLAY_FIELDS = (
 )
 _PUBLICATION_PLAN_FIELDS = ("publication_plan", "publication_plan_digest")
 _PREPARED_OPERATION_FIELDS = ("prepared_world_operation", "prepared_world_operation_digest")
+_OPERATION_IDENTITY_FIELDS = ("operation_id", "operation_kind", "target_ref", "input_world_oid")
+
+
+class _OperationPayloadValidation:
+    """Reuse identical record validation only during one journal read.
+
+    Keep at most one prepared record and one finalized verdict. Keys include every
+    input to their validators, distinguish missing fields and preserve JSON types.
+    Entry status, publication plans and history relationships are checked separately.
+    This object and its mutable decoded records must never escape the read.
+    """
+
+    def __init__(self) -> None:
+        self.prepared_key: bytes | None = None
+        self.prepared: PreparedWorldOperation | None = None
+        self.finalized_key: bytes | None = None
+
+
+def _validation_key(payload: Mapping[str, object], fields: tuple[str, ...]) -> bytes:
+    return canonical_bytes({field: payload[field] for field in fields if field in payload})
 
 
 def validate_operation_status(status: str) -> None:
@@ -75,6 +95,10 @@ def validate_operation_transition_payload(
     if not isinstance(prior_status, str) or not isinstance(next_status, str):
         raise InvalidRepositoryStateError("operation journal status is required")
     validate_operation_transition(prior_status, next_status)
+    if canonical_bytes(prior.get("request")) != canonical_bytes(next_payload.get("request")):
+        raise InvalidRepositoryStateError("operation request cannot change after admission")
+    if canonical_bytes(prior.get("causal_links")) != canonical_bytes(next_payload.get("causal_links")):
+        raise InvalidRepositoryStateError("operation causal links cannot change after admission")
     for field in ("world_oid", "operation_final_digest"):
         prior_value = prior.get(field)
         next_value = next_payload.get(field)
@@ -94,7 +118,9 @@ def validate_operation_transition_payload(
                 raise InvalidRepositoryStateError(f"operation journal {field} cannot change after publication intent")
 
 
-def validate_operation_status_fields(payload: Mapping[str, object]) -> None:
+def validate_operation_status_fields(
+    payload: Mapping[str, object], *, validation: _OperationPayloadValidation | None = None
+) -> None:
     """Validate fields required by the payload's alpha lifecycle status."""
     status = payload.get("status")
     if not isinstance(status, str):
@@ -108,12 +134,23 @@ def validate_operation_status_fields(payload: Mapping[str, object]) -> None:
         _required_str(payload, "world_oid")
     if status in {"publishing", "published", "closed"} or _has_publication_plan(payload):
         _validate_publication_plan_payload(payload)
-    if _has_prepared_operation_payload(payload):
-        _validate_prepared_operation_payload(payload)
+    prepared = (
+        _validate_prepared_operation_payload(payload, validation=validation)
+        if _has_prepared_operation_payload(payload)
+        else None
+    )
     if status in {"finalized", "world_committed", "publishing", "published", "closed"} or _has_finalized_replay_payload(
         payload
     ):
-        _validate_finalized_replay_payload(payload)
+        key = (
+            _validation_key(payload, _FINALIZED_REPLAY_FIELDS + _PREPARED_OPERATION_FIELDS + _OPERATION_IDENTITY_FIELDS)
+            if validation is not None
+            else None
+        )
+        if validation is None or key != validation.finalized_key:
+            _validate_finalized_replay_payload(payload, prepared=prepared)
+            if validation is not None:
+                validation.finalized_key = key
     if status in {"failed", "archived"}:
         _required_str(payload, "error")
 
@@ -194,8 +231,17 @@ def _has_publication_plan(payload: Mapping[str, object]) -> bool:
     return payload.get("publication_plan") is not None or payload.get("publication_plan_digest") is not None
 
 
-def _validate_prepared_operation_payload(payload: Mapping[str, object]) -> PreparedWorldOperation:
+def _validate_prepared_operation_payload(
+    payload: Mapping[str, object], *, validation: _OperationPayloadValidation | None = None
+) -> PreparedWorldOperation:
     try:
+        key = (
+            _validation_key(payload, _PREPARED_OPERATION_FIELDS + _OPERATION_IDENTITY_FIELDS)
+            if validation is not None
+            else None
+        )
+        if validation is not None and key == validation.prepared_key and validation.prepared is not None:
+            return validation.prepared
         prepared = PreparedWorldOperation.from_json(dict(_required_object_map(payload, "prepared_world_operation")))
         prepared_digest = _required_sha256_digest(payload, "prepared_world_operation_digest")
         if prepared.prepared_operation_digest() != prepared_digest:
@@ -210,6 +256,9 @@ def _validate_prepared_operation_payload(payload: Mapping[str, object]) -> Prepa
             raise InvalidRepositoryStateError("operation journal prepared target_ref disagrees with journal")
         if prepared.input_world_oid != _nullable_str(payload, "input_world_oid"):
             raise InvalidRepositoryStateError("operation journal prepared input_world_oid disagrees with journal")
+        if validation is not None:
+            validation.prepared_key = key
+            validation.prepared = prepared
         return prepared
     except InvalidRepositoryStateError:
         raise
@@ -225,9 +274,10 @@ def _validate_publication_plan_payload(payload: Mapping[str, object]) -> None:
         raise InvalidRepositoryStateError("operation journal publication_plan_digest disagrees with plan")
 
 
-def _validate_finalized_replay_payload(payload: Mapping[str, object]) -> None:
+def _validate_finalized_replay_payload(
+    payload: Mapping[str, object], *, prepared: PreparedWorldOperation | None
+) -> None:
     try:
-        prepared = _validate_prepared_operation_payload(payload) if _has_prepared_operation_payload(payload) else None
         snapshot = WorldSnapshot.from_json(_required_object_map(payload, "snapshot"))
         snapshot_digest = _required_sha256_digest(payload, "snapshot_digest")
         if snapshot.digest() != snapshot_digest:

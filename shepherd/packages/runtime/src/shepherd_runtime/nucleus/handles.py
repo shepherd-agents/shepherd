@@ -144,6 +144,7 @@ def _coerce_git_repo_authority(authority: Iterable[str]) -> GitRepoAuthority:
     invalid = sorted(repr(atom) for atom in atoms if not isinstance(atom, str) or atom not in _GIT_REPO_AUTHORITY_ATOMS)
     if invalid:
         raise ValueError(f"unsupported GitRepo authority atom(s): {', '.join(invalid)}")
+    # Every atom was checked against the supported GitRepo authority literals above.
     return cast("GitRepoAuthority", atoms)
 
 

@@ -82,6 +82,13 @@
     ],
     "module": "vcs_core._binding_contracts"
   },
+  "BindingSnapshotCleanupError": {
+    "bases": [
+      "VcsCoreError",
+      "RuntimeError"
+    ],
+    "module": "vcs_core._binding_snapshot"
+  },
   "CapabilityContractViolation": {
     "bases": [
       "SubstrateContractError"
@@ -204,6 +211,12 @@
     ],
     "module": "vcs_core._ingress_params"
   },
+  "InstallationError": {
+    "bases": [
+      "InvalidRepositoryStateError"
+    ],
+    "module": "vcs_core._workspace_association"
+  },
   "InterruptedLifecycleError": {
     "bases": [
       "ActivationError"
@@ -239,6 +252,13 @@
   "LifecycleRecoveryRequiredError": {
     "bases": [
       "VcsCoreError"
+    ],
+    "module": "vcs_core._errors"
+  },
+  "MalformedRevisionHeadError": {
+    "bases": [
+      "VcsCoreError",
+      "ValueError"
     ],
     "module": "vcs_core._errors"
   },
@@ -416,6 +436,12 @@
     ],
     "module": "vcs_core._runtime_substrate_helpers"
   },
+  "UncertainFileAttemptError": {
+    "bases": [
+      "InvalidRepositoryStateError"
+    ],
+    "module": "vcs_core._workspace_staging"
+  },
   "UnhandledAsk": {
     "bases": [
       "VcsCoreError",
@@ -427,6 +453,13 @@
     "bases": [
       "VcsCoreError",
       "ValueError"
+    ],
+    "module": "vcs_core._errors"
+  },
+  "UnknownRevisionHeadError": {
+    "bases": [
+      "VcsCoreError",
+      "KeyError"
     ],
     "module": "vcs_core._errors"
   },
@@ -478,6 +511,12 @@
       "VcsCoreError"
     ],
     "module": "vcs_core._errors"
+  },
+  "WorkspaceBusyError": {
+    "bases": [
+      "InvalidRepositoryStateError"
+    ],
+    "module": "vcs_core._host_locks"
   },
   "WorldQuiescenceError": {
     "bases": [

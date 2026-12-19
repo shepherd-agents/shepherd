@@ -18,7 +18,6 @@ Substrate ordering contract:
 from __future__ import annotations
 
 import logging
-import os
 import threading
 import uuid
 from contextlib import contextmanager
@@ -32,11 +31,17 @@ if TYPE_CHECKING:
     import pygit2
 
     from vcs_core._authority import AuthorityMergeResult, DecisionProvider, RetainedOutputDecisionProvider
+    from vcs_core._binding_publication import BindingPublicationPolicy, PreparedBindingsCapability
     from vcs_core._command_envelope import CommandExecutionOptions
     from vcs_core._command_values import CommandValueSource
+    from vcs_core._image_request import PreparationImageCleanup, PreparationImageRequest
     from vcs_core._lifecycle_run import LifecycleRun, LifecycleScopeState
     from vcs_core._materialization_coordinator import MaterializationRecoveryReport
     from vcs_core._parent_tree_manifest import ParentTreeManifest
+    from vcs_core._preparation import PreparationCapability
+    from vcs_core._preparation_bootstrap import PreparationBootstrapPolicy
+    from vcs_core._preparation_image import PreparationImageLease
+    from vcs_core._preparation_records import PreparationPolicy
     from vcs_core._projection_store import ScopeRegistryMismatch
     from vcs_core._query_inventory import InventorySnapshot
     from vcs_core._query_readiness import (
@@ -49,6 +54,8 @@ if TYPE_CHECKING:
     )
     from vcs_core._runtime_types import OperationRefInfo
     from vcs_core._substrate_driver import ActiveSurface
+    from vcs_core._workspace_files import WorkspaceFileInput
+    from vcs_core._workspace_snapshot import SelectedWorkspaceTree
     from vcs_core._world_storage_manager import WorldStorageManager
     from vcs_core._world_types import SubstrateRevisionMetadata
     from vcs_core.authority import SubstrateAuthority
@@ -56,11 +63,14 @@ if TYPE_CHECKING:
     from vcs_core.recording import NestedParentAuthorization
 
 from vcs_core import _vcscore_lifecycle, _vcscore_runtime
+from vcs_core import _workspace_authority_pins as workspace_pins
+from vcs_core import _workspace_authority_recovery as workspace_recovery
 from vcs_core._authority_inventory import (
     authority_settlement_pending_labels,
     read_valid_authority_settlement_pending_records,
 )
 from vcs_core._binding_contracts import BindingContractResolver
+from vcs_core._binding_snapshot import BindingSnapshotReader
 from vcs_core._binding_surface import BindingSurface
 from vcs_core._capture_reducer import (
     CAPTURE_EVENT_EFFECT,
@@ -71,6 +81,8 @@ from vcs_core._capture_reducer import (
     reduction_operation_id,
 )
 from vcs_core._claims import ClaimPolicy, ClaimRegistry, ResourceClaim
+from vcs_core._command_outcome_origin import failed_command_origin as _failed_command_origin
+from vcs_core._direct_bindings import _default_bound_substrates, _lifecycle_bindings
 from vcs_core._errors import InvalidRepositoryStateError, StaleScopeError
 from vcs_core._fork_hints import ForkHints
 from vcs_core._identity import read_ground_world_id
@@ -78,21 +90,25 @@ from vcs_core._operation_start_authority import begin_capture_diagnostic_operati
 from vcs_core._operation_tx import OpenOperationGuard
 from vcs_core._patch_manager import PatchManager
 from vcs_core._python_runtime_capture_adapter import PythonRuntimeCaptureAdapter
+from vcs_core._selected_binding_reader import SelectedBindingReader
+from vcs_core._selected_workspace_input import ground_workspace_head_and_metadata, selected_workspace_tree
 from vcs_core._session_state import SessionState
-from vcs_core._substrate_driver import CaptureAdapter, CaptureAdapterRegistry, SubstrateDriver
+from vcs_core._substrate_driver import CaptureAdapter, CaptureAdapterRegistry
 from vcs_core._substrate_runtime import BuiltInRuntimeBinding, RuntimeBoundSubstrate
 from vcs_core._vcscore_materialization import MaterializationController
 from vcs_core._vcscore_queries import QueryService, describe_operation_selector_match
 from vcs_core._vcscore_seal import SealController
 from vcs_core._workspace_authority import (
     WorkspaceAuthorityPending,
+    _pending_path,
     clear_pending_workspace_authority,
-    pending_workspace_authority_records,
+    read_pending_workspace_authority,
     workspace_authority_operation_labels,
     write_pending_workspace_authority,
 )
-from vcs_core._world_authority_finalizer import WorldAuthorityFinalizer
-from vcs_core._world_refs import candidate_ref, encode_ref_component
+from vcs_core._world_authority_finalizer import MAX_AUTHORITY_RETRY_ATTEMPTS, WorldAuthorityFinalizer
+from vcs_core._world_refs import encode_ref_component
+from vcs_core._world_storage_installation import DEFAULT_WORKSPACE_STORE_ID
 from vcs_core.authority import validate_authority_report
 from vcs_core.recording import RecordingPipeline
 from vcs_core.store import GROUND_REF, Store
@@ -125,102 +141,7 @@ from vcs_core.types import (
 logger = logging.getLogger(__name__)
 
 
-def _failed_command_origin(operation_id: str, command_metadata: dict[str, object]) -> dict[str, object] | None:
-    status = command_metadata.get("status")
-    if status in (None, "success"):
-        return None
-    origin: dict[str, object] = {
-        "operation_id": operation_id,
-        "exit_code": None,
-        "signal": None,
-    }
-    exit_code = command_metadata.get("exit_code")
-    if isinstance(exit_code, int) and not isinstance(exit_code, bool):
-        origin["exit_code"] = exit_code
-    signal = command_metadata.get("signal")
-    if isinstance(signal, int) and not isinstance(signal, bool):
-        origin["signal"] = signal
-    return origin
-
-
-def _default_binding_parts(substrate: object) -> tuple[str, str]:
-    """Return ``(binding_name, substrate_type)`` for direct construction."""
-    if isinstance(substrate, SubstrateDriver):
-        binding = getattr(substrate, "binding", None)
-        if isinstance(binding, str) and binding:
-            driver_id = getattr(substrate, "driver_id", None)
-            if isinstance(driver_id, str) and driver_id:
-                return binding, driver_id
-            raise TypeError(
-                f"Substrate driver {type(substrate).__name__} declares no non-empty 'driver_id'; "
-                "it cannot be bound through substrates=."
-            )
-        raise TypeError(
-            f"Substrate driver {type(substrate).__name__} declares no non-empty 'binding'; "
-            "it cannot be bound through substrates=."
-        )
-    name = getattr(substrate, "name", None)
-    if isinstance(name, str) and name:
-        return name, name
-    binding = getattr(substrate, "binding", None)
-    if isinstance(binding, str) and binding:
-        return binding, binding
-    raise TypeError(
-        f"Substrate {type(substrate).__name__} declares neither a 'name' (lifecycle provider) "
-        f"nor a 'binding' (SPI driver); it cannot be bound."
-    )
-
-
-def _default_bound_substrates(substrates: Sequence[object]) -> list[BoundSubstrate]:
-    counts: dict[str, int] = {}
-    for substrate in substrates:
-        binding_label, _substrate_type = _default_binding_parts(substrate)
-        counts[binding_label] = counts.get(binding_label, 0) + 1
-
-    seen: dict[str, int] = {}
-    bound: list[BoundSubstrate] = []
-    for substrate in substrates:
-        binding_label, substrate_type = _default_binding_parts(substrate)
-        if counts[binding_label] == 1:
-            binding_name = binding_label
-        else:
-            index = seen.get(binding_label, 0) + 1
-            seen[binding_label] = index
-            binding_name = f"{binding_label}-{index}"
-        bound.append(
-            BoundSubstrate(
-                binding_name=binding_name,
-                substrate_type=substrate_type,
-                instance=substrate,
-            )
-        )
-    return bound
-
-
-def _is_lifecycle_substrate(instance: object) -> bool:
-    name = getattr(instance, "name", None)
-    if not isinstance(name, str) or not name:
-        return False
-    return any(
-        hasattr(instance, attr)
-        for attr in (
-            "activate",
-            "deactivate",
-            "python_patches",
-            "system_hooks",
-            "materializers",
-            "branch",
-            "prepare_merge",
-            "discard",
-        )
-    )
-
-
-def _lifecycle_bindings(bindings: Sequence[BoundSubstrate]) -> list[BoundSubstrate]:
-    return [binding for binding in bindings if _is_lifecycle_substrate(binding.instance)]
-
-
-class VcsCore:
+class VcsCore(BindingSnapshotReader):
     """Coordination facade: Store + substrates + tree-shaped primitives.
 
     Coordinator mutations are serialized by an ``RLock``. Long-lived
@@ -240,10 +161,22 @@ class VcsCore:
         bindings: list[BoundSubstrate] | None = None,
         store: Store | None = None,
         allow_activate_init: bool = True,
+        preparation_policy: PreparationPolicy | None = None,
+        publication_policy: BindingPublicationPolicy | None = None,
+        preparation_bootstrap_policy: PreparationBootstrapPolicy | None = None,
     ) -> None:
+        self._preparation_policy = preparation_policy
+        self._publication_policy = publication_policy
+        self._preparation_bootstrap_policy = preparation_bootstrap_policy
+        self._publication_capability: PreparedBindingsCapability | None = None
         self._workspace = workspace
-        self._repo_path = os.path.join(workspace, ".vcscore")  # noqa: PTH118 — _repo_path is consumed as str throughout
-        self._store = store or Store(self._repo_path)
+        from vcs_core._project_storage import project_store
+        from vcs_core._workspace_access import Access
+
+        self._store = project_store(workspace, store)
+        self._repo_path = self._store.repo_path
+        self._attachment_id = self._store._attachment_id
+        self._access = Access(self)
         self._seal = SealController(
             store=self._store,
             world_storage=self._world_storage,
@@ -276,6 +209,7 @@ class VcsCore:
             ),
             ground_workspace_byte_source=self._read_v2_workspace_file_for_materialization,
             ground_workspace_is_tree_backed=self._ground_workspace_is_tree_backed,
+            selected_workspace_tree=self._selected_workspace_tree,
         )
         if bindings is not None and substrates is not None:
             raise ValueError("Pass either bindings or substrates, not both.")
@@ -286,6 +220,7 @@ class VcsCore:
         self._binding_contracts = BindingContractResolver(live_bindings=self._bindings)
         self._lifecycle_bindings = _lifecycle_bindings(self._bindings)
         self._lifecycle_substrates: list[object] = [binding.instance for binding in self._lifecycle_bindings]
+        self._pending_deactivation: list[object] | None = None
         self._isolated_scopes: set[str] = set()
         # Bind lifecycle substrates to the coordinator-owned runtime.
         for sub in self._lifecycle_substrates:
@@ -311,7 +246,6 @@ class VcsCore:
             patch_manager=self._patch_manager,
             repo_path=self._repo_path,
             session_id=self._session_id,
-            world_storage=self._world_storage,
         )
         from vcs_core._recovery_inventory import recovery_inventory_snapshot
 
@@ -320,6 +254,11 @@ class VcsCore:
             ground=lambda: self._ground,
             scope_world_id=self._scope_world_id,
             recovery_inventory=lambda: recovery_inventory_snapshot(self),
+            selected_bindings=SelectedBindingReader(
+                world_storage=self._world_storage,
+                world_oid=self.world_oid,
+                bindings=lambda: self._bindings_by_name,
+            ),
         )
         self._materialization = MaterializationController(self)
         self._scope_parents: dict[str, ScopeInfo] = {}
@@ -422,6 +361,19 @@ class VcsCore:
 
     # --- Lifecycle ---
 
+    @property
+    def workspace_id(self) -> str | None:
+        return self._store._installation.workspace_id if self._store._installation else None
+
+    def begin_inspection(self) -> None:
+        self._access.inspect()
+
+    def begin_maintenance(self, *, commands: frozenset[tuple[str, str]] = frozenset()) -> None:
+        self._access.maintain(commands)
+
+    def end_control(self) -> None:
+        self._access.close()
+
     def activate(
         self,
         *,
@@ -430,6 +382,7 @@ class VcsCore:
         defer_orphan_detection: bool = False,
         auto_recover_orphaned_operations: bool = False,
     ) -> None:
+        self._access.require_execution()
         _vcscore_lifecycle.activate(
             self,
             recover=recover,
@@ -439,6 +392,7 @@ class VcsCore:
         )
 
     def deactivate(self, *, warn_on_open_scopes: bool = True) -> None:
+        self._access.require_execution()
         _vcscore_lifecycle.deactivate(self, warn_on_open_scopes=warn_on_open_scopes)
 
     def __enter__(self) -> Self:
@@ -462,6 +416,7 @@ class VcsCore:
         return self._ground
 
     def recover_lifecycle(self, mode: str = "resume") -> str | None:
+        self._access.require_execution()
         return _vcscore_lifecycle.recover_lifecycle(self, mode=mode)
 
     def _persist_lifecycle_run(self, run: LifecycleRun) -> None:
@@ -653,6 +608,7 @@ class VcsCore:
         world_id: str | None = None,
         isolated: bool = False,
     ) -> ScopeInfo:
+        self._access.require_write()
         return _vcscore_lifecycle.restore_scope(
             self,
             name,
@@ -687,6 +643,7 @@ class VcsCore:
         )
 
     def clear_restored_scope_state(self) -> None:
+        self._access.require_write()
         _vcscore_lifecycle.clear_restored_scope_state(self)
 
     def restored_scope_names(self) -> frozenset[str]:
@@ -695,6 +652,7 @@ class VcsCore:
 
     def retain_restored_scope(self, name: str) -> None:
         """Promote one restored handle to daemon-owned active state."""
+        self._access.require_write()
         with self._lock:
             self._restored_scopes.discard(name)
 
@@ -706,6 +664,7 @@ class VcsCore:
         retained_names: set[str],
     ) -> None:
         """Clear handles restored for a bounded app view unless retained."""
+        self._access.require_write()
         with self._lock:
             app_restored = restored_names - previous_restored_names - retained_names
             for name in app_restored:
@@ -722,9 +681,11 @@ class VcsCore:
         name: str,
         hints: ForkHints | Mapping[str, Any] | None = None,
     ) -> ScopeInfo:
+        self._access.require_execution()
         return _vcscore_lifecycle.fork(self, parent, name, hints=ForkHints.from_value(hints))
 
     def merge(self, scope: ScopeInfo, parent: ScopeInfo) -> str:
+        self._access.require_execution()
         return _vcscore_lifecycle.merge(self, scope, parent)
 
     def merge_with_authority(
@@ -741,6 +702,7 @@ class VcsCore:
         permission_plan_descriptor: Mapping[str, object] | None = None,
         authority_context: Mapping[str, object] | None = None,
     ) -> AuthorityMergeResult:
+        self._access.require_execution()
         return _vcscore_lifecycle.merge_with_authority(
             self,
             scope,
@@ -761,29 +723,40 @@ class VcsCore:
         Providers use the same internal ``validate_command_invocation`` shape as
         substrates and are consulted before the substrate-local hook.
         """
+        self._access.require_execution()
         validator = getattr(provider, "validate_command_invocation", None)
         if not callable(validator):
             raise TypeError("command admission provider must define validate_command_invocation(...)")
         self._command_admission_providers.append(provider)
 
-    def seal(self, scope: ScopeInfo | str, *, output_binding: str | None = None) -> SealResult:
+    def seal(
+        self,
+        scope: ScopeInfo | str,
+        *,
+        output_binding: str | None = None,
+        seal_origin: tuple[str, str] | None = None,
+    ) -> SealResult:
+        self._access.require_write()
         if isinstance(scope, str):
             resolved = self.lookup_scope(scope)
             if resolved is None:
                 raise StaleScopeError(f"Scope {scope!r} is not a live scope.")
         else:
             resolved = scope
-        return _vcscore_lifecycle.seal(self, resolved, output_binding=output_binding)
+        return _vcscore_lifecycle.seal(self, resolved, output_binding=output_binding, seal_origin=seal_origin)
 
     def discard(self, scope: ScopeInfo) -> str:
+        self._access.require_write()
         return _vcscore_lifecycle.discard(self, scope)
 
     # --- Orphaned scope management ---
 
     def archive_orphaned_scopes(self, *, exclude_refs: Collection[str] = ()) -> list[str]:
+        self._access.require_write()
         return _vcscore_lifecycle.archive_orphaned_scopes(self, exclude_refs=exclude_refs)
 
     def archive_orphaned_operations(self) -> list[str]:
+        self._access.require_write()
         return _vcscore_lifecycle.archive_orphaned_operations(self)
 
     def list_orphaned_scope_refs(self) -> tuple[str, ...]:
@@ -949,6 +922,7 @@ class VcsCore:
         operation_metadata: dict[str, object] | None = None,
         allowed_blocker_item_ids: tuple[str, ...] = (),
     ) -> Iterator[OperationRefInfo | None]:
+        self._access.require_execution()
         with _vcscore_runtime.runtime_activity(
             self,
             scope=scope,
@@ -1015,6 +989,7 @@ class VcsCore:
         execution_options: CommandExecutionOptions | None = None,
         **params: Any,
     ) -> RecordedCommandOutcome:
+        self._access.command(binding_name, command, scope)
         return _vcscore_runtime.exec_command(
             self,
             binding_name,
@@ -1054,6 +1029,7 @@ class VcsCore:
         operation_metadata: dict[str, object] | None = None,
     ) -> RecordedCommandOutcome:
         """Record one child-scope workspace write under the current parent activity."""
+        self._access.require_execution()
         if not _vcscore_runtime._nested_operations_enabled():
             raise RuntimeError("child workspace writes require VCS_CORE_NESTED_OPERATIONS=1")
         current_operation = self._pipeline.current_operation()
@@ -1402,7 +1378,10 @@ class VcsCore:
         from vcs_core._world_storage_installation import open_or_init_default_world_storage
 
         if self._world_storage_manager is None:
-            self._world_storage_manager = open_or_init_default_world_storage(self._repo_path)
+            from vcs_core._world_storage_installation import open_existing_default_world_storage
+
+            opener = open_existing_default_world_storage if self._access.control else open_or_init_default_world_storage
+            self._world_storage_manager = opener(self._repo_path)
         return self._world_storage_manager
 
     def _shadow_workspace_capture_reduction(
@@ -1555,26 +1534,39 @@ class VcsCore:
         workspace_output_binding: str = "workspace",
         workspace_effect_overlay: bool = False,
     ) -> None:
-        pending = self._workspace_authority_pending(
-            scope=scope,
-            operation_id=operation_id,
-            source_operation_id=source_operation_id,
-            driver_command=driver_command,
-            advance_materialized=advance_materialized,
-            workspace_output_binding=workspace_output_binding,
-        )
-        write_pending_workspace_authority(self._repo_path, pending)
-        self._select_workspace_state_from_store(
-            scope=scope,
-            operation_id=operation_id,
-            source_operation_id=source_operation_id,
-            driver_command=driver_command,
-            message=message,
-            effects=effects,
-            workspace_output_binding=workspace_output_binding,
-            workspace_effect_overlay=workspace_effect_overlay,
-        )
-        clear_pending_workspace_authority(self._repo_path, operation_id)
+        manager = self._world_storage()
+        with self._lock, workspace_pins.workspace_writer(manager, self._repo_path):
+            pending = self._workspace_authority_pending(
+                scope=scope,
+                operation_id=operation_id,
+                source_operation_id=source_operation_id,
+                driver_command=driver_command,
+                advance_materialized=advance_materialized,
+                workspace_output_binding=workspace_output_binding,
+            )
+            prepared_state = self._workspace_state_payload_for_selection(
+                scope=scope,
+                effects=effects,
+                workspace_output_binding=workspace_output_binding,
+                workspace_effect_overlay=workspace_effect_overlay,
+            )
+            pending = pending.with_update(workspace_tree_oid=prepared_state.workspace_tree_oid)
+            self._require_workspace_source(pending)
+            workspace_pins.protect(manager.store(DEFAULT_WORKSPACE_STORE_ID).repo, pending)
+            write_pending_workspace_authority(self._repo_path, pending)
+            self._select_workspace_state_from_store(
+                scope=scope,
+                operation_id=operation_id,
+                source_operation_id=source_operation_id,
+                driver_command=driver_command,
+                message=message,
+                effects=effects,
+                workspace_output_binding=workspace_output_binding,
+                workspace_effect_overlay=workspace_effect_overlay,
+                prepared_workspace_state=prepared_state,
+                pending=pending,
+            )
+            self._finish_workspace_authority(pending, self._current_v2_world_oid(manager, scope.ref))
 
     def _workspace_authority_pending(
         self,
@@ -1585,6 +1577,7 @@ class VcsCore:
         driver_command: str,
         advance_materialized: bool = False,
         workspace_output_binding: str = "workspace",
+        workspace_tree_oid: str | None = None,
     ) -> WorkspaceAuthorityPending:
         manager = self._world_storage()
         source_commit = self.store.resolve_to_commit(scope.ref)
@@ -1595,9 +1588,10 @@ class VcsCore:
             scope_name=scope.name,
             scope_ref=scope.ref,
             scope_instance_id=scope.instance_id,
-            scope_world_id=scope.world_id,
+            scope_world_id=self._scope_world_id(scope),
             expected_input_world_oid=self._current_v2_world_oid(manager, scope.ref),
             scalar_source_commit=str(source_commit.id) if source_commit is not None else None,
+            workspace_tree_oid=workspace_tree_oid,
             workspace_output_binding=workspace_output_binding,
             advance_materialized=advance_materialized,
         ).with_update(phase="scalar_committed")
@@ -1613,8 +1607,9 @@ class VcsCore:
         effects: Sequence[EffectRecord] | None = None,
         workspace_output_binding: str = "workspace",
         workspace_effect_overlay: bool = False,
+        prepared_workspace_state: Any | None = None,
+        pending: WorkspaceAuthorityPending,
     ) -> None:
-        from vcs_core._workspace_capture_manifest import workspace_state_payload_from_store
         from vcs_core._world_substrate_adapters import WorkspaceSubstrateAdapter, WorkspaceSubstrateDriver
 
         if workspace_output_binding != "workspace":
@@ -1626,14 +1621,11 @@ class VcsCore:
             manager,
             driver=WorkspaceSubstrateDriver(binding=workspace_output_binding),
         )
-        state_effects = effects or ()
-        if not workspace_effect_overlay:
-            state_effects = ()
-        state = workspace_state_payload_from_store(
-            store=self.store,
+        state = prepared_workspace_state or self._workspace_state_payload_for_selection(
             scope=scope,
-            tree_backed=True,
-            effects=state_effects,
+            effects=effects,
+            workspace_output_binding=workspace_output_binding,
+            workspace_effect_overlay=workspace_effect_overlay,
         )
         candidate_parents = self._current_v2_binding_heads(manager, scope.ref, workspace_output_binding)
         if driver_command == "scan":
@@ -1690,15 +1682,63 @@ class VcsCore:
             semantic_op = "workspace-capture-reduction-selection"
         else:
             raise ValueError(f"unsupported workspace driver command: {driver_command!r}")
+        self._require_workspace_source(pending)
+        workspace_pins.require_pin(manager.store(DEFAULT_WORKSPACE_STORE_ID).repo, pending)
         self._select_workspace_driver_candidate(
             scope=scope,
             manager=manager,
             workspace=workspace,
             bundle=bundle,
             operation_id=operation_id,
+            pending=pending,
             operation_kind=operation_kind,
             semantic_op=semantic_op,
             carry_existing_heads=workspace_output_binding == "workspace",
+        )
+
+    def _workspace_state_payload_for_selection(
+        self,
+        *,
+        scope: ScopeInfo,
+        effects: Sequence[EffectRecord] | None = None,
+        workspace_output_binding: str = "workspace",
+        workspace_effect_overlay: bool = False,
+        prepared_workspace_tree_oid: str | None = None,
+    ) -> Any:
+        """Derive one tree-backed state, or rebuild it from its durable prepared tree."""
+        from vcs_core._workspace_capture_manifest import workspace_state_payload_from_store
+
+        if workspace_output_binding != "workspace":
+            raise InvalidRepositoryStateError(
+                f"workspace state selection can only publish the workspace binding; got {workspace_output_binding!r}."
+            )
+        manager = self._world_storage()
+        repo = manager.store(DEFAULT_WORKSPACE_STORE_ID).repo
+        if prepared_workspace_tree_oid is not None:
+            return workspace_state_payload_from_store(
+                store=self.store,
+                scope=scope,
+                tree_backed=True,
+                base_workspace_tree_oid=prepared_workspace_tree_oid,
+                workspace_repo=repo,
+            )
+
+        base_tree = None
+        current_world_oid = self._current_v2_world_oid(manager, scope.ref)
+        if current_world_oid is not None:
+            heads = manager.read_world(current_world_oid).snapshot.by_binding()
+            current = heads.get(workspace_output_binding)
+            if current is not None:
+                selected = workspace_pins.resolve_workspace_head(manager, current_world_oid, current)
+                if selected is not None and workspace_effect_overlay:
+                    base_tree = selected.tree_oid
+        return workspace_state_payload_from_store(
+            store=self.store,
+            scope=scope,
+            tree_backed=True,
+            effects=(effects or ()) if workspace_effect_overlay else (),
+            base_workspace_tree_oid=base_tree,
+            workspace_repo=repo,
         )
 
     def _workspace_driver_operation_id(
@@ -1717,64 +1757,52 @@ class VcsCore:
         safe_binding = workspace_output_binding.replace("-", "_")
         return f"wv_{safe_command}_{safe_binding}_{operation_id}_{source_suffix}"
 
+    def _reconcile_workspace_authority_pins(self) -> None:
+        workspace_recovery.reconcile(self)
+
+    def _retire_discarded_workspace_authority(self, scope: ScopeInfo) -> None:
+        workspace_recovery.retire(self, scope)
+
+    def _require_workspace_source(self, pending: WorkspaceAuthorityPending, *, published: bool = False) -> None:
+        workspace_recovery.require_source(self, pending, published=published)
+
+    def _release_workspace_authority(self, pending: WorkspaceAuthorityPending) -> None:
+        repo = self._world_storage().store(DEFAULT_WORKSPACE_STORE_ID).repo
+        target = workspace_pins.require_pin(repo, pending)
+        if read_pending_workspace_authority(self._repo_path, pending.operation_id) != pending:
+            raise InvalidRepositoryStateError("Workspace pending identity changed before release.")
+        clear_pending_workspace_authority(self._repo_path, pending.operation_id)
+        if not _pending_path(self._repo_path, pending.operation_id).exists():
+            workspace_pins.release(repo, pending, target)
+
+    def _finish_workspace_authority(self, pending: WorkspaceAuthorityPending, world_oid: str | None) -> None:
+        self._require_workspace_source(pending, published=True)
+        workspace_pins.require_published(self._world_storage(), pending, world_oid)
+        if pending.advance_materialized:
+            from vcs_core._workspace_materialization import acknowledge_initial_adoption
+
+            if pending.driver_command != "adopt-baseline" or pending.scope_ref != GROUND_REF:
+                raise InvalidRepositoryStateError("Only initial ground adoption can acknowledge physical state.")
+            acknowledge_initial_adoption(self.store, Path(self._workspace))
+            self.store.advance_materialized()
+        self._release_workspace_authority(pending)
+
     def recover_workspace_authority(self, mode: str = "resume") -> tuple[str, ...]:
-        if mode != "resume":
-            raise ValueError(f"Unknown workspace authority recovery mode: {mode!r}")
-        from vcs_core._readiness_admission import (
-            require_recovery_targets_allowed,
-            workspace_authority_operation_journal_recovery_targets,
-            workspace_authority_recovery_targets,
-            workspace_authority_related_recovery_targets,
-        )
-        from vcs_core._workspace_authority_inventory import probe_workspace_authority_pending
-
-        recovered: list[str] = []
-        with self._lock:
-            require_recovery_targets_allowed(
-                self,
-                attempted="recover workspace authority",
-                targets=(
-                    *workspace_authority_recovery_targets(self),
-                    *workspace_authority_related_recovery_targets(self),
-                    *workspace_authority_operation_journal_recovery_targets(self),
-                ),
-            )
-            for item in probe_workspace_authority_pending(self._repo_path):
-                if item.health.validity != "valid":
-                    issue_codes = ", ".join(item.health.issue_codes) or item.health.primary_issue
-                    raise InvalidRepositoryStateError(
-                        f"workspace authority inventory item {item.id!r} is invalid: {issue_codes}"
-                    )
-            for pending in pending_workspace_authority_records(self._repo_path):
-                self._recover_workspace_authority_pending(pending)
-                recovered.append(pending.operation_id)
-        return tuple(recovered)
-
-    def recover_open_operation_journal_index(self) -> bool:
-        """Rebuild a non-fresh open-journal accelerator from authority — a PROJECTION-ONLY repair.
-
-        Returns ``False`` when the index is fresh or merely missing (a missing index self-heals via
-        admission's read-only fallback, so it needs no recovery — consistent with
-        ``fsck_operation_journals``). Otherwise rebuilds directly from the authoritative open refs,
-        for both **corrupt** records and **stale** drift (over- or under-reporting a valid record).
-
-        This is a *projection* rebuild — it READS authoritative open refs and WRITES only the derived
-        index — so it is always safe and is deliberately **not** gated through recovery admission.
-        Gating it would let an UNRELATED pending fact (e.g. a workspace-authority recovery) block the
-        repair, which deadlocks against the corrupt-index fact that blocks that other recovery in
-        turn — leaving no valid recovery ordering. The corrupt index still blocks ORDINARY mutation
-        (and other authority recoveries) at the admission gate; this is the always-available repair
-        that clears it, so it is the correct first recovery step. The authority full scan runs off
-        the hot path; the authoritative open refs are unaffected.
-        """
-        with self._lock:
-            manager = self._world_storage()
-            if manager.verify_open_operation_journal_index().status not in ("stale", "corrupt"):
-                return False
-            manager.rebuild_open_operation_journal_index()
-            return True
+        self._access.require_write()
+        return workspace_recovery.recover(self, mode)
 
     def _recover_workspace_authority_pending(self, pending: WorkspaceAuthorityPending) -> None:
+        manager = self._world_storage()
+        try:
+            with workspace_pins.workspace_writer(manager, self._repo_path):
+                self._resume_workspace_authority(pending, manager)
+        except InvalidRepositoryStateError as exc:
+            raise InvalidRepositoryStateError(
+                f"Cannot recover workspace authority {pending.operation_id!r}: {exc} "
+                "Preserve the workspace and inspect the pending operation."
+            ) from exc
+
+    def _resume_workspace_authority(self, pending: WorkspaceAuthorityPending, manager: WorldStorageManager) -> None:
         scope = ScopeInfo(
             name=pending.scope_name,
             ref=pending.scope_ref,
@@ -1782,48 +1810,38 @@ class VcsCore:
             creation_oid="",
             world_id=pending.scope_world_id,
         )
-        source_commit = self.store.resolve_to_commit(scope.ref)
-        current_source = str(source_commit.id) if source_commit is not None else None
-        if current_source != pending.scalar_source_commit:
-            raise InvalidRepositoryStateError(
-                f"Cannot recover workspace authority {pending.operation_id!r}: scalar source commit changed"
-            )
-        manager = self._world_storage()
+        repo = manager.store(DEFAULT_WORKSPACE_STORE_ID).repo
+        workspace_pins.require_pin(repo, pending)
         finalizer = WorldAuthorityFinalizer(manager)
+        operation_id = pending.publication_operation_id
+        current = self._current_v2_world_oid(manager, pending.scope_ref)
+        changed = current != pending.expected_input_world_oid
+        self._require_workspace_source(pending, published=changed)
+        candidate = workspace_pins.attempt_candidate(manager, pending)
+        if changed:
+            workspace_pins.require_published(manager, pending, current)
         existing = finalizer.complete_existing(
-            operation_id=pending.operation_id,
+            operation_id=operation_id,
             target_ref=pending.scope_ref,
             expected_input_world_oid=pending.expected_input_world_oid,
             missing_ok=True,
         )
         if existing is not None and existing.status != "retry_required":
-            if existing.world_oid is not None and finalizer.authority_ref_protects_world(
-                pending.scope_ref,
-                existing.world_oid,
-            ):
-                if pending.advance_materialized:
-                    self.store.advance_materialized()
-                clear_pending_workspace_authority(self._repo_path, pending.operation_id)
-                return
-            raise InvalidRepositoryStateError(
-                f"Cannot recover workspace authority {pending.operation_id!r}: v2 authority ref changed"
-            )
-        current_input = self._current_v2_world_oid(manager, pending.scope_ref)
-        if current_input != pending.expected_input_world_oid:
-            raise InvalidRepositoryStateError(
-                f"Cannot recover workspace authority {pending.operation_id!r}: v2 authority ref changed"
-            )
-        operation_id = pending.operation_id
-        retry_required = existing is not None and existing.status == "retry_required"
-        if existing is None:
-            workspace_candidate_ref = candidate_ref(operation_id, pending.workspace_output_binding)
-            retry_required = workspace_candidate_ref in manager.store("store_workspace").repo.references
-        if retry_required:
-            operation_id = finalizer.retry_operation_id(pending.operation_id, pending.retry_count + 1)
-            replacement = pending.with_update(operation_id=operation_id, retry_count=pending.retry_count + 1)
+            self._finish_workspace_authority(pending, existing.world_oid)
+            return
+        self._require_workspace_source(pending)
+        if existing is not None or candidate is not None:
+            # Switch the ref first. Only the exact predecessor projection is
+            # repairable after a crash between the CAS and JSON replacement.
+            if pending.retry_count >= MAX_AUTHORITY_RETRY_ATTEMPTS:
+                raise InvalidRepositoryStateError("Workspace publication retry limit reached. Preserve the operation.")
+            replacement = pending.with_update(retry_count=pending.retry_count + 1)
+            if workspace_pins.attempt_candidate(manager, replacement) is not None:
+                raise InvalidRepositoryStateError("Workspace retry identity already has a candidate.")
+            workspace_pins.protect(repo, replacement, previous=pending)
             write_pending_workspace_authority(self._repo_path, replacement)
-            clear_pending_workspace_authority(self._repo_path, pending.operation_id)
             pending = replacement
+            operation_id = pending.publication_operation_id
         # Pragmatic accommodation (T2c): the python-runtime-capture branch
         # requires ``effects`` to rebuild the evidence batch, but recovery
         # does not have the in-memory effects from the original command
@@ -1838,18 +1856,24 @@ class VcsCore:
         recovery_driver_command = (
             "scan" if pending.driver_command == "python-runtime-capture" else pending.driver_command
         )
+        prepared_state = self._workspace_state_payload_for_selection(
+            scope=scope,
+            workspace_output_binding=pending.workspace_output_binding,
+            prepared_workspace_tree_oid=pending.workspace_tree_oid,
+        )
         self._select_workspace_state_from_store(
             scope=scope,
             operation_id=operation_id,
             driver_command=recovery_driver_command,
             message=f"workspace authority recovery: {pending.source_operation_id}",
             workspace_output_binding=pending.workspace_output_binding,
+            prepared_workspace_state=prepared_state,
+            pending=pending,
         )
-        if pending.advance_materialized:
-            self.store.advance_materialized()
-        clear_pending_workspace_authority(self._repo_path, pending.operation_id)
+        self._finish_workspace_authority(pending, self._current_v2_world_oid(manager, scope.ref))
 
     def recover_authority_settlements(self) -> tuple[str, ...]:
+        self._access.require_write()
         return _vcscore_lifecycle.recover_authority_settlements(self)
 
     def _python_runtime_capture_candidate(
@@ -1999,12 +2023,15 @@ class VcsCore:
         operation_kind: str,
         semantic_op: str,
         carry_existing_heads: bool = True,
+        pending: WorkspaceAuthorityPending | None = None,
     ) -> None:
         from vcs_core._world_operation_builder import OperationFinalBuilder
         from vcs_core._world_types import WORLD_TRANSITION_SCHEMA, WorldSnapshot
 
         target_ref = scope.ref
         input_world_oid = self._current_v2_world_oid(manager, target_ref)
+        if pending is not None and input_world_oid != pending.expected_input_world_oid:
+            raise InvalidRepositoryStateError("Workspace input world changed during preparation.")
         parents = () if input_world_oid is None else (input_world_oid,)
         transition: dict[str, object] = {
             "schema": WORLD_TRANSITION_SCHEMA,
@@ -2049,92 +2076,21 @@ class VcsCore:
                 f"Failed to publish v2 workspace selection {operation_id!r}: {exc}"
             ) from exc
 
-    @staticmethod
-    def _current_v2_world_oid(manager: WorldStorageManager, ref: str) -> str | None:
-        if ref not in manager.world_store.repo.references:
-            return None
-        return str(manager.world_store.repo.references[ref].target)
+    def _selected_workspace_tree(self) -> SelectedWorkspaceTree | None:
+        return selected_workspace_tree(self)
 
-    @staticmethod
-    def _current_v2_workspace_heads(manager: WorldStorageManager, ref: str) -> tuple[str, ...]:
-        return VcsCore._current_v2_binding_heads(manager, ref, "workspace")
-
-    @staticmethod
-    def _current_v2_binding_heads(manager: WorldStorageManager, ref: str, binding: str) -> tuple[str, ...]:
-        world_oid = VcsCore._current_v2_world_oid(manager, ref)
-        if world_oid is None:
-            return ()
-        world = manager.read_world(world_oid)
-        try:
-            return (world.snapshot.head_for(binding).head,)
-        except KeyError:
-            return ()
-
-    def _ground_workspace_head_and_metadata(
-        self,
-    ) -> tuple[Any, str, SubstrateRevisionMetadata] | None:
-        """Return ``(manager, head, metadata)`` for the ground world's workspace head.
-
-        Shared lookup for ``_read_v2_workspace_file_for_materialization`` and
-        ``_ground_workspace_is_tree_backed``. Returns ``None`` when no default
-        world storage exists, the ground authority ref is unset, the world has
-        no workspace binding, or metadata cannot be read.
-        """
-        from vcs_core._world_storage_installation import default_world_storage_exists
-        from vcs_core._world_storage_records import DEFAULT_GROUND_REF
-
-        if self._world_storage_manager is None and not default_world_storage_exists(self._repo_path):
-            return None
-        try:
-            manager = self._world_storage()
-        except InvalidRepositoryStateError:
-            return None
-        heads = self._current_v2_workspace_heads(manager, DEFAULT_GROUND_REF)
-        if not heads:
-            return None
-        head = heads[0]
-        substrate = manager.store("store_workspace")
-        try:
-            metadata = substrate.read_revision_metadata(head)
-        except (KeyError, ValueError, InvalidRepositoryStateError):
-            return None
-        return manager, head, metadata
+    def _ground_workspace_head_and_metadata(self) -> tuple[WorldStorageManager, str, SubstrateRevisionMetadata] | None:
+        return ground_workspace_head_and_metadata(self)
 
     def _read_v2_workspace_file_for_materialization(self, path: str) -> tuple[bytes, int] | None:
-        """Return ``(content, filemode)`` from the ground v2 workspace tree when tree-backed.
+        from vcs_core._selected_workspace_input import materialization_file
 
-        Tranche 3 byte-source for filesystem materialization. Returns ``None``
-        (and the caller falls back to scalar ``Store.read_workspace_file``)
-        when:
-
-        - the default world storage installation does not exist yet;
-        - the ground authority ref is unset (no v2 ground world published);
-        - the world has no workspace binding;
-        - the selected substrate revision is digest-only;
-        - the path does not resolve in the substrate's workspace tree.
-        """
-        from vcs_core._substrate_tree_read import read_substrate_workspace_file
-
-        resolved = self._ground_workspace_head_and_metadata()
-        if resolved is None:
-            return None
-        manager, head, metadata = resolved
-        if metadata.byte_authority != "tree-backed":
-            return None
-        substrate = manager.store("store_workspace")
-        return read_substrate_workspace_file(substrate.repo, head, path)
+        return materialization_file(self, path)
 
     def _ground_workspace_is_tree_backed(self) -> bool:
-        """Return ``True`` when the ground world's workspace head is tree-backed.
+        from vcs_core._selected_workspace_input import materialization_uses_tree
 
-        Companion query to ``_read_v2_workspace_file_for_materialization``: the
-        filesystem substrate calls this once per materialization to decide
-        whether a byte-source miss on a diff path should emit a diagnostic
-        warning. Returns ``False`` for digest-only revisions and for any
-        situation in which the byte source would also return ``None``.
-        """
-        resolved = self._ground_workspace_head_and_metadata()
-        return resolved is not None and resolved[2].byte_authority == "tree-backed"
+        return materialization_uses_tree(self)
 
     def _fork_v2_scope_world(self, scope: ScopeInfo, parent: ScopeInfo) -> None:
         from vcs_core._world_storage_installation import default_world_storage_exists
@@ -2252,6 +2208,8 @@ class VcsCore:
 
         Raises OpenScopeError if a child scope is still live.
         """
+        if not dry_run:
+            self._access.require_write()
         return self._materialization.push(dry_run=dry_run, up_to=up_to)
 
     def plan_push(self) -> MaterializationPlan:
@@ -2264,22 +2222,24 @@ class VcsCore:
 
     def reset_to_materialized(self) -> int:
         """Abandon unpushed work. Returns commits discarded."""
+        self._access.require_execution()
         return self._materialization.reset_to_materialized()
 
     def recover_dirty_push(self, mode: str = "repair") -> None:
         """Recover from a crashed push.
 
-        mode="repair": Advance materialized ref and clear flag.
-        mode="verify": Verify an already-recorded materialization run
-            against external state when the active substrate set provides
-            verify-capable materializers. Without such a run/materializer,
-            raises NotImplementedError.
-        mode="force": Rewind ground to materialized and clear flag.
+        For filesystem runs, mode="repair" safely resumes the frozen original
+        target, then verifies completion. Mode="verify" writes no physical files
+        and finalizes only that already-complete target. Mode="force" refuses an
+        incomplete filesystem run; it cannot safely abandon partial physical state.
+        Missing, corrupt or old-format run inputs remain available for inspection.
+        Non-filesystem materializers retain their existing recovery capabilities.
         """
         self.recover_materialization(mode=mode)
 
     def recover_materialization(self, mode: str = "repair") -> MaterializationRecoveryReport:
         """Recover dirty-push and materialization-run recovery state."""
+        self._access.require_write()
         return self._materialization.recover_materialization(mode=mode)
 
     def _make_ground_scope(self) -> ScopeInfo:
@@ -2336,22 +2296,88 @@ class VcsCore:
         """Return staged-operation summaries for currently open operation refs."""
         return self._queries.open_operations(scope=scope, session_id=session_id)
 
-    def world_oid(self, scope: ScopeInfo | None = None) -> str | None:
-        """Durable v2 world-commit OID for ``scope`` (ground when ``None``).
+    def binding_publication_capability(self, policy: BindingPublicationPolicy) -> PreparedBindingsCapability:
+        """Issue the configured active owner's bounded evidence publication surface."""
+        self._access.require_write()
+        from vcs_core._binding_publication import issue_binding_publication_capability
 
-        The run-identity readback ("``run`` returns identity" —
-        containment-and-carriers.md §5 step 12): read before a run for the
-        input/rewind handle, after for the output identity. ``None`` before the
-        first world publication on the ref. Identity *composition* stays
-        run-internal (runtime-call-api.md §2 Group E).
+        return issue_binding_publication_capability(self, policy)
 
-        Ground reads are intentionally available before activation so
-        query-only facades can inspect selected-world state without taking the
-        session lock. Non-ground scope reads still require the caller to supply
-        an explicit scope value.
-        """
-        target_ref = GROUND_REF if scope is None else scope.ref
-        return VcsCore._current_v2_world_oid(self._world_storage(), target_ref)
+    def configure_registration_preparation(
+        self, publication: BindingPublicationPolicy, bootstrap: PreparationBootstrapPolicy | None = None
+    ) -> None:
+        """Install exact publication policy and optionally add bootstrap authority once."""
+        self._access.configure_existing(publication.control_root, bootstrap)
+        from vcs_core._preparation_bootstrap import configure_registration_preparation
+
+        configure_registration_preparation(self, publication, bootstrap)
+
+    def preparation_capability(
+        self, policy: PreparationPolicy, request: PreparationImageRequest
+    ) -> PreparationCapability:
+        """Bind configured fixed-image permission to one exact image attempt."""
+        self._access.require_write()
+        from vcs_core._preparation import issue_preparation_capability
+
+        return issue_preparation_capability(self, policy, request)
+
+    def preparation_bootstrap_record(self, policy: PreparationBootstrapPolicy) -> dict[str, Any]:
+        """Validate independent host authority before admitting any registration candidate."""
+        from vcs_core._preparation_bootstrap import registration_bootstrap_record
+
+        return registration_bootstrap_record(self, policy)
+
+    def lease_preparation_image(
+        self,
+        request: PreparationImageRequest,
+        authority: PreparationCapability,
+        *,
+        prime: Callable[[Path], None],
+        cancelled: Callable[[], bool] | None = None,
+    ) -> PreparationImageLease:
+        """Verify stored bytes and issue attempt-bound custody under bootstrap authority."""
+        self._access.require_execution()
+        from vcs_core._image_custody import lease_stored_image
+        from vcs_core._preparation import admit_image
+
+        policy = admit_image(self, request, authority)
+        return lease_stored_image(self._world_storage(), policy, request, prime=prime, cancelled=cancelled)
+
+    def bind_registration_preparation(
+        self, operation_ref: str, request: PreparationImageRequest, authority: PreparationBootstrapPolicy
+    ) -> PreparationCapability:
+        """Bind exact staged images under independently recorded host bootstrap permission."""
+        self._access.require_write()
+        from vcs_core._preparation_bootstrap import bind_registration_preparation
+
+        return bind_registration_preparation(self, operation_ref, request, authority)
+
+    def cleanup_preparation_image(
+        self,
+        residue_ref: str,
+        authority: PreparationCapability,
+    ) -> PreparationImageCleanup:
+        """Close an exact image attempt, foreclosing acquisition and retaining durable pins."""
+        self._access.require_write()
+        from vcs_core._preparation import PreparationCapability
+        from vcs_core._preparation_records import reference_context
+
+        if type(authority) is not PreparationCapability:
+            raise PermissionError("image authority must be an issued capability")
+        custody = authority._image_custody(self)
+        if reference_context("preparation-image", residue_ref) != custody.context_id:
+            raise ValueError("image residue belongs to another preparation context")
+        if residue_ref != custody.residue_ref:
+            raise PermissionError("image cleanup belongs to another attempt")
+        return custody.cleanup()
+
+    def read_workspace_input(
+        self, path: str, *, maximum: int, basis: tuple[str, str, str, str], writable: bool = False, local: bool = False
+    ) -> WorkspaceFileInput:
+        """Read a bounded file at the exact selected binding, optionally comparing a local edit."""
+        from vcs_core._workspace_files import read_workspace_file
+
+        return read_workspace_file(self, path, maximum, basis, writable=writable, local=local)
 
     def read_selected_binding_revision(
         self,
@@ -2367,10 +2393,7 @@ class VcsCore:
         through the owning substrate store. It does not expose world-store
         internals or compose identity on behalf of callers.
         """
-        if not binding_name:
-            raise ValueError("binding_name is required")
-        selected = self.read_selected_binding_revision_with_head(binding_name, scope=scope)
-        return None if selected is None else selected.payload
+        return self._queries.read_selected_binding_revision(binding_name, scope=scope)
 
     def read_selected_binding_revision_with_head(
         self,
@@ -2379,41 +2402,7 @@ class VcsCore:
         scope: ScopeInfo | None = None,
     ) -> SelectedBindingRevision | None:
         """Read the current selected revision payload and selected-head identity."""
-        if not binding_name:
-            raise ValueError("binding_name is required")
-        manager = self._world_storage()
-        world = self.world_oid(scope)
-        if world is None:
-            return None
-        selected = manager.read_world(world).snapshot.by_binding().get(binding_name)
-        if selected is None:
-            return None
-        return SelectedBindingRevision(
-            binding=selected.binding,
-            store_id=selected.store_id,
-            resource_id=selected.resource_id,
-            head=selected.head,
-            payload=manager.store(selected.store_id).read_revision_payload(selected.head),
-        )
-
-    def read_selected_binding_entry(
-        self,
-        binding_name: str,
-        path: str,
-        *,
-        scope: ScopeInfo | None = None,
-    ) -> bytes | None:
-        """Read one addressable blob from the selected revision for a binding."""
-        if not binding_name:
-            raise ValueError("binding_name is required")
-        manager = self._world_storage()
-        world = self.world_oid(scope)
-        if world is None:
-            return None
-        selected = manager.read_world(world).snapshot.by_binding().get(binding_name)
-        if selected is None:
-            return None
-        return manager.store(selected.store_id).read_revision_entry(selected.head, path)
+        return self._queries.read_selected_binding_revision_with_head(binding_name, scope=scope)
 
     def read_selected_binding_json_entry(
         self,
@@ -2423,16 +2412,7 @@ class VcsCore:
         scope: ScopeInfo | None = None,
     ) -> dict[str, object] | None:
         """Read one JSON-object blob from the selected revision for a binding."""
-        if not binding_name:
-            raise ValueError("binding_name is required")
-        manager = self._world_storage()
-        world = self.world_oid(scope)
-        if world is None:
-            return None
-        selected = manager.read_world(world).snapshot.by_binding().get(binding_name)
-        if selected is None:
-            return None
-        return manager.store(selected.store_id).read_revision_json_entry(selected.head, path)
+        return self._queries.read_selected_binding_json_entry(binding_name, path, scope=scope)
 
     def read_selected_binding_json_entries(
         self,
@@ -2442,16 +2422,7 @@ class VcsCore:
         scope: ScopeInfo | None = None,
     ) -> tuple[tuple[str, dict[str, object]], ...]:
         """Read JSON-object blobs under a prefix from the selected revision for a binding."""
-        if not binding_name:
-            raise ValueError("binding_name is required")
-        manager = self._world_storage()
-        world = self.world_oid(scope)
-        if world is None:
-            return ()
-        selected = manager.read_world(world).snapshot.by_binding().get(binding_name)
-        if selected is None:
-            return ()
-        return manager.store(selected.store_id).read_revision_json_entries(selected.head, prefix)
+        return self._queries.read_selected_binding_json_entries(binding_name, prefix, scope=scope)
 
     def read_binding_revision(
         self,
@@ -2468,38 +2439,9 @@ class VcsCore:
         store/resource identity when possible; the payload is read from
         ``head`` directly, so old selected heads remain dereferenceable.
         """
-        if not binding_name:
-            raise ValueError("binding_name is required")
-        if not head:
-            raise ValueError("head is required")
-        manager = self._world_storage()
-        selected = self.read_selected_binding_revision_with_head(binding_name, scope=scope)
-        resolved_store_id = store_id
-        if selected is not None:
-            if store_id is not None and selected.store_id != store_id:
-                raise ValueError(
-                    f"binding {binding_name!r} selected store_id {selected.store_id!r} "
-                    f"does not match expected {store_id!r}"
-                )
-            if resource_id is not None and selected.resource_id != resource_id:
-                raise ValueError(
-                    f"binding {binding_name!r} selected resource_id {selected.resource_id!r} "
-                    f"does not match expected {resource_id!r}"
-                )
-            resolved_store_id = selected.store_id
-        if resolved_store_id is None:
-            bound = self._bindings_by_name.get(binding_name)
-            driver = None if bound is None else bound.instance
-            resolved_store_id = getattr(driver, "store_id", None)
-        if resolved_store_id is None:
-            raise ValueError(f"store_id is required to read unselected binding {binding_name!r}")
-        store = manager.store(resolved_store_id)
-        if resource_id is not None and store.identity.resource_id != resource_id:
-            raise ValueError(
-                f"store {resolved_store_id!r} resource_id {store.identity.resource_id!r} "
-                f"does not match expected {resource_id!r}"
-            )
-        return store.read_revision_payload(head)
+        return self._queries.read_binding_revision(
+            binding_name, head, scope=scope, store_id=store_id, resource_id=resource_id
+        )
 
     def retained_workspace_handle(self, scope: ScopeInfo | str) -> RetainedWorkspaceHandle:
         """Return a copyable read handle for a sealed retained workspace."""
@@ -2553,6 +2495,7 @@ class VcsCore:
         Provisional control-plane seed below the generalized RunOutput
         boundary-verb surface.
         """
+        self._access.require_execution()
         from vcs_core._retained_output_selection import select_retained_output
 
         return select_retained_output(
@@ -2594,6 +2537,7 @@ class VcsCore:
         no receipt). Never routes through ``merge_with_authority``; whole-output only
         (sub-root apply is gated on the commit_prepared keystone).
         """
+        self._access.require_execution()
         from vcs_core._retained_output_application import apply_retained_output
 
         return apply_retained_output(
@@ -2618,6 +2562,7 @@ class VcsCore:
         binding: str = "workspace",
     ) -> RetainedOutputSettlementResult:
         """Consume one retained binding output without selecting it."""
+        self._access.require_execution()
         from vcs_core._retained_output_settlement_ops import release_retained_output
 
         return release_retained_output(self, scope_or_handle, parent=parent, binding=binding)
@@ -2630,6 +2575,7 @@ class VcsCore:
         binding: str = "workspace",
     ) -> RetainedOutputSettlementResult:
         """Consume one retained binding output as discarded without lifecycle discard."""
+        self._access.require_execution()
         from vcs_core._retained_output_settlement_ops import discard_retained_output
 
         return discard_retained_output(self, scope_or_handle, parent=parent, binding=binding)
@@ -2647,10 +2593,7 @@ class VcsCore:
         head exists yet. Payloads are digest-validated on read
         (``read_revision_payload`` — a torn payload is loud).
         """
-        manager = self._world_storage()
-        if head is None:
-            return self.read_selected_binding_revision("trace", scope=scope)
-        return manager.store("store_trace").read_revision_payload(head)
+        return self._queries.read_trace_revision(head, scope=scope)
 
     def archived_operations(
         self,
@@ -2807,6 +2750,7 @@ class VcsCore:
         return describe_operation_selector_match(summary)
 
     def rebase(self, source: ScopeInfo, onto: ScopeInfo) -> RebaseResult:
+        self._access.require_execution()
         return self._store.rebase(source, onto.ref)
 
     def coverage(self) -> list[SubstrateAuthority]:
@@ -2970,6 +2914,7 @@ class VcsCore:
         return mount_path
 
     def working_directory_for_scope(self, scope: ScopeInfo) -> Path:
+        self._access.require_execution()
         return self._working_directory_for_scope(scope)
 
     def _parent_scope(self, scope: ScopeInfo) -> ScopeInfo | None:
@@ -2994,6 +2939,7 @@ class VcsCore:
         execution_options: CommandExecutionOptions | None = None,
         **params: Any,
     ) -> RecordedCommandOutcome:
+        self._access.require_execution()
         return self._execute_recorded(
             binding_name,
             command,
@@ -3003,6 +2949,7 @@ class VcsCore:
         )
 
     def overlay_mount_path_for_scope(self, scope: ScopeInfo) -> Path:
+        self._access.require_execution()
         filesystem = self._filesystem_overlay_substrate()
         if filesystem is None:
             return Path(self._workspace).resolve()
@@ -3019,6 +2966,7 @@ class VcsCore:
         return mount_path
 
     def overlay_changes_for_scope(self, scope: ScopeInfo) -> list[WorkspaceChange]:
+        self._access.require_execution()
         filesystem = self._filesystem_overlay_substrate()
         if filesystem is None:
             return []
@@ -3106,6 +3054,19 @@ class VcsCore:
                 return substrate
         return None
 
+    def _refresh_carrier_layer_from_world(
+        self,
+        *,
+        scope: ScopeInfo,
+        world_oid: str,
+        binding: str,
+        changed_paths: Sequence[str],
+    ) -> None:
+        """Synchronize a live filesystem carrier with a published settlement world."""
+        self._materialization.refresh_carrier_layer_from_world(
+            scope=scope, world_oid=world_oid, binding=binding, changed_paths=changed_paths
+        )
+
     # --- Config-driven construction ---
 
     @classmethod
@@ -3114,24 +3075,12 @@ class VcsCore:
         workspace: str,
         additional_substrates: list[object] | None = None,
     ) -> VcsCore:
-        """Create VcsCore from config files, with optional programmatic substrates.
-
-        Config-driven substrates are discovered and instantiated from
-        vcscore.toml + .vcscore/config.toml. additional_substrates are
-        appended after config-driven substrates.
-
-        A single Store instance is shared between VcsCore and all substrates.
-
-        Built-in substrates are instantiated through discovery with an
-        internal construction context carrying Store/workspace/config.
-        Third-party plugins receive only the public minimal init
-        context. The cls() call below then creates the coordinator-owned
-        runtime and binds it to built-ins before activation.
-        """
+        """Resolve new bindings from configuration against a verified existing store."""
+        from vcs_core._project_storage import repository_path
         from vcs_core.config import load_config
         from vcs_core.discovery import resolve_bindings
 
-        repo_path = os.path.join(workspace, ".vcscore")  # noqa: PTH118 — repo_path stays str for downstream string use
+        repo_path = str(repository_path(workspace))
         store = Store.open_existing(repo_path)
 
         config = load_config(workspace)

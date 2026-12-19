@@ -1,63 +1,133 @@
-#!/usr/bin/env python3
-"""Generate docs/reference/cli.md from the checked CLI fixture (simulated
-`shepherd --help` capture) — the second generate+drift pipeline. --check
-fails on any difference between the committed page and a regeneration."""
+"""Capture installed CLI help and render the public command reference."""
 
 from __future__ import annotations
 
+import argparse
 import json
+import os
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
-PROTO = Path(__file__).resolve().parents[3] # repo root (content lives at repo root; tooling in docs_system/)
-FIXTURE = PROTO / "docs/_src/shepherd/_sim/cli-help.json"
-PAGE = PROTO / "docs/shepherd/reference/cli.md"
+from _facade import PRODUCT_VERSION, PROTO_ROOT
 
-HEAD = """# CLI
+FIXTURE = PROTO_ROOT / "docs/_generated/shepherd/cli-help.json"
+PAGE = PROTO_ROOT / "docs/shepherd/reference/cli.md"
+COMMANDS = (
+    "shepherd",
+    "shepherd demo",
+    "shepherd demo write",
+    "shepherd runtime",
+    "shepherd runtime install",
+    "shepherd init",
+    "shepherd workspace",
+    "shepherd workspace list",
+    "shepherd workspace info",
+    "shepherd workspace restore",
+    "shepherd workspace delete",
+    "shepherd doctor",
+    "shepherd doctor python",
+    "shepherd doctor claude",
+    "shepherd task",
+    "shepherd task list",
+    "shepherd task register",
+    "shepherd task show",
+    "shepherd run",
+    "shepherd run list",
+    "shepherd run show",
+    "shepherd run trace",
+    "shepherd run outputs",
+    "shepherd run changeset",
+    "shepherd run select",
+    "shepherd run apply",
+    "shepherd run release",
+    "shepherd run discard",
+    "shepherd run repair",
+    "vcs-core init",
+    "vcs-core status",
+    "vcs-core push",
+    "vcs-core recover-materialization",
+    "shepherd package",
+)
+
+HEAD = f"""# CLI
 
 > Page status: release-ready
-> Source state: shipped-source
-> Applies to: Shepherd v0.3.0
-> Owner: @docs-system-owner (TBD)
-> Validation: scripts/gen_cli_reference.py --check
+> Source state: checked-fixture
+> Applies to: Shepherd v{PRODUCT_VERSION}
+> Owner: Shepherd maintainers
+> Validation: docs/_system/scripts/gen_cli_reference.py --check
 
-*Reference. Exact, generated facts. The mental model lives in concepts, recipes in guides.*
+*Reference. These help blocks come from installed commands.*
 
-The `shepherd` command (also installed as `sp`) ships in 0.3.0. The help blocks
-below are captured verbatim from the shipped CLI. Read-only listings accept
-`--json` for a durable machine payload.
+Start with the [quickstart](../start/index.md). Use `shepherd run list --json`
+to find a full run ID. You can inspect the latest changeset with `--latest`.
+Use the exact ID for a decision. Only one decision can consume an output.
 
-**Read vs. settle — the identity rule.** Read commands (`show`, `changeset`,
-`trace`, …) accept selectors: `--latest` and a unique short run-id prefix.
-Settlement commands (`select` / `apply` / `release` / `discard`) require an
-*exact* run identity and reject selectors. Settlement is consume-once: after one
-records its outcome, the others refuse for that output.
+Use `shepherd workspace list` from any directory to find the workspace ID.
+Inspect `shepherd workspace info WORKSPACE_ID` before trying to restore a
+[lost checkout](../concepts/runs.md#restore-a-lost-checkout).
 
-`run start` is a fenced compatibility entry point, not the normal launch path —
-it fails closed unless `SHEPHERD_ENABLE_FENCED_RUN_START=1` is set. The sanctioned
-Python launch is `workspace.run(...)`.
+[Selecting or applying](../concepts/runs.md) advances the managed workspace.
+To update your checkout, first preview the effect with `vcs-core push --dry-run`.
 """
 
 
-def render() -> str:
-    data = json.loads(FIXTURE.read_text(encoding="utf-8"))
+def capture(python: Path) -> str:
+    """Run the installed entry points in a clean directory."""
+    commands = []
+    with tempfile.TemporaryDirectory(prefix="shepherd-help-") as root:
+        for name in COMMANDS:
+            program, *args = name.split()
+            result = subprocess.run(
+                [python.parent / program, *args, "--help"],
+                cwd=root,
+                env={**os.environ, "COLUMNS": "80", "NO_COLOR": "1"},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            commands.append({"name": name, "help": result.stdout.rstrip()})
+    return json.dumps({"commands": commands}, indent=2, ensure_ascii=False) + "\n"
+
+
+def render(fixture: str) -> str:
+    """Render the ordered, reviewed help selection verbatim."""
     parts = [HEAD]
-    for cmd in data["commands"]:
+    commands = json.loads(fixture)["commands"]
+    if tuple(cmd["name"] for cmd in commands) != COMMANDS:
+        raise ValueError("CLI list changed. Recapture the installed help with --capture.")
+    for cmd in commands:
         parts.append(f"\n## `{cmd['name']}`\n\n```text\n{cmd['help']}\n```\n")
     return "".join(parts)
 
 
 def main() -> int:
-    content = render()
-    if "--check" in sys.argv:
-        if not PAGE.exists() or PAGE.read_text(encoding="utf-8") != content:
-            print("DRIFT: docs/reference/cli.md is stale vs the CLI fixture.")
-            print("fix:./check.sh regen (see docs/_runbook.md)")
+    """Refresh the page, capture an installation or check for drift."""
+    parser = argparse.ArgumentParser()
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="Check the fixture and rendered page.")
+    mode.add_argument("--capture", action="store_true", help="Refresh the fixture from the installed bundle.")
+    options = parser.parse_args()
+    installed = os.environ.get("SHEPHERD_DOCS_PYTHON")
+    if options.capture:
+        FIXTURE.write_text(capture(Path(installed or sys.executable).absolute()), encoding="utf-8", newline="\n")
+    fixture = FIXTURE.read_text(encoding="utf-8")
+    content = render(fixture)
+    if options.check:
+        if installed and fixture != capture(Path(installed).absolute()):
+            sys.stderr.write(
+                "DRIFT: CLI help differs from the installed bundle. Review and recapture with --capture.\n"
+            )
             return 1
-        print("ok: cli.md matches the fixture")
+        if not PAGE.exists() or PAGE.read_text(encoding="utf-8") != content:
+            sys.stderr.write("DRIFT: run python docs/_system/run.py check --regen\n")
+            return 1
+        sys.stdout.write("ok: cli.md matches the fixture\n")
         return 0
     PAGE.write_text(content, encoding="utf-8", newline="\n")
-    print(f"wrote {PAGE}")
+    sys.stdout.write(f"wrote {PAGE}\n")
     return 0
 
 
