@@ -11,7 +11,14 @@ import uuid
 from pathlib import Path
 
 import pytest
-from vcs_core._posix_primitives import _linux_process_identity, directory_info, process_identity, rename_exclusive
+from vcs_core._posix_primitives import (
+    MountEntry,
+    _linux_process_identity,
+    _parse_mountinfo,
+    directory_info,
+    process_identity,
+    rename_exclusive,
+)
 
 
 def test_exclusive_move_preserves_an_existing_empty_directory(tmp_path: Path) -> None:
@@ -92,3 +99,35 @@ def test_private_directory_permits_owner_only_setgid_and_rejects_wider_modes(tmp
                 directory_info(target, private=True)
         finally:
             target.chmod(0o700)
+
+
+def test_parse_mountinfo_extracts_entries_and_rejects_malformed_lines() -> None:
+    base = Path("/tmp/scratch dir")
+    raw = (
+        b"599 646 0:63 / /tmp/scratch\\040dir/ground/merged rw,nosuid,nodev,noatime shared:1 - "
+        b"fuse.fuse-overlayfs fuse-overlayfs rw,user_id=1001,group_id=1001,default_permissions\n"
+        b"602 646 0:64 /p/bind /tmp/scratch\\040dir/lit\\134040 rw,relatime - tmpfs tmpfs rw,inode64\n"
+        b"605 646 0:64 / /tmp/scratch\\040dir-extra/ground/merged rw - fuse.fuse-overlayfs fuse-overlayfs rw\n"
+        b"700 646 0:65 / /elsewhere/cr\rname rw - ext4 /dev/root rw\n"
+    )
+    entries = _parse_mountinfo(raw, base)
+    assert entries == (
+        MountEntry(
+            root="/",
+            mount_point=base / "ground" / "merged",
+            fstype="fuse.fuse-overlayfs",
+            source="fuse-overlayfs",
+            super_options=("rw", "user_id=1001", "group_id=1001", "default_permissions"),
+        ),
+        MountEntry(
+            root="/p/bind",
+            mount_point=base / "lit\\040",
+            fstype="tmpfs",
+            source="tmpfs",
+            super_options=("rw", "inode64"),
+        ),
+    )
+    with pytest.raises(OSError, match="mount points"):
+        _parse_mountinfo(b"599 646 0:63 / /tmp/x rw no-separator\n", Path("/tmp/x"))
+    with pytest.raises(OSError, match="mount points"):
+        _parse_mountinfo(b"599 646 0:63 / /tmp/x rw - ext4 /dev/root\n", Path("/tmp/x"))

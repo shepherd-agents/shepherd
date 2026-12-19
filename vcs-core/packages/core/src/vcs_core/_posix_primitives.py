@@ -70,24 +70,62 @@ def process_identity(pid: int) -> ProcessIdentity | None:
     return None
 
 
+class MountEntry(NamedTuple):
+    """One parsed Linux ``/proc/self/mountinfo`` record."""
+
+    root: str
+    mount_point: Path
+    fstype: str
+    source: str
+    super_options: tuple[str, ...]
+
+
+def _unescape_mountinfo(raw: bytes) -> str:
+    for encoded, plain in ((b"\\040", b" "), (b"\\011", b"\t"), (b"\\012", b"\n"), (b"\\134", b"\\")):
+        raw = raw.replace(encoded, plain)
+    return os.fsdecode(raw)
+
+
+def _parse_mountinfo(raw: bytes, path: Path) -> tuple[MountEntry, ...]:
+    entries: list[MountEntry] = []
+    for line in raw.split(b"\n"):
+        if not line:
+            continue
+        fields = line.split(b" ")
+        try:
+            separator = fields.index(b"-", 6)
+        except ValueError as exc:
+            raise OSError("cannot verify private mount points") from exc
+        if len(fields) < separator + 4:
+            raise OSError("cannot verify private mount points")
+        mounted = Path(_unescape_mountinfo(fields[4]))
+        if mounted.is_relative_to(path):
+            entries.append(
+                MountEntry(
+                    root=_unescape_mountinfo(fields[3]),
+                    mount_point=mounted,
+                    fstype=_unescape_mountinfo(fields[separator + 1]),
+                    source=_unescape_mountinfo(fields[separator + 2]),
+                    super_options=tuple(_unescape_mountinfo(fields[separator + 3]).split(",")),
+                )
+            )
+    return tuple(entries)
+
+
+def mounts_under(path: Path) -> tuple[MountEntry, ...]:
+    """Return every Linux mount point at or under ``path`` from ``/proc/self/mountinfo``."""
+    if not _LINUX:
+        return ()
+    return _parse_mountinfo(Path("/proc/self/mountinfo").read_bytes(), path)
+
+
 def contains_mount(path: Path) -> bool:
     """Reject Linux bind mounts, including those on the same device.
 
     Callers also compare device numbers while walking a private tree. Linux
     exposes the namespace's actual mount points, including file bind mounts.
     """
-    if not _LINUX:
-        return False
-    for line in Path("/proc/self/mountinfo").read_bytes().splitlines():
-        fields = line.split(b" ")
-        if len(fields) < 6:
-            raise OSError("cannot verify private mount points")
-        mounted = fields[4]
-        for encoded, plain in ((b"\\040", b" "), (b"\\011", b"\t"), (b"\\012", b"\n"), (b"\\134", b"\\")):
-            mounted = mounted.replace(encoded, plain)
-        if Path(os.fsdecode(mounted)).is_relative_to(path):
-            return True
-    return False
+    return bool(mounts_under(path))
 
 
 def directory_info(path: Path, *, private: bool = False) -> os.stat_result:

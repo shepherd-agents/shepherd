@@ -146,7 +146,7 @@ def _confirm(item: ResolvedInstallation, validate: Callable[[str], object]) -> _
     if item.record.carrier_scratch is not None:
         from vcs_core._carrier_storage import verified_scratch
 
-        verified_scratch(item)
+        verified_scratch(item, allow_carrier_mounts=True)
     dialect = validate(item.workspace_id)
     history = _history(item, dialect)
     identity = _identity(item)

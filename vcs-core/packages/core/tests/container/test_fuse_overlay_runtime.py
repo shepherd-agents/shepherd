@@ -164,3 +164,129 @@ def test_fuse_runtime_nested_branches_sequential(fuse_mg: VcsCore, runtime_works
     # Both files materialized
     assert (runtime_workspace / "file-a.txt").read_bytes() == b"aaa"
     assert (runtime_workspace / "file-b.txt").read_bytes() == b"bbb"
+
+
+def test_fuse_runtime_recovers_orphaned_managed_carrier_mount_after_crash(tmp_path: Path) -> None:
+    """Abrupt coordinator loss leaving fuse-overlayfs mounted must not brick reopen or disposal."""
+    _ensure_fuse_available()
+    data_home = tmp_path / "data"
+    cache_home = tmp_path / "cache"
+    scratch_root = tmp_path / "scratch"
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "seed.txt").write_text("seed\n")
+
+    env = {
+        **os.environ,
+        "VCS_CORE_HOME": str(data_home),
+        "VCS_CORE_CACHE_HOME": str(cache_home),
+        "VCS_CORE_OVERLAY_STATE_ROOT": str(scratch_root),
+        "GIT_CEILING_DIRECTORIES": str(tmp_path),
+    }
+
+    init_and_crash = (
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "from vcs_core import FilesystemSubstrate, MarkerSubstrate, Store, build_builtin_substrate_context\n"
+        "from vcs_core.runtime_api import VcsCore, initialize_project, repository_path, resolve_installation\n"
+        "project = Path(sys.argv[1])\n"
+        "if sys.argv[2] == 'init':\n"
+        "    initialize_project(project, adoption='worktree', require_git=True, init_git=True)\n"
+        "store = Store.open_existing(str(repository_path(project)))\n"
+        "ctx = build_builtin_substrate_context(store=store, workspace=project, config={'backend': 'fuse'})\n"
+        "core = VcsCore(str(project), store=store, substrates=[MarkerSubstrate(ctx), FilesystemSubstrate(ctx)])\n"
+        "core.activate()\n"
+        "item = resolve_installation(project)\n"
+        "assert item is not None and item.record.carrier_scratch is not None\n"
+        "print(item.record.carrier_scratch.path, flush=True)\n"
+        "os._exit(79)\n"
+    )
+    first = subprocess.run(
+        [sys.executable, "-c", init_and_crash, str(project), "init"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert first.returncode == 79, (first.stdout, first.stderr)
+    scratch_path = Path(first.stdout.strip().splitlines()[-1])
+
+    def _has_mount(root: Path) -> bool:
+        target = root.resolve()
+        for line in Path("/proc/self/mountinfo").read_bytes().split(b"\n"):
+            if not line:
+                continue
+            fields = line.split(b" ")
+            if len(fields) <= 4:
+                continue
+            raw_mount = fields[4]
+            for encoded, plain in ((b"\\040", b" "), (b"\\011", b"\t"), (b"\\012", b"\n"), (b"\\134", b"\\")):
+                raw_mount = raw_mount.replace(encoded, plain)
+            if Path(os.fsdecode(raw_mount)).is_relative_to(target):
+                return True
+        return False
+
+    assert _has_mount(scratch_path)
+
+    reopen = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from vcs_core import FilesystemSubstrate, MarkerSubstrate, Store, build_builtin_substrate_context\n"
+        "from vcs_core.runtime_api import VcsCore, repository_path\n"
+        "project = Path(sys.argv[1])\n"
+        "store = Store.open_existing(str(repository_path(project)))\n"
+        "ctx = build_builtin_substrate_context(store=store, workspace=project, config={'backend': 'fuse'})\n"
+        "core = VcsCore(str(project), store=store, substrates=[MarkerSubstrate(ctx), FilesystemSubstrate(ctx)])\n"
+        "core.activate()\n"
+        "task = core.fork(core.ground, 'after-crash', hints={'isolated': True})\n"
+        "core.exec('filesystem', 'write', scope=task, path='recovered.txt', content=b'ok\\n')\n"
+        "core.merge(task, core.ground)\n"
+        "core.push()\n"
+        "core.deactivate()\n"
+    )
+    recovered = subprocess.run(
+        [sys.executable, "-c", reopen, str(project)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert recovered.returncode == 0, (recovered.stdout, recovered.stderr)
+    assert (project / "recovered.txt").read_bytes() == b"ok\n"
+    assert not scratch_path.exists()
+    assert not _has_mount(scratch_path)
+
+    # A second crash leaving an orphaned mount with no recovery blockers must still permit disposal.
+    second = subprocess.run(
+        [sys.executable, "-c", init_and_crash, str(project), "reopen"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert second.returncode == 79, (second.stdout, second.stderr)
+    assert _has_mount(scratch_path)
+
+    dispose_script = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from vcs_core.runtime_api import disposal_token, dispose, resolve_installation\n"
+        "item = resolve_installation(Path(sys.argv[1]))\n"
+        "assert item is not None\n"
+        "token = disposal_token(item.workspace_id, validate=lambda _wid: {})\n"
+        "dispose(item.workspace_id, token, validate=lambda _wid: {})\n"
+    )
+    disposed = subprocess.run(
+        [sys.executable, "-c", dispose_script, str(project)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert disposed.returncode == 0, (disposed.stdout, disposed.stderr)
+    assert not scratch_path.exists()
+    assert not _has_mount(scratch_path)
